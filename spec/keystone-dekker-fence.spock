@@ -1,0 +1,485 @@
+// KEYSTONE — Dekker Namespace-Deletion Fence Protocol.
+//
+// Proves that deleting a namespace on pure KEYSTONE primitives (`put(ifAbsent)`,
+// `put(expected)`, `rm(expected)`, strongly-consistent `get`, and split-safe
+// `count(prefix)`) achieves strict mutual exclusion with concurrent `createRepo`
+// writers across arbitrary shards — WITHOUT distributed 2PC or cross-shard locks.
+//
+// Protocol (Dekker 2-register mutual exclusion + generation fencing):
+//   Writer (`createRepo` on repo `r` in namespace generation `g`):
+//     1. `writer_reserve`: `put(["repo", ns, r], Creating(w, g), { ifAbsent: true })`
+//     2. `writer_check_fence`: strongly-consistent `get(["ns", ns])` (BYPASSING read cache!)
+//        - if `Active(g)` -> `WFencePassed` -> `writer_promote` CAS `Creating(w, g) -> Ready(g)`
+//        - otherwise      -> `WFenceFailed` -> `writer_cleanup` CAS `rm(["repo", ns, r], expected: Creating(w, g))`
+//
+//   Deleter (`deleteNamespace` on namespace generation `g`):
+//     1. `deleter_fence`: CAS `["ns", ns]` from `Active(g)` to `Deleting(g)`
+//     2. `deleter_count`: split-safe `count(["repo", ns])` across all shards
+//        - if count == 0 -> `DCountZero(g)` -> `deleter_finalize` CAS `Deleting(g) -> Absent`
+//        - if count > 0  -> `DCountNonZero(g)` -> `deleter_abort` CAS `Deleting(g) -> Active(g)`
+//
+//   Recreation (`recreate_namespace`):
+//     - CAS `["ns", ns]` from `Absent` to `Active(next_gen)` with strictly bumped `gen`,
+//       preventing any delayed writer from an earlier incarnation from promoting into the new one.
+
+const REPOS: Int;                  // number of distinct repo keys in namespace
+const WRITERS: Int;                // concurrent createRepo callers
+const DELETERS: Int;               // concurrent deleteNamespace callers
+const MAX_GEN: Int;                // max namespace incarnations/generations
+const RECHECK_AFTER_RESERVE: Bool; // bug toggle: Dekker step 2 MUST happen AFTER step 1 reserve
+const BYPASS_CACHE_ON_FENCE: Bool; // bug toggle: fence check MUST bypass KeystoneReadCache
+const BUMP_GEN_ON_RECREATE: Bool;  // bug toggle: recreating a namespace MUST bump generation
+
+type Repo = 0..REPOS;
+type Writer = 0..WRITERS;
+type Deleter = 0..DELETERS;
+type Gen = 0..=MAX_GEN;
+
+type NsState =
+    | NsAbsent
+    | NsActive { gen: Gen }
+    | NsDeleting { gen: Gen }
+
+type RepoState =
+    | RepoAbsent
+    | RepoCreating { writer: Writer, gen: Gen, _inc: Gen }
+    | RepoReady { gen: Gen, _inc: Gen }
+
+type WriterState =
+    | WIdle
+    | WCheckedPre { repo: Repo, gen: Gen, _inc: Gen } // only reachable when !RECHECK_AFTER_RESERVE
+    | WReserved { repo: Repo, gen: Gen, _inc: Gen }
+    | WFencePassed { repo: Repo, gen: Gen, _inc: Gen }
+    | WFenceFailed { repo: Repo, gen: Gen, _inc: Gen }
+
+type DeleterState =
+    | DIdle
+    | DFenced { gen: Gen }
+    | DCountZero { gen: Gen }
+    | DCountNonZero { gen: Gen }
+
+struct World {
+    ns: NsState,
+    next_gen: Gen,
+    _incarnation: Gen,              // ghost: true monotonic incarnation counter across recreations
+    repos: Map<Repo, RepoState>,
+    writers: Map<Writer, WriterState>,
+    deleters: Map<Deleter, DeleterState>,
+    cached_active_gen: Option<Gen>, // stale read-cache entry (only consulted if !BYPASS_CACHE_ON_FENCE)
+}
+
+fn params_positive() -> Bool {
+    REPOS >= 1 && WRITERS >= 1 && DELETERS >= 1 && MAX_GEN >= 2
+}
+
+impl World {
+    action init() -> World {
+        World {
+            ns: NsActive { gen: 0 },
+            next_gen: 1,
+            _incarnation: 0,
+            repos: { r -> RepoAbsent for r: Repo },
+            writers: { w -> WIdle for w: Writer },
+            deleters: { d -> DIdle for d: Deleter },
+            cached_active_gen: Some(0),
+        }
+    }
+
+    // Read cache can be populated whenever namespace is Active.
+    action cache_warm(self) -> World {
+        require let NsActive { gen } = self.ns;
+        Self { ..self, cached_active_gen: Some(gen) }
+    }
+
+    // Buggy naive path (only enabled when RECHECK_AFTER_RESERVE == false):
+    // writer checks `ns == Active(g)` BEFORE reserving the repo key!
+    action writer_precheck_bug(self, w: Writer, r: Repo) -> World {
+        require !RECHECK_AFTER_RESERVE;
+        require self.writers[w] == WIdle;
+        require let NsActive { gen } = self.ns;
+        Self {
+            ..self,
+            writers: self.writers.update(w, WCheckedPre { repo: r, gen, _inc: self._incarnation }),
+        }
+    }
+
+    // Buggy naive step 2: after prechecking, write Creating and skip re-checking the fence!
+    action writer_reserve_without_recheck_bug(self, w: Writer) -> World {
+        require !RECHECK_AFTER_RESERVE;
+        require let WCheckedPre { repo, gen, _inc } = self.writers[w];
+        require self.repos[repo] == RepoAbsent;
+        Self {
+            ..self,
+            repos: self.repos.update(repo, RepoCreating { writer: w, gen, _inc }),
+            writers: self.writers.update(w, WFencePassed { repo, gen, _inc }),
+        }
+    }
+
+    // Dekker Writer Step 1: atomically reserve `Creating(w, gen)` via `put(ifAbsent: true)`.
+    // Models a caller that previously observed incarnation `inc <= self._incarnation` (may be delayed).
+    action writer_reserve(self, w: Writer, r: Repo, inc: Gen) -> World {
+        require RECHECK_AFTER_RESERVE;
+        require self.writers[w] == WIdle;
+        require self.repos[r] == RepoAbsent;
+        require inc <= self._incarnation;
+        let gen = if BUMP_GEN_ON_RECREATE { inc } else { 0 };
+        Self {
+            ..self,
+            repos: self.repos.update(r, RepoCreating { writer: w, gen, _inc: inc }),
+            writers: self.writers.update(w, WReserved { repo: r, gen, _inc: inc }),
+        }
+    }
+
+    // Dekker Writer Step 2a (pass): after reserving Creating, read `["ns", ns]`.
+    // Must bypass read cache; succeeds only if namespace is still Active at matching `gen`.
+    action writer_check_fence_pass(self, w: Writer) -> World {
+        require let WReserved { repo, gen, _inc } = self.writers[w];
+        let sees_active = if BYPASS_CACHE_ON_FENCE {
+            self.ns == NsActive { gen }
+        } else {
+            self.ns == NsActive { gen } || self.cached_active_gen == Some(gen)
+        };
+        require sees_active;
+        Self {
+            ..self,
+            writers: self.writers.update(w, WFencePassed { repo, gen, _inc }),
+        }
+    }
+
+    // Dekker Writer Step 2b (fail): fence check observes Deleting, Absent, or newer generation.
+    action writer_check_fence_fail(self, w: Writer) -> World {
+        require let WReserved { repo, gen, _inc } = self.writers[w];
+        require self.ns != NsActive { gen };
+        Self {
+            ..self,
+            writers: self.writers.update(w, WFenceFailed { repo, gen, _inc }),
+        }
+    }
+
+    // Dekker Writer Step 3a: promote `Creating(w, gen)` -> `Ready(gen)` via CAS `put(expected)`.
+    action writer_promote(self, w: Writer) -> World {
+        require let WFencePassed { repo, gen, _inc } = self.writers[w];
+        require self.repos[repo] == RepoCreating { writer: w, gen, _inc };
+        Self {
+            ..self,
+            repos: self.repos.update(repo, RepoReady { gen, _inc }),
+            writers: self.writers.update(w, WIdle),
+        }
+    }
+
+    // Dekker Writer Step 3b: abort & clean up `Creating(w, gen)` via CAS `rm(expected)`.
+    action writer_cleanup(self, w: Writer) -> World {
+        require let WFenceFailed { repo, gen, _inc } = self.writers[w];
+        require self.repos[repo] == RepoCreating { writer: w, gen, _inc };
+        Self {
+            ..self,
+            repos: self.repos.update(repo, RepoAbsent),
+            writers: self.writers.update(w, WIdle),
+        }
+    }
+
+    // Normal repo deletion (`rm(expected: Ready(gen))`) while namespace is Active.
+    action delete_repo(self, r: Repo) -> World {
+        require let NsActive { gen } = self.ns;
+        require let RepoReady { gen: rgen, .. } = self.repos[r];
+        require rgen == gen;
+        Self {
+            ..self,
+            repos: self.repos.update(r, RepoAbsent),
+        }
+    }
+
+    // Dekker Deleter Step 1: CAS `["ns", ns]` from `Active(gen)` to `Deleting(gen)`.
+    action deleter_fence(self, d: Deleter) -> World {
+        require self.deleters[d] == DIdle;
+        require let NsActive { gen } = self.ns;
+        Self {
+            ..self,
+            ns: NsDeleting { gen },
+            deleters: self.deleters.update(d, DFenced { gen }),
+        }
+    }
+
+    // Dekker Deleter Step 2a: split-safe `count(["repo", ns])` observes 0 rows (neither Creating nor Ready).
+    action deleter_count_zero(self, d: Deleter) -> World {
+        require let DFenced { gen } = self.deleters[d];
+        require all r: Repo { self.repos[r] == RepoAbsent };
+        Self {
+            ..self,
+            deleters: self.deleters.update(d, DCountZero { gen }),
+        }
+    }
+
+    // Dekker Deleter Step 2b: split-safe `count(["repo", ns])` observes >= 1 row (Creating or Ready).
+    action deleter_count_nonzero(self, d: Deleter) -> World {
+        require let DFenced { gen } = self.deleters[d];
+        require exists r: Repo { self.repos[r] != RepoAbsent };
+        Self {
+            ..self,
+            deleters: self.deleters.update(d, DCountNonZero { gen }),
+        }
+    }
+
+    // Dekker Deleter Step 3a: finalize deletion via CAS `Deleting(gen) -> Absent`.
+    action deleter_finalize(self, d: Deleter) -> World {
+        require let DCountZero { gen } = self.deleters[d];
+        require self.ns == NsDeleting { gen };
+        Self {
+            ..self,
+            ns: NsAbsent,
+            deleters: self.deleters.update(d, DIdle),
+        }
+    }
+
+    // Dekker Deleter Step 3b: abort deletion (`NAMESPACE_NOT_EMPTY`) via CAS `Deleting(gen) -> Active(gen)`.
+    action deleter_abort(self, d: Deleter) -> World {
+        require let DCountNonZero { gen } = self.deleters[d];
+        require self.ns == NsDeleting { gen };
+        Self {
+            ..self,
+            ns: NsActive { gen },
+            deleters: self.deleters.update(d, DIdle),
+        }
+    }
+
+    // Recreate a previously deleted namespace (`put(ifAbsent)` on `["ns", ns]`).
+    // Bumps `gen` when `BUMP_GEN_ON_RECREATE` is true, and always bumps ghost `_incarnation`.
+    action recreate_namespace(self) -> World {
+        require self.ns == NsAbsent;
+        require self.next_gen < MAX_GEN;
+        require self._incarnation < MAX_GEN;
+        let next_inc = self._incarnation + 1;
+        let new_gen = if BUMP_GEN_ON_RECREATE { self.next_gen } else { 0 };
+        let bumped_next = if BUMP_GEN_ON_RECREATE { self.next_gen + 1 } else { self.next_gen };
+        Self {
+            ..self,
+            ns: NsActive { gen: new_gen },
+            next_gen: bumped_next,
+            _incarnation: next_inc,
+            cached_active_gen: Some(new_gen),
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            self.cache_warm(),
+            self.recreate_namespace(),
+            any r: Repo { self.delete_repo(r) },
+            any w: Writer {
+                any {
+                    any r: Repo { self.writer_precheck_bug(w, r) },
+                    self.writer_reserve_without_recheck_bug(w),
+                    any r: Repo, inc: Gen { self.writer_reserve(w, r, inc) },
+                    self.writer_check_fence_pass(w),
+                    self.writer_check_fence_fail(w),
+                    self.writer_promote(w),
+                    self.writer_cleanup(w),
+                }
+            },
+            any d: Deleter {
+                any {
+                    self.deleter_fence(d),
+                    self.deleter_count_zero(d),
+                    self.deleter_count_nonzero(d),
+                    self.deleter_finalize(d),
+                    self.deleter_abort(d),
+                }
+            },
+        }
+    }
+
+    // Core safety invariant 1: a deleted (Absent) namespace NEVER contains any Ready repo!
+    fn no_ready_repo_in_absent_namespace(self) -> Bool {
+        self.ns == NsAbsent ==> all r: Repo {
+            match self.repos[r] {
+                RepoReady { .. } => false,
+                _ => true,
+            }
+        }
+    }
+
+    // Core safety invariant 2: every Ready repo belongs to the CURRENT logical incarnation
+    // (no zombie repo from a deleted incarnation ever leaks into a recreated namespace!).
+    fn no_cross_incarnation_leak(self) -> Bool {
+        all r: Repo {
+            match self.repos[r] {
+                RepoReady { gen, _inc } => {
+                    let ns_matches = match self.ns {
+                        NsActive { gen: cur } => gen == cur,
+                        NsDeleting { gen: cur } => gen == cur,
+                        NsAbsent => false,
+                    };
+                    ns_matches && _inc == self._incarnation
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // Core safety invariant 3 (Dekker mutual exclusion):
+    // No writer in `WFencePassed` can coexist with `DCountZero`, an Absent namespace,
+    // or a newer namespace incarnation!
+    fn dekker_mutual_exclusion(self) -> Bool {
+        all w: Writer {
+            match self.writers[w] {
+                WFencePassed { repo, gen, _inc } => {
+                    let repo_reserved_by_w = self.repos[repo] == RepoCreating { writer: w, gen, _inc };
+                    let ns_same_gen = match self.ns {
+                        NsActive { gen: cur } => gen == cur,
+                        NsDeleting { gen: cur } => gen == cur,
+                        NsAbsent => false,
+                    };
+                    let no_deleter_saw_zero = all d: Deleter {
+                        self.deleters[d] != DCountZero { gen }
+                    };
+                    repo_reserved_by_w && ns_same_gen && _inc == self._incarnation && no_deleter_saw_zero
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // Auxiliary inductive invariant for unbounded Z3 proof.
+    fn protocol_inductive(self) -> Bool {
+        let gen_tracks_incarnation = self.next_gen == self._incarnation + 1 && match self.ns {
+            NsActive { gen } => gen == self._incarnation,
+            NsDeleting { gen } => gen == self._incarnation,
+            NsAbsent => true,
+        };
+        let writers_own_slots = all w: Writer {
+            match self.writers[w] {
+                WIdle => true,
+                WCheckedPre { .. } => false,
+                WReserved { repo, gen, _inc } => {
+                    gen == _inc && _inc <= self._incarnation
+                        && self.repos[repo] == RepoCreating { writer: w, gen, _inc }
+                },
+                WFencePassed { repo, gen, _inc } => {
+                    gen == _inc && _inc <= self._incarnation
+                        && self.repos[repo] == RepoCreating { writer: w, gen, _inc }
+                },
+                WFenceFailed { repo, gen, _inc } => {
+                    gen == _inc && _inc <= self._incarnation
+                        && self.repos[repo] == RepoCreating { writer: w, gen, _inc }
+                },
+            }
+        };
+        let creating_has_owner = all r: Repo {
+            match self.repos[r] {
+                RepoCreating { writer, gen, _inc } => match self.writers[writer] {
+                    WReserved { repo, gen: wg, _inc: wi } => repo == r && wg == gen && wi == _inc,
+                    WFencePassed { repo, gen: wg, _inc: wi } => repo == r && wg == gen && wi == _inc,
+                    WFenceFailed { repo, gen: wg, _inc: wi } => repo == r && wg == gen && wi == _inc,
+                    _ => false,
+                },
+                _ => true,
+            }
+        };
+        let single_active_deleter = all d: Deleter {
+            match self.deleters[d] {
+                DIdle => true,
+                DFenced { gen } => self.ns == NsDeleting { gen } && all d2: Deleter { d2 != d ==> self.deleters[d2] == DIdle },
+                DCountZero { gen } => self.ns == NsDeleting { gen } && all d2: Deleter { d2 != d ==> self.deleters[d2] == DIdle },
+                DCountNonZero { gen } => self.ns == NsDeleting { gen } && all d2: Deleter { d2 != d ==> self.deleters[d2] == DIdle },
+            }
+        };
+        let count_zero_excludes_passed = all d: Deleter {
+            match self.deleters[d] {
+                DCountZero { .. } => all r: Repo {
+                    match self.repos[r] {
+                        RepoReady { .. } => false,
+                        RepoCreating { writer, .. } => match self.writers[writer] {
+                            WFencePassed { .. } => false,
+                            _ => true,
+                        },
+                        RepoAbsent => true,
+                    }
+                },
+                _ => true,
+            }
+        };
+        gen_tracks_incarnation
+            && writers_own_slots
+            && creating_has_owner
+            && single_active_deleter
+            && count_zero_excludes_passed
+    }
+}
+
+model small {
+    const REPOS = 2;
+    const WRITERS = 2;
+    const DELETERS = 2;
+    const MAX_GEN = 2;
+    const RECHECK_AFTER_RESERVE = true;
+    const BYPASS_CACHE_ON_FENCE = true;
+    const BUMP_GEN_ON_RECREATE = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_ready_repo_in_absent_namespace,
+        World::no_cross_incarnation_leak,
+        World::dekker_mutual_exclusion,
+    ];
+    deadlock = false;
+}
+
+model unbounded {
+    const RECHECK_AFTER_RESERVE = true;
+    const BYPASS_CACHE_ON_FENCE = true;
+    const BUMP_GEN_ON_RECREATE = true;
+    assumptions = [params_positive];
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_ready_repo_in_absent_namespace,
+        World::no_cross_incarnation_leak,
+        World::dekker_mutual_exclusion,
+    ];
+    inductive = [
+        World::no_ready_repo_in_absent_namespace,
+        World::no_cross_incarnation_leak,
+        World::dekker_mutual_exclusion,
+        World::protocol_inductive,
+    ];
+    deadlock = false;
+}
+
+// Mutation 1: checking `ns == Active` BEFORE writing `Creating` (skipping Dekker re-check)
+// lets a concurrent `deleteNamespace` count 0 and delete the namespace while the writer promotes Ready!
+model bug_no_dekker_recheck {
+    ..small;
+    const REPOS = 1;
+    const WRITERS = 1;
+    const DELETERS = 1;
+    const MAX_GEN = 2;
+    const RECHECK_AFTER_RESERVE = false;
+    invariants = [World::no_ready_repo_in_absent_namespace];
+    expect = invariant(World::no_ready_repo_in_absent_namespace);
+}
+
+// Mutation 2: consulting KeystoneReadCache instead of strongly-consistent `get(["ns", ns])`
+// lets a writer pass the fence on stale cached Active after Deleting was committed!
+model bug_cached_fence_read {
+    ..small;
+    const REPOS = 1;
+    const WRITERS = 1;
+    const DELETERS = 1;
+    const MAX_GEN = 2;
+    const BYPASS_CACHE_ON_FENCE = false;
+    invariants = [World::no_ready_repo_in_absent_namespace];
+    expect = invariant(World::no_ready_repo_in_absent_namespace);
+}
+
+// Mutation 3: recreating a namespace without bumping generation allows a delayed
+// writer from incarnation 0 to pass the fence and promote a zombie repo into incarnation 1!
+model bug_no_gen_fence {
+    ..small;
+    const REPOS = 1;
+    const WRITERS = 1;
+    const DELETERS = 1;
+    const MAX_GEN = 2;
+    const BUMP_GEN_ON_RECREATE = false;
+    invariants = [World::no_cross_incarnation_leak];
+    expect = invariant(World::no_cross_incarnation_leak);
+}

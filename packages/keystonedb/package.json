@@ -1,0 +1,51 @@
+{
+  "name": "keystonedb",
+  "version": "0.1.0",
+  "description": "KeystoneDB — a tiny, strongly consistent, self-splitting B-link ordered KV database on Cloudflare SQLite Durable Objects.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/leostera/keystonedb.git",
+    "directory": "packages/keystonedb"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./shared": {
+      "types": "./dist/shared.d.ts",
+      "default": "./dist/shared.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "default": "./dist/core.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@keystonedb/client": "workspace:*",
+    "@keystonedb/server": "workspace:*",
+    "@keystonedb/shared": "workspace:*"
+  }
+}

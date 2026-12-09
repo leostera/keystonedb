@@ -1,0 +1,1043 @@
+// KeystoneDB — B-link shard protocol.
+//
+// Each `ShardState` is a SQLite DO owning a key range [lo, hi) plus a `right`
+// sibling. Writes are idempotent (`put_if_absent`), splits snapshot [mid, hi)
+// over an unreliable RPC channel into a new right shard before cutover (and may
+// retry, deliver late, or abort), and `Scan` clients walk keys in sorted order
+// using keyset paging across concurrent writes and splits.
+
+const KEYS: Int;             // keyspace 0..KEYS; KEYS itself stands in for +infinity
+const VALUES: Int;           // 1 for topology/scan checks, 2 to test idempotency
+const SPLIT_AT: Int;         // min keys before splitting (0 allows load/RPS splits)
+const FREEZE_RIGHT: Bool;    // bug toggle: freeze [mid, hi) writes while splitting
+const IGNORE_LATE_COPY: Bool;// bug toggle: ignore duplicate/late split_copy once R is initialized
+const REQUIRE_RIGHT_ACTIVE: Bool; // bug toggle: require right shard to be Active before commit
+const SCANS: Int;            // number of concurrent ascending scan clients (0 disables asc scans)
+const COUNTS: Int;           // number of concurrent prefix-count clients (0 disables counts)
+const CHASE_RIGHT: Bool;     // bug toggle: follow `right` when an asc scan or count hits `hi`
+const DESC_SCANS: Int;       // number of concurrent descending scan clients (0 disables desc scans)
+const CHASE_RIGHT_DESC: Bool; // bug toggle: right-chase when a desc scan lands on a shard with hi < cursor
+const CHECK_RM_EXPECTED: Bool; // bug toggle: enforce `expected` value match on `rm_cas`
+const PRESERVE_JURISDICTION: Bool; // bug toggle: propagate jurisdiction when allocating child shards
+
+// Splitting down to 1 key per shard takes at most KEYS shards.
+const SHARDS: Int = KEYS;
+
+type Jurisdiction = 0..2; // 0 = global, 1 = eu, 2 = fedramp
+
+const TABLE_JURISDICTION: Jurisdiction;
+
+type Key = 0..KEYS;
+type Bound = 0..=KEYS;
+type Shard = 0..SHARDS;
+type Value = 0..VALUES;
+type ScanId = 0..SCANS;
+type CountId = 0..COUNTS;
+type DescScanId = 0..DESC_SCANS;
+
+// A shard starts Unused, becomes Active once populated, and enters Splitting
+// while copying [mid, hi) into a fresh right shard (left half stays writable).
+type ShardStatus =
+    | Unused
+    | Active
+    | Splitting { mid: Bound, right: Shard }
+
+// Durable SQLite state inside one shard DO.
+struct ShardState {
+    status: ShardStatus,
+    lo: Bound,
+    hi: Bound,
+    right: Option<Shard>, // next contiguous shard [hi, ...), or None on the tail
+    kv: Map<Key, Value>,
+    jurisdiction: Jurisdiction,
+}
+
+impl ShardState {
+    fn root() -> ShardState {
+        ShardState {
+            status: Active,
+            lo: 0,
+            hi: KEYS,
+            right: None,
+            kv: {},
+            jurisdiction: TABLE_JURISDICTION,
+        }
+    }
+
+    fn unused() -> ShardState {
+        ShardState {
+            status: Unused,
+            lo: 0,
+            hi: 0,
+            right: None,
+            kv: {},
+            jurisdiction: 0,
+        }
+    }
+
+    fn owns(self, k: Key) -> Bool {
+        self.lo <= k && k < self.hi
+    }
+
+    fn is_valid_split_point(self, mid: Bound) -> Bool {
+        self.lo < mid && mid < self.hi
+    }
+
+    fn is_disjoint_from(self, other: ShardState) -> Bool {
+        self.hi <= other.lo || other.hi <= self.lo
+    }
+
+    // True once `right_shard` has been initialized as an exact copy of [mid, hi).
+    fn matches_right_copy(self, mid: Bound, right_shard: ShardState) -> Bool {
+        let is_active = right_shard.status == Active;
+        let range_matches =
+            right_shard.lo == mid
+            && right_shard.hi == self.hi
+            && right_shard.right == self.right;
+        let keys_match = all k: Key {
+            (k in right_shard.kv.keys()) == (k >= mid && k in self.kv.keys())
+        };
+        let values_match = all k in right_shard.kv.keys() {
+            right_shard.kv[k] == self.kv[k]
+        };
+        is_active && range_matches && keys_match && values_match
+    }
+
+    // While splitting, keys < mid stay writable; keys >= mid freeze until cutover.
+    fn writable_at(self, k: Key) -> Bool {
+        match self.status {
+            Active => true,
+            Unused => false,
+            Splitting { mid, .. } => if FREEZE_RIGHT { k < mid } else { true },
+        }
+    }
+
+    fn put(self, k: Key, v: Value) -> ShardState {
+        ShardState { ..self, kv: self.kv.update(k, v) }
+    }
+
+    fn rm(self, k: Key) -> ShardState {
+        let remaining = self.kv.keys() - {k};
+        ShardState { ..self, kv: { j -> self.kv[j] for j in remaining } }
+    }
+
+    fn start_split(self, mid: Bound, right: Shard) -> ShardState {
+        ShardState { ..self, status: Splitting { mid, right } }
+    }
+
+    fn abort_split(self) -> ShardState {
+        ShardState { ..self, status: Active }
+    }
+
+    // Snapshot of [mid, hi) + old `right` that initializes the new right shard R.
+    fn copy_right(self, mid: Bound) -> ShardState {
+        let right_keys = { k for k in self.kv.keys() if k >= mid };
+        let right_kv = { k -> self.kv[k] for k in right_keys };
+        let child_jurisdiction = if PRESERVE_JURISDICTION { self.jurisdiction } else { 0 };
+        ShardState {
+            status: Active,
+            lo: mid,
+            hi: self.hi,
+            right: self.right,
+            kv: right_kv,
+            jurisdiction: child_jurisdiction,
+        }
+    }
+
+    // Cutover on L: shrink to [lo, mid), point `right` to R, and drop keys >= mid.
+    fn commit_split(self, mid: Bound, right: Shard) -> ShardState {
+        let left_keys = { k for k in self.kv.keys() if k < mid };
+        let left_kv = { k -> self.kv[k] for k in left_keys };
+        ShardState {
+            status: Active,
+            lo: self.lo,
+            hi: mid,
+            right: Some(right),
+            kv: left_kv,
+            jurisdiction: self.jurisdiction,
+        }
+    }
+}
+
+use do_rpc as rpc { type Dest = Shard; type Msg = ShardState; }
+
+// Client-side keyset scan (`keystone.scan`) stepping across shards.
+struct Scan {
+    cursor: Bound,        // next emitted key must be >= cursor
+    shard: Shard,         // shard we're reading next (may lag a split and chase `right`)
+    seen: Set<Key>,       // keys emitted so far
+    _pre: Set<Key>,       // ghost: keys already committed when the scan began
+    _dup: Bool,           // ghost: flips true if we ever emit a key twice
+}
+
+impl Scan {
+    fn start(pre: Set<Key>) -> Scan {
+        Scan { cursor: 0, shard: 0, seen: {}, _pre: pre, _dup: false }
+    }
+
+    fn emit(self, k: Key) -> Scan {
+        Scan {
+            ..self,
+            cursor: k + 1,
+            seen: self.seen | {k},
+            _dup: self._dup || (k in self.seen),
+        }
+    }
+
+    fn drop_pre(self, k: Key) -> Scan {
+        Scan { ..self, _pre: self._pre - {k} }
+    }
+
+    // Follow `shard.right` when a split moved our cursor past `shard.hi` (MOVED)
+    // or when `shard` has no remaining keys >= cursor.
+    fn advance(self, shard: ShardState) -> Scan {
+        let moved = self.cursor >= shard.hi;
+        let next_cursor = if moved { self.cursor } else { shard.hi };
+        if !CHASE_RIGHT || (!moved && shard.hi == KEYS) {
+            Scan { ..self, cursor: KEYS }
+        } else {
+            match shard.right {
+                Some(next_shard) => Scan { ..self, cursor: next_cursor, shard: next_shard },
+                None => Scan { ..self, cursor: KEYS },
+            }
+        }
+    }
+}
+
+// Client-side exact prefix/range count (`keystone.count(prefix)`) walking [start, end_bound)
+// across B-link shards without double-counting or skipping keys under live splits.
+struct RangeCount {
+    start: Bound,
+    end_bound: Bound,
+    cursor: Bound,
+    shard: Shard,
+    counted: Set<Key>,
+    _pre: Set<Key>,
+    _dup: Bool,
+}
+
+impl RangeCount {
+    fn start_range(start: Bound, end_bound: Bound, oracle_keys: Set<Key>) -> RangeCount {
+        let pre_in_range = { k for k in oracle_keys if start <= k && k < end_bound };
+        RangeCount {
+            start,
+            end_bound,
+            cursor: start,
+            shard: 0,
+            counted: {},
+            _pre: pre_in_range,
+            _dup: false,
+        }
+    }
+
+    fn drop_pre(self, k: Key) -> RangeCount {
+        RangeCount { ..self, _pre: self._pre - {k} }
+    }
+
+    fn step(self, shard: ShardState) -> RangeCount {
+        let moved = self.cursor >= shard.hi;
+        if moved {
+            if !CHASE_RIGHT {
+                RangeCount { ..self, cursor: self.end_bound }
+            } else {
+                match shard.right {
+                    Some(next_shard) => RangeCount { ..self, shard: next_shard },
+                    None => RangeCount { ..self, cursor: self.end_bound },
+                }
+            }
+        } else {
+            let effective_end = if shard.hi < self.end_bound { shard.hi } else { self.end_bound };
+            let batch = { k for k in shard.kv.keys() if self.cursor <= k && k < effective_end };
+            let overlapped = exists k in batch { k in self.counted };
+            let next_counted = self.counted | batch;
+            let next_dup = self._dup || overlapped;
+            if effective_end == self.end_bound || !CHASE_RIGHT {
+                RangeCount {
+                    ..self,
+                    cursor: self.end_bound,
+                    counted: next_counted,
+                    _dup: next_dup,
+                }
+            } else {
+                match shard.right {
+                    Some(next_shard) => RangeCount {
+                        ..self,
+                        cursor: effective_end,
+                        shard: next_shard,
+                        counted: next_counted,
+                        _dup: next_dup,
+                    },
+                    None => RangeCount {
+                        ..self,
+                        cursor: self.end_bound,
+                        counted: next_counted,
+                        _dup: next_dup,
+                    },
+                }
+            }
+        }
+    }
+}
+
+// Client-side descending keyset scan (`keystone.scan(..., { direction: "desc" })`)
+// walking right-to-left via Lehman-Yao right-chase (never relying on stale left pointers).
+struct DescScan {
+    cursor: Bound,        // next emitted key must be < cursor (starts at KEYS, finishes at 0)
+    shard: Shard,         // shard we're probing next; invariant: shards[shard].lo <= cursor
+    seen: Set<Key>,       // keys emitted so far
+    _pre: Set<Key>,       // ghost: keys already committed when the scan began
+    _dup: Bool,           // ghost: flips true if we ever emit a key twice
+}
+
+impl DescScan {
+    fn start(start_shard: Shard, pre: Set<Key>) -> DescScan {
+        DescScan { cursor: KEYS, shard: start_shard, seen: {}, _pre: pre, _dup: false }
+    }
+
+    fn emit(self, key: Key) -> DescScan {
+        DescScan {
+            ..self,
+            cursor: key,
+            seen: self.seen | {key},
+            _dup: self._dup || (key in self.seen),
+        }
+    }
+
+    fn drop_pre(self, key: Key) -> DescScan {
+        DescScan { ..self, _pre: self._pre - {key} }
+    }
+
+    fn chase_right(self, next_shard: Shard) -> DescScan {
+        DescScan { ..self, shard: next_shard }
+    }
+
+    fn step_left(self, next_cursor: Bound, predecessor: Shard) -> DescScan {
+        DescScan { ..self, cursor: next_cursor, shard: predecessor }
+    }
+}
+
+// Whole-system world: shard DOs, split-copy RPC wire, concurrent asc/desc scan & range-count clients,
+// and `_`-prefixed ghost state for proofs.
+struct World {
+    shards: Map<Shard, ShardState>,
+    copy_rpc: rpc::Channel,
+    scans: Map<ScanId, Option<Scan>>,
+    counts: Map<CountId, Option<RangeCount>>,
+    desc_scans: Map<DescScanId, Option<DescScan>>,
+    _published: Set<Shard>,   // ghost: shards linked into the chain from shard 0
+    _owner: Map<Key, Shard>,  // ghost: each key's unique published shard (avoids all/any in SMT)
+    _oracle: Map<Key, Value>, // ghost: current acknowledged value per key
+    _ever: Set<Key>,          // ghost: keys ever written (for scan/count no-phantom check across rm)
+}
+
+fn keys_positive() -> Bool {
+    KEYS >= 1 && VALUES >= 1 && SCANS >= 0 && COUNTS >= 0 && DESC_SCANS >= 0
+}
+
+impl World {
+    // Shard 0 starts Active covering [0, KEYS); every other slot is Unused.
+    action init() -> World {
+        World {
+            shards: { s -> if s == 0 { ShardState::root() } else { ShardState::unused() } for s: Shard },
+            copy_rpc: rpc::Channel::empty(),
+            scans: { id -> None for id: ScanId },
+            counts: { id -> None for id: CountId },
+            desc_scans: { id -> None for id: DescScanId },
+            _published: {0},
+            _owner: { k -> 0 for k: Key },
+            _oracle: {},
+            _ever: {},
+        }
+    }
+
+    // Unconditional upsert on one shard DO (`put(key, value)`).
+    action put(self, s: Shard, k: Key, v: Value) -> World {
+        let shard = self.shards[s];
+        require s in self._published && shard.writable_at(k) && shard.owns(k);
+        Self {
+            ..self,
+            shards: self.shards.update(s, shard.put(k, v)),
+            _oracle: self._oracle.update(k, v),
+            _ever: self._ever | {k},
+        }
+    }
+
+    // Compare-and-swap on one shard DO (`put(key, value, expected)`):
+    // `expected == None` is insert-if-absent; `expected == Some(old)` swaps only if current == old.
+    action cas(self, s: Shard, k: Key, expected: Option<Value>, next: Value) -> World {
+        let shard = self.shards[s];
+        let matches = match expected {
+            None => !(k in shard.kv.keys()),
+            Some(old) => k in shard.kv.keys() && shard.kv[k] == old,
+        };
+        require s in self._published && shard.writable_at(k) && shard.owns(k) && matches;
+        Self {
+            ..self,
+            shards: self.shards.update(s, shard.put(k, next)),
+            _oracle: self._oracle.update(k, next),
+            _ever: self._ever | {k},
+        }
+    }
+
+    // Delete a key on one shard DO (`rm(key)`).
+    action rm(self, s: Shard, k: Key) -> World {
+        let shard = self.shards[s];
+        require s in self._published && shard.writable_at(k) && shard.owns(k) && k in shard.kv.keys();
+        let remaining_oracle = self._oracle.keys() - {k};
+        let next_oracle = { j -> self._oracle[j] for j in remaining_oracle };
+        let next_scans = {
+            id -> match self.scans[id] {
+                None => None,
+                Some(scan) => Some(scan.drop_pre(k)),
+            }
+            for id: ScanId
+        };
+        let next_counts = {
+            id -> match self.counts[id] {
+                None => None,
+                Some(cnt) => Some(cnt.drop_pre(k)),
+            }
+            for id: CountId
+        };
+        let next_desc_scans = {
+            id -> match self.desc_scans[id] {
+                None => None,
+                Some(scan) => Some(scan.drop_pre(k)),
+            }
+            for id: DescScanId
+        };
+        Self {
+            ..self,
+            shards: self.shards.update(s, shard.rm(k)),
+            scans: next_scans,
+            counts: next_counts,
+            desc_scans: next_desc_scans,
+            _oracle: next_oracle,
+        }
+    }
+
+    // Compare-and-delete on one shard DO (`rm(key, { expected })`):
+    // deletes only when the current value matches `expected`.
+    action rm_cas(self, s: Shard, k: Key, expected: Value) -> World {
+        let shard = self.shards[s];
+        let present = k in shard.kv.keys();
+        let value_matches = present && shard.kv[k] == expected;
+        let can_delete = if CHECK_RM_EXPECTED { value_matches } else { present };
+        require s in self._published && shard.writable_at(k) && shard.owns(k) && can_delete;
+        let next_oracle = if value_matches {
+            let remaining_oracle = self._oracle.keys() - {k};
+            { j -> self._oracle[j] for j in remaining_oracle }
+        } else {
+            self._oracle
+        };
+        let next_scans = {
+            id -> match self.scans[id] {
+                None => None,
+                Some(scan) => if value_matches { Some(scan.drop_pre(k)) } else { Some(scan) },
+            }
+            for id: ScanId
+        };
+        let next_counts = {
+            id -> match self.counts[id] {
+                None => None,
+                Some(cnt) => if value_matches { Some(cnt.drop_pre(k)) } else { Some(cnt) },
+            }
+            for id: CountId
+        };
+        let next_desc_scans = {
+            id -> match self.desc_scans[id] {
+                None => None,
+                Some(scan) => if value_matches { Some(scan.drop_pre(k)) } else { Some(scan) },
+            }
+            for id: DescScanId
+        };
+        Self {
+            ..self,
+            shards: self.shards.update(s, shard.rm(k)),
+            scans: next_scans,
+            counts: next_counts,
+            desc_scans: next_desc_scans,
+            _oracle: next_oracle,
+        }
+    }
+
+    // True when no other published shard is currently splitting into `target`.
+    fn is_exclusive_split_target(self, splitter: Shard, target: Shard) -> Bool {
+        all other in self._published {
+            other != splitter ==> match self.shards[other].status {
+                Splitting { right, .. } => right != target,
+                _ => true,
+            }
+        }
+    }
+
+    // Split step 1 (alarm on L): pick `mid` and a brand-new `r` (modeling `newUniqueId`),
+    // freeze [mid, hi), snapshot [mid, hi), and put the restore RPC on the wire.
+    action split_begin(self, s: Shard, r: Shard, mid: Bound) -> World {
+        let shard = self.shards[s];
+        let threshold_met = if SPLIT_AT == 0 { true } else { shard.kv.keys().len() >= 2 };
+        let target_fresh =
+            !(r in self._published)
+            && self.shards[r].status == Unused
+            && self.copy_rpc.never_sent(r);
+        require s in self._published && shard.status == Active;
+        require threshold_met && shard.is_valid_split_point(mid);
+        require target_fresh && self.is_exclusive_split_target(s, r);
+        Self {
+            ..self,
+            shards: self.shards.update(s, shard.start_split(mid, r)),
+            copy_rpc: self.copy_rpc.send(r, shard.copy_right(mid)),
+        }
+    }
+
+    // Split step 2 (RPC delivered to R, possibly retried or late after cutover):
+    // R restores the snapshot once; duplicate/late deliveries are ignored when IGNORE_LATE_COPY.
+    action split_copy(self, r: Shard) -> World {
+        require let Some(payload) = self.copy_rpc.sent[r];
+        let already_init = self.shards[r].status != Unused;
+        let next_shard = if IGNORE_LATE_COPY && already_init {
+            self.shards[r]
+        } else {
+            payload
+        };
+        Self { ..self, shards: self.shards.update(r, next_shard) }
+    }
+
+    // Split step 3 (cutover on L): shrink L, link L.right -> R, drop keys >= mid in one SQLite tx.
+    action split_commit(self, s: Shard) -> World {
+        let shard = self.shards[s];
+        require s in self._published;
+        require let Splitting { mid, right } = shard.status;
+        require if REQUIRE_RIGHT_ACTIVE { self.shards[right].status == Active } else { true };
+        Self {
+            ..self,
+            shards: self.shards.update(s, shard.commit_split(mid, right)),
+            _published: self._published | {right},
+            _owner: {
+                k -> if mid <= k && k < shard.hi { right } else { self._owner[k] }
+                for k: Key
+            },
+        }
+    }
+
+    // Failed split recovery (on L): cancel Splitting back to Active, unfreezing [mid, hi).
+    // Any copy already sent to `right` stays an unreachable orphan (never reused).
+    action split_abort(self, s: Shard) -> World {
+        let shard = self.shards[s];
+        require s in self._published;
+        require let Splitting { .. } = shard.status;
+        Self { ..self, shards: self.shards.update(s, shard.abort_split()) }
+    }
+
+    // Start a keyset scan at shard 0, remembering what was already committed in `_pre`.
+    // Also allows a finished scan (cursor == KEYS) to start a consecutive scan.
+    action scan_start(self, id: ScanId) -> World {
+        let ready = match self.scans[id] {
+            None => true,
+            Some(scan) => scan.cursor == KEYS,
+        };
+        require ready;
+        Self { ..self, scans: self.scans.update(id, Some(Scan::start(self._oracle.keys()))) }
+    }
+
+    // Emit the smallest key >= cursor from the scanner's current shard.
+    action scan_emit(self, id: ScanId, k: Key) -> World {
+        require let Some(scan) = self.scans[id];
+        let shard = self.shards[scan.shard];
+        require scan.cursor < shard.hi && k >= scan.cursor && k in shard.kv.keys();
+        require all j in shard.kv.keys() { j >= scan.cursor ==> k <= j };
+        Self { ..self, scans: self.scans.update(id, Some(scan.emit(k))) }
+    }
+
+    // Advance the scanner to the next sibling when MOVED or out of keys in this shard.
+    action scan_advance(self, id: ScanId) -> World {
+        require let Some(scan) = self.scans[id];
+        require scan.cursor < KEYS;
+        let shard = self.shards[scan.shard];
+        require scan.cursor >= shard.hi || (all j in shard.kv.keys() { j < scan.cursor });
+        Self { ..self, scans: self.scans.update(id, Some(scan.advance(shard))) }
+    }
+
+    // Start an exact prefix/range count over [start, end_bound) from shard 0.
+    action count_start(self, id: CountId, start: Bound, end_bound: Bound) -> World {
+        let ready = match self.counts[id] {
+            None => true,
+            Some(cnt) => cnt.cursor == cnt.end_bound,
+        };
+        require ready && start < end_bound;
+        let started = RangeCount::start_range(start, end_bound, self._oracle.keys());
+        Self { ..self, counts: self.counts.update(id, Some(started)) }
+    }
+
+    // Count keys owned by the current shard in [cursor, min(shard.hi, end_bound)) and advance right.
+    action count_step(self, id: CountId) -> World {
+        require let Some(cnt) = self.counts[id];
+        require cnt.cursor < cnt.end_bound;
+        let shard = self.shards[cnt.shard];
+        Self { ..self, counts: self.counts.update(id, Some(cnt.step(shard))) }
+    }
+
+    // Start a descending keyset scan from any published shard (modeling cold or warm route cache).
+    // Also allows a finished descending scan (cursor == 0) to start a consecutive scan.
+    action desc_scan_start(self, id: DescScanId, start_shard: Shard) -> World {
+        let ready = match self.desc_scans[id] {
+            None => true,
+            Some(scan) => scan.cursor == 0,
+        };
+        require ready && start_shard in self._published;
+        Self {
+            ..self,
+            desc_scans: self.desc_scans.update(id, Some(DescScan::start(start_shard, self._oracle.keys()))),
+        }
+    }
+
+    // Lehman-Yao right-chase for descending scans: when `cursor > shard.hi`, follow `shard.right`.
+    action desc_scan_chase(self, id: DescScanId) -> World {
+        require let Some(scan) = self.desc_scans[id];
+        require scan.cursor > 0;
+        let shard = self.shards[scan.shard];
+        require scan.cursor > shard.hi;
+        require let Some(next_shard) = shard.right;
+        Self {
+            ..self,
+            desc_scans: self.desc_scans.update(id, Some(scan.chase_right(next_shard))),
+        }
+    }
+
+    // Emit the largest key < cursor from the descending scanner's current shard.
+    // When `CHASE_RIGHT_DESC` is true, requires `cursor <= shard.hi` (must right-chase first).
+    action desc_scan_emit(self, id: DescScanId, key: Key) -> World {
+        require let Some(scan) = self.desc_scans[id];
+        require scan.cursor > 0;
+        let shard = self.shards[scan.shard];
+        require (!CHASE_RIGHT_DESC || scan.cursor <= shard.hi) && key < scan.cursor && key in shard.kv.keys();
+        require all other in shard.kv.keys() { other < scan.cursor ==> other <= key };
+        Self {
+            ..self,
+            desc_scans: self.desc_scans.update(id, Some(scan.emit(key))),
+        }
+    }
+
+    // Once the current shard has no remaining keys < cursor, step left to any published
+    // predecessor shard with `predecessor.lo < shard.lo` (or finish at cursor == 0 on shard.lo == 0).
+    // If `predecessor` has since split (`predecessor.hi < shard.lo`), `desc_scan_chase` recovers safely.
+    action desc_scan_step_left(self, id: DescScanId, predecessor: Shard) -> World {
+        require let Some(scan) = self.desc_scans[id];
+        require scan.cursor > 0;
+        let shard = self.shards[scan.shard];
+        require !CHASE_RIGHT_DESC || scan.cursor <= shard.hi;
+        require all other in shard.kv.keys() { other >= scan.cursor };
+        let next_cursor = shard.lo;
+        let predecessor_valid = if next_cursor == 0 {
+            predecessor == 0
+        } else {
+            predecessor in self._published && self.shards[predecessor].lo < next_cursor
+        };
+        require predecessor_valid;
+        Self {
+            ..self,
+            desc_scans: self.desc_scans.update(id, Some(scan.step_left(next_cursor, predecessor))),
+        }
+    }
+
+    // Any shard step, scan step, count step, or desc scan step can interleave in any order.
+    action next(self) -> World {
+        any {
+            any s: Shard {
+                any {
+                    any k: Key, v: Value { self.put(s, k, v) },
+                    any k: Key, expected: Option<Value>, next: Value { self.cas(s, k, expected, next) },
+                    any k: Key { self.rm(s, k) },
+                    any k: Key, expected: Value { self.rm_cas(s, k, expected) },
+                    any r: Shard, mid: Bound { self.split_begin(s, r, mid) },
+                    self.split_copy(s),
+                    self.split_commit(s),
+                    self.split_abort(s),
+                }
+            },
+            any id: ScanId {
+                any {
+                    self.scan_start(id),
+                    any k: Key { self.scan_emit(id, k) },
+                    self.scan_advance(id),
+                }
+            },
+            any id: CountId {
+                any {
+                    any start: Bound, end_bound: Bound { self.count_start(id, start, end_bound) },
+                    self.count_step(id),
+                }
+            },
+            any id: DescScanId {
+                any {
+                    any start_shard: Shard { self.desc_scan_start(id, start_shard) },
+                    self.desc_scan_chase(id),
+                    any key: Key { self.desc_scan_emit(id, key) },
+                    any predecessor: Shard { self.desc_scan_step_left(id, predecessor) },
+                }
+            },
+        }
+    }
+
+    // Every key belongs to its published owner, and published shards never overlap.
+    fn partition_ok(self) -> Bool {
+        let published = self._published;
+        let every_key_owned = all k: Key {
+            let owner = self._owner[k];
+            owner in published && self.shards[owner].owns(k)
+        };
+        let shards_disjoint = all s1 in published, s2 in published {
+            s1 != s2 ==> self.shards[s1].is_disjoint_from(self.shards[s2])
+        };
+        every_key_owned && shards_disjoint
+    }
+
+    // Published shards form one contiguous, strictly increasing chain from 0 to KEYS.
+    fn blink_chain_ok(self) -> Bool {
+        let root_starts_at_zero = 0 in self._published && self.shards[0].lo == 0;
+        let links_contiguous = all s in self._published {
+            let shard = self.shards[s];
+            let non_empty_active = shard.status != Unused && shard.lo < shard.hi;
+            let right_link_valid = match shard.right {
+                None => shard.hi == KEYS,
+                Some(next_shard) =>
+                    next_shard in self._published && self.shards[next_shard].lo == shard.hi,
+            };
+            non_empty_active && right_link_valid
+        };
+        root_starts_at_zero && links_contiguous
+    }
+
+    // Every acknowledged write is present with its exact value in its owning shard.
+    fn all_writes_preserved(self) -> Bool {
+        all k in self._oracle.keys() {
+            let owner = self._owner[k];
+            let shard = self.shards[owner];
+            k in shard.kv.keys() && shard.kv[k] == self._oracle[k]
+        }
+    }
+
+    // Every scan never emits duplicates or phantoms, stays ordered, and never skips pre-existing keys.
+    fn scan_ok(self) -> Bool {
+        all id: ScanId {
+            match self.scans[id] {
+                None => true,
+                Some(scan) => {
+                    let no_duplicates = !scan._dup;
+                    let no_phantoms = scan.seen <= self._ever;
+                    let seen_behind_cursor = all k in scan.seen { k < scan.cursor };
+                    let no_pre_keys_skipped = all k in scan._pre { k < scan.cursor ==> k in scan.seen };
+                    no_duplicates && no_phantoms && seen_behind_cursor && no_pre_keys_skipped
+                },
+            }
+        }
+    }
+
+    // Every descending scan never emits duplicates or phantoms, stays reverse-ordered,
+    // and never skips pre-existing keys even across concurrent splits.
+    fn desc_scan_ok(self) -> Bool {
+        all id: DescScanId {
+            match self.desc_scans[id] {
+                None => true,
+                Some(scan) => {
+                    let no_duplicates = !scan._dup;
+                    let no_phantoms = scan.seen <= self._ever;
+                    let seen_ahead_of_cursor = all key in scan.seen { key >= scan.cursor };
+                    let no_pre_keys_skipped = all key in scan._pre { key >= scan.cursor ==> key in scan.seen };
+                    no_duplicates && no_phantoms && seen_ahead_of_cursor && no_pre_keys_skipped
+                },
+            }
+        }
+    }
+
+    // Inductive helper: shard rows stay inside their own range and match the oracle.
+    fn kv_matches_oracle(self) -> Bool {
+        all s in self._published {
+            let shard = self.shards[s];
+            all k in shard.kv.keys() {
+                shard.owns(k) && k in self._oracle.keys() && shard.kv[k] == self._oracle[k]
+            }
+        }
+    }
+
+    // Inductive helper: in-flight splits target distinct unpublished shards whose wire payloads
+    // and restored copies match the parent's [mid, hi).
+    fn splitting_ok(self) -> Bool {
+        all s in self._published {
+            let shard = self.shards[s];
+            match shard.status {
+                Splitting { mid, right } => {
+                    let right_shard = self.shards[right];
+                    let mid_in_range = shard.is_valid_split_point(mid);
+                    let right_unpublished = !(right in self._published);
+                    let right_exclusive = self.is_exclusive_split_target(s, right);
+                    let wire_payload_matches = match self.copy_rpc.sent[right] {
+                        None => false,
+                        Some(msg) => shard.matches_right_copy(mid, msg),
+                    };
+                    let right_ready_or_unused =
+                        right_shard.status == Unused || shard.matches_right_copy(mid, right_shard);
+                    mid_in_range
+                        && right_unpublished
+                        && right_exclusive
+                        && wire_payload_matches
+                        && right_ready_or_unused
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // Inductive helper: every shard slot has an entry on the copy RPC wire.
+    fn copy_rpc_ok(self) -> Bool {
+        all s: Shard { s in self.copy_rpc.sent.keys() }
+    }
+
+    // Jurisdiction invariant: every non-unused shard and every in-flight split copy RPC
+    // stays pinned to the table's jurisdiction (child splits never escape EU / FedRAMP).
+    fn jurisdiction_preserved(self) -> Bool {
+        let shards_ok = all s: Shard {
+            self.shards[s].status != Unused ==> self.shards[s].jurisdiction == TABLE_JURISDICTION
+        };
+        let wire_ok = all s: Shard {
+            match self.copy_rpc.sent[s] {
+                None => true,
+                Some(payload) => payload.jurisdiction == TABLE_JURISDICTION,
+            }
+        };
+        shards_ok && wire_ok
+    }
+
+    // Every prefix/range count never double-counts, never counts phantoms or out-of-range keys,
+    // and never skips pre-existing keys across concurrent splits.
+    fn count_ok(self) -> Bool {
+        all id: CountId {
+            match self.counts[id] {
+                None => true,
+                Some(cnt) => {
+                    let no_duplicates = !cnt._dup;
+                    let no_phantoms = cnt.counted <= self._ever;
+                    let counted_in_range = all k in cnt.counted { cnt.start <= k && k < cnt.cursor };
+                    let no_pre_keys_skipped = all k in cnt._pre {
+                        (cnt.start <= k && k < cnt.cursor) ==> k in cnt.counted
+                    };
+                    no_duplicates && no_phantoms && counted_in_range && no_pre_keys_skipped
+                },
+            }
+        }
+    }
+
+    // Inductive helper: every scan/count cursor stays at or ahead of its shard's `lo`,
+    // and `_pre` stays in `_oracle`.
+    fn scan_inductive(self) -> Bool {
+        let oracle_in_ever = self._oracle.keys() <= self._ever;
+        let scans_valid = all id: ScanId {
+            match self.scans[id] {
+                None => true,
+                Some(scan) => {
+                    let target_published = scan.shard in self._published;
+                    let cursor_at_or_past_lo = self.shards[scan.shard].lo <= scan.cursor;
+                    let pre_in_oracle = scan._pre <= self._oracle.keys();
+                    target_published && cursor_at_or_past_lo && pre_in_oracle
+                },
+            }
+        };
+        let counts_valid = all id: CountId {
+            match self.counts[id] {
+                None => true,
+                Some(cnt) => {
+                    let target_published = cnt.shard in self._published;
+                    let bounds_valid = cnt.start <= cnt.cursor && cnt.cursor <= cnt.end_bound && cnt.start < cnt.end_bound;
+                    let cursor_at_or_past_lo = self.shards[cnt.shard].lo <= cnt.cursor;
+                    let pre_in_oracle = cnt._pre <= self._oracle.keys();
+                    target_published && bounds_valid && cursor_at_or_past_lo && pre_in_oracle
+                },
+            }
+        };
+        let desc_scans_valid = all id: DescScanId {
+            match self.desc_scans[id] {
+                None => true,
+                Some(scan) => {
+                    let target_published = scan.shard in self._published;
+                    let cursor_at_or_past_lo = self.shards[scan.shard].lo <= scan.cursor;
+                    let pre_in_oracle = scan._pre <= self._oracle.keys();
+                    target_published && cursor_at_or_past_lo && pre_in_oracle
+                },
+            }
+        };
+        oracle_in_ever && scans_valid && counts_valid && desc_scans_valid
+    }
+
+    // Sanity check: writes below `mid` really can run while a shard is splitting.
+    fn can_put_left_while_splitting() -> Temporal {
+        possibly(|world: World| exists shard: Shard, k: Key, v: Value {
+            match world.shards[shard].status {
+                Splitting { mid, .. } => k < mid && enabled(world.put(shard, k, v)),
+                _ => false,
+            }
+        })
+    }
+}
+
+model small_idempotent {
+    const KEYS = 3;
+    const VALUES = 2;
+    const SPLIT_AT = 0;
+    const FREEZE_RIGHT = true;
+    const IGNORE_LATE_COPY = true;
+    const REQUIRE_RIGHT_ACTIVE = true;
+    const SCANS = 0;
+    const COUNTS = 0;
+    const CHASE_RIGHT = true;
+    const DESC_SCANS = 0;
+    const CHASE_RIGHT_DESC = true;
+    const CHECK_RM_EXPECTED = true;
+    const PRESERVE_JURISDICTION = true;
+    const TABLE_JURISDICTION = 1;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::partition_ok,
+        World::blink_chain_ok,
+        World::all_writes_preserved,
+        World::jurisdiction_preserved,
+        World::scan_ok,
+        World::count_ok,
+        World::desc_scan_ok,
+    ];
+    properties = [World::can_put_left_while_splitting];
+    deadlock = false;
+}
+
+model size_splits {
+    ..small_idempotent;
+    const KEYS = 3;
+    const VALUES = 1;
+    const SPLIT_AT = 2;
+}
+
+model scan_splits {
+    ..small_idempotent;
+    const KEYS = 3;
+    const VALUES = 1;
+    const SPLIT_AT = 2;
+    const SCANS = 1;
+    properties = [];
+}
+
+model count_splits {
+    ..small_idempotent;
+    const KEYS = 2;
+    const VALUES = 1;
+    const SPLIT_AT = 2;
+    const COUNTS = 1;
+    properties = [];
+}
+
+model desc_scan_splits {
+    ..small_idempotent;
+    const KEYS = 3;
+    const VALUES = 1;
+    const SPLIT_AT = 2;
+    const DESC_SCANS = 1;
+    properties = [];
+}
+
+model concurrent_scans {
+    ..scan_splits;
+    const KEYS = 2;
+    const SCANS = 2;
+}
+
+model unbounded {
+    const SPLIT_AT = 0;
+    const FREEZE_RIGHT = true;
+    const IGNORE_LATE_COPY = true;
+    const REQUIRE_RIGHT_ACTIVE = true;
+    const CHASE_RIGHT = true;
+    const CHASE_RIGHT_DESC = true;
+    const CHECK_RM_EXPECTED = true;
+    const PRESERVE_JURISDICTION = true;
+    assumptions = [keys_positive];
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::partition_ok,
+        World::blink_chain_ok,
+        World::all_writes_preserved,
+        World::jurisdiction_preserved,
+        World::scan_ok,
+        World::count_ok,
+        World::desc_scan_ok,
+    ];
+    inductive = [
+        World::partition_ok,
+        World::blink_chain_ok,
+        World::all_writes_preserved,
+        World::jurisdiction_preserved,
+        World::scan_ok,
+        World::count_ok,
+        World::desc_scan_ok,
+        World::kv_matches_oracle,
+        World::splitting_ok,
+        World::copy_rpc_ok,
+        World::scan_inductive,
+    ];
+    deadlock = false;
+}
+
+model bug_no_freeze {
+    ..small_idempotent;
+    const FREEZE_RIGHT = false;
+    properties = [];
+    expect = invariant(World::all_writes_preserved);
+}
+
+model bug_late_copy_overwrites {
+    ..small_idempotent;
+    const VALUES = 1;
+    const IGNORE_LATE_COPY = false;
+    properties = [];
+    expect = invariant(World::all_writes_preserved);
+}
+
+model bug_scan_no_chase {
+    ..scan_splits;
+    const CHASE_RIGHT = false;
+    expect = invariant(World::scan_ok);
+}
+
+model bug_count_no_chase {
+    ..count_splits;
+    const CHASE_RIGHT = false;
+    expect = invariant(World::count_ok);
+}
+
+model bug_desc_trust_left {
+    ..desc_scan_splits;
+    const CHASE_RIGHT_DESC = false;
+    expect = invariant(World::desc_scan_ok);
+}
+
+model bug_commit_uncopied_right {
+    ..small_idempotent;
+    const VALUES = 1;
+    const REQUIRE_RIGHT_ACTIVE = false;
+    properties = [];
+    expect = invariant(World::partition_ok);
+}
+
+model bug_rm_cas_ignores_expected {
+    ..small_idempotent;
+    const CHECK_RM_EXPECTED = false;
+    properties = [];
+    expect = invariant(World::all_writes_preserved);
+}
+
+model bug_split_drops_jurisdiction {
+    ..small_idempotent;
+    const VALUES = 1;
+    const PRESERVE_JURISDICTION = false;
+    properties = [];
+    expect = invariant(World::jurisdiction_preserved);
+}

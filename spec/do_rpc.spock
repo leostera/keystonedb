@@ -1,0 +1,23 @@
+// Unreliable RPC channel: once sent, a message stays deliverable (0, 1, or many
+// times, even late) to model retries, duplicates, and timeouts.
+
+type Dest;
+type Msg;
+
+struct Channel {
+    sent: Map<Dest, Option<Msg>>,
+}
+
+impl Channel {
+    fn empty() -> Channel {
+        Channel { sent: { d -> None for d: Dest } }
+    }
+
+    fn send(self, dest: Dest, msg: Msg) -> Channel {
+        Channel { sent: self.sent.update(dest, Some(msg)) }
+    }
+
+    fn never_sent(self, dest: Dest) -> Bool {
+        self.sent[dest] == None
+    }
+}

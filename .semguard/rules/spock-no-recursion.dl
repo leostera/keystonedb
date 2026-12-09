@@ -1,0 +1,43 @@
+% Spock `fn` definitions must not be recursive (directly or mutually).
+%
+% `spock prove` lowers functions to first-order SMT formulas and rejects
+% recursive functions. Replace recursive reachability/walks with:
+%   1. A ghost set/field plus a local `all` invariant (e.g. `published` + contiguous `.right` links).
+%   2. A Skolem map (e.g. `owner: Map<Key, Shard>`) to avoid `all ... { any ... }` quantifier alternation.
+
+in_fn(FnNode, Body) :-
+    spock:node(FnNode, "fn_item", _, _, _),
+    spock:parent(Body, FnNode, "body", _).
+in_fn(FnNode, Child) :-
+    in_fn(FnNode, Parent),
+    spock:parent(Child, Parent, _, _).
+
+fn_name(Sym, File, FnNode, Name) :-
+    spock:decl_node(Sym, FnNode),
+    spock:node(FnNode, "fn_item", _, _, _),
+    module_of(Sym, File),
+    spock:parent(NameNode, FnNode, "name", _),
+    spock:text(NameNode, Name).
+
+fn_calls_name(CallerSym, File, CalleeName) :-
+    fn_name(CallerSym, File, FnNode, _),
+    in_fn(FnNode, Call),
+    spock:node(Call, "call_expr", _, _, _),
+    spock:parent(Callee, Call, "callee", _),
+    spock:text(Callee, CalleeName).
+
+fn_calls_name(CallerSym, File, CalleeName) :-
+    fn_name(CallerSym, File, FnNode, _),
+    in_fn(FnNode, Call),
+    spock:node(Call, "method_expr", _, _, _),
+    spock:parent(Method, Call, "method", _),
+    spock:text(Method, CalleeName).
+
+fn_edge(A, B) :-
+    fn_calls_name(A, File, CalleeName),
+    fn_name(B, File, _, CalleeName).
+
+reaches(A, B) :- fn_edge(A, B).
+reaches(A, C) :- reaches(A, B), fn_edge(B, C).
+
+reaches(Sym, Sym), defined_at(Sym, File, Line)

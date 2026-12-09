@@ -1,0 +1,382 @@
+// KEYSTONE Router & Isolate Cache — out-of-order, duplicated, and partial split notices.
+//
+// Whenever a leaf shard commits a split at `mid` -> `right`, it sends an async
+// SplitNotice(mid, right) to the Router (and returns MOVED to Worker isolates).
+// Because splits only subdivide ranges and never move left, each `mid -> right`
+// mapping is immutable: both the Router DO and every Worker isolate's RAM cache
+// are grow-only maps where updates commute, duplicates are harmless, and any
+// partial/stale subset still routes `k` to a shard with `shard.lo <= k`.
+
+const KEYS: Int;                  // keyspace 0..KEYS
+const INSERT_AT_MID: Bool;        // bug toggle: key notice by `mid` (true) vs overwriting `lo` (false)
+const CHECK_STATS_MONOTONIC: Bool;// bug toggle: ignore stale/out-of-order shard stats reports
+const MAX_SEQ: Int;               // max per-epoch telemetry report sequence in bounded BFS
+
+const SHARDS: Int = KEYS;
+
+type Key = 0..KEYS;
+type Bound = 0..=KEYS;
+type Shard = 0..SHARDS;
+
+// Minimal leaf range + monotonic telemetry metadata needed to model splits, routing, and 1-RPC stats.
+struct LeafRange {
+    active: Bool,
+    lo: Bound,
+    hi: Bound,
+    right: Option<Shard>,
+    epoch: Int,
+    seq: Int,
+}
+
+impl LeafRange {
+    fn root() -> LeafRange {
+        LeafRange { active: true, lo: 0, hi: KEYS, right: None, epoch: 0, seq: 0 }
+    }
+
+    fn unused() -> LeafRange {
+        LeafRange { active: false, lo: 0, hi: 0, right: None, epoch: 0, seq: 0 }
+    }
+
+    fn is_valid_split(self, mid: Bound) -> Bool {
+        self.lo < mid && mid < self.hi
+    }
+
+    fn right_half(self, mid: Bound) -> LeafRange {
+        LeafRange { active: true, lo: mid, hi: self.hi, right: self.right, epoch: 0, seq: 0 }
+    }
+
+    fn left_half(self, mid: Bound, right: Shard) -> LeafRange {
+        LeafRange {
+            active: true,
+            lo: self.lo,
+            hi: mid,
+            right: Some(right),
+            epoch: self.epoch + 1,
+            seq: 0,
+        }
+    }
+
+    fn bump_seq(self) -> LeafRange {
+        LeafRange { ..self, seq: self.seq + 1 }
+    }
+}
+
+// Monotonic shard stats stored in the Router for 1-RPC /stats.
+struct ShardStats {
+    epoch: Int,
+    seq: Int,
+    lo: Bound,
+    hi: Bound,
+}
+
+impl ShardStats {
+    fn is_newer_than(self, prev: ShardStats) -> Bool {
+        self.epoch > prev.epoch || (self.epoch == prev.epoch && self.seq > prev.seq)
+    }
+
+    fn is_at_least(self, prev: ShardStats) -> Bool {
+        self.epoch > prev.epoch || (self.epoch == prev.epoch && self.seq >= prev.seq)
+    }
+}
+
+// Async telemetry report sent from a leaf shard to the Router (on splits or heartbeats).
+struct StatsReport {
+    shard: Shard,
+    stats: ShardStats,
+}
+
+// Async notification sent from a leaf to the Router after a split commits.
+struct SplitNotice {
+    lo: Bound,
+    mid: Bound,
+    right: Shard,
+}
+
+// Unreliable notice + stats report wire: messages may arrive in any order, multiple times, or never.
+struct NoticeWire {
+    sent: Set<SplitNotice>,
+    stats: Set<StatsReport>,
+}
+
+impl NoticeWire {
+    fn empty() -> NoticeWire {
+        NoticeWire { sent: {}, stats: {} }
+    }
+
+    fn send(self, notice: SplitNotice) -> NoticeWire {
+        NoticeWire { ..self, sent: self.sent | {notice} }
+    }
+
+    fn send_stats(self, report: StatsReport) -> NoticeWire {
+        NoticeWire { ..self, stats: self.stats | {report} }
+    }
+}
+
+// Whole-system world: leaf ranges, async split-notice + stats wire, Router routing table + shard stats,
+// and an isolate RAM cache (learned lazily from Router or MOVED).
+struct World {
+    leaves: Map<Shard, LeafRange>,
+    wire: NoticeWire,
+    router: Map<Key, Shard>,
+    router_stats: Map<Shard, ShardStats>,
+    isolate: Map<Key, Shard>,
+    _published: Set<Shard>,
+    _max_stats: Map<Shard, ShardStats>,
+}
+
+fn keys_positive() -> Bool {
+    KEYS >= 1 && MAX_SEQ >= 1
+}
+
+impl World {
+    action init() -> World {
+        let root_stats = ShardStats { epoch: 0, seq: 0, lo: 0, hi: KEYS };
+        World {
+            leaves: { s -> if s == 0 { LeafRange::root() } else { LeafRange::unused() } for s: Shard },
+            wire: NoticeWire::empty(),
+            router: { 0 -> 0 },
+            router_stats: { 0 -> root_stats },
+            isolate: { 0 -> 0 },
+            _published: {0},
+            _max_stats: { 0 -> root_stats },
+        }
+    }
+
+    // A published leaf commits a split at `mid` into a fresh `r`, emitting a SplitNotice
+    // plus post-split ShardStats reports for both `s` (epoch+1, hi=mid) and `r` (epoch=0, hi=old_hi).
+    action leaf_split(self, s: Shard, r: Shard, mid: Bound) -> World {
+        let leaf = self.leaves[s];
+        let target_fresh = !(r in self._published) && !self.leaves[r].active;
+        require s in self._published && leaf.is_valid_split(mid) && target_fresh;
+        let notice = SplitNotice { lo: leaf.lo, mid, right: r };
+        let next_left = leaf.left_half(mid, r);
+        let next_right = leaf.right_half(mid);
+        let left_report = StatsReport {
+            shard: s,
+            stats: ShardStats { epoch: next_left.epoch, seq: next_left.seq, lo: next_left.lo, hi: next_left.hi },
+        };
+        let right_report = StatsReport {
+            shard: r,
+            stats: ShardStats { epoch: next_right.epoch, seq: next_right.seq, lo: next_right.lo, hi: next_right.hi },
+        };
+        let next_leaves = self.leaves.update(r, next_right).update(s, next_left);
+        Self {
+            ..self,
+            leaves: next_leaves,
+            wire: self.wire.send(notice).send_stats(left_report).send_stats(right_report),
+            _published: self._published | {r},
+        }
+    }
+
+    // A published leaf records a periodic telemetry heartbeat (monotonic seq within its epoch).
+    action leaf_report_stats(self, s: Shard) -> World {
+        let leaf = self.leaves[s];
+        require s in self._published && leaf.seq < MAX_SEQ;
+        let next_leaf = leaf.bump_seq();
+        let report = StatsReport {
+            shard: s,
+            stats: ShardStats { epoch: next_leaf.epoch, seq: next_leaf.seq, lo: next_leaf.lo, hi: next_leaf.hi },
+        };
+        Self {
+            ..self,
+            leaves: self.leaves.update(s, next_leaf),
+            wire: self.wire.send_stats(report),
+        }
+    }
+
+    // Router receives any previously sent StatsReport (possibly out of order or duplicated).
+    action router_apply_stats(self) -> World {
+        let report = one_of(self.wire.stats);
+        let is_newer = if report.shard in self.router_stats.keys() {
+            report.stats.is_newer_than(self.router_stats[report.shard])
+        } else {
+            true
+        };
+        let should_apply = if CHECK_STATS_MONOTONIC { is_newer } else { true };
+        let next_router_stats = if should_apply {
+            self.router_stats.update(report.shard, report.stats)
+        } else {
+            self.router_stats
+        };
+        let ghost_newer = if report.shard in self._max_stats.keys() {
+            report.stats.is_newer_than(self._max_stats[report.shard])
+        } else {
+            true
+        };
+        let next_max_stats = if ghost_newer {
+            self._max_stats.update(report.shard, report.stats)
+        } else {
+            self._max_stats
+        };
+        Self {
+            ..self,
+            router_stats: next_router_stats,
+            _max_stats: next_max_stats,
+        }
+    }
+
+    // Router receives any previously sent SplitNotice (possibly out of order or duplicated).
+    action router_apply(self) -> World {
+        let notice = one_of(self.wire.sent);
+        let key = if INSERT_AT_MID { notice.mid } else { notice.lo };
+        require key < KEYS;
+        let next_router = if key in self.router.keys() && INSERT_AT_MID {
+            self.router
+        } else {
+            self.router.update(key, notice.right)
+        };
+        Self { ..self, router: next_router }
+    }
+
+    // Worker isolate learns any entry from Router (or from a leaf's MOVED notice), out of order.
+    action isolate_learn(self) -> World {
+        let notice = one_of(self.wire.sent);
+        let key = if INSERT_AT_MID { notice.mid } else { notice.lo };
+        require key < KEYS;
+        let next_isolate = if key in self.isolate.keys() && INSERT_AT_MID {
+            self.isolate
+        } else {
+            self.isolate.update(key, notice.right)
+        };
+        Self { ..self, isolate: next_isolate }
+    }
+
+    // Worker isolate gets evicted and boots cold with only the root entry `{ 0 -> 0 }`.
+    action isolate_evict(self) -> World {
+        Self { ..self, isolate: { 0 -> 0 } }
+    }
+
+    action next(self) -> World {
+        any {
+            any s: Shard, r: Shard, mid: Bound { self.leaf_split(s, r, mid) },
+            any s: Shard { self.leaf_report_stats(s) },
+            self.router_apply(),
+            self.router_apply_stats(),
+            self.isolate_learn(),
+            self.isolate_evict(),
+        }
+    }
+
+    // True when `table` picks `entry_key` as the largest split key <= `k`.
+    fn routes_via(table: Map<Key, Shard>, k: Key, entry_key: Key) -> Bool {
+        let is_present = entry_key in table.keys() && entry_key <= k;
+        let is_largest = all other in table.keys() { other <= k ==> other <= entry_key };
+        is_present && is_largest
+    }
+
+    // Every table entry points to a published shard whose `lo` equals that entry key,
+    // so looking up any `k` ALWAYS lands at a shard with `shard.lo <= k` (never overshoots).
+    fn table_safe(self, table: Map<Key, Shard>) -> Bool {
+        let has_root = 0 in table.keys() && table[0] == 0;
+        let entries_valid = all p in table.keys() {
+            let target = table[p];
+            target in self._published && self.leaves[target].lo == p
+        };
+        let never_overshoots = all k: Key, p: Key {
+            World::routes_via(table, k, p) ==> {
+                let target = table[p];
+                target in self._published && self.leaves[target].lo <= k
+            }
+        };
+        has_root && entries_valid && never_overshoots
+    }
+
+    // Both Router and any stale/evicted Worker isolate always land at or left of `k`'s owner.
+    fn routing_never_overshoots(self) -> Bool {
+        self.table_safe(self.router) && self.table_safe(self.isolate)
+    }
+
+    // Published leaves form a contiguous B-link chain from 0 to KEYS.
+    fn leaves_ok(self) -> Bool {
+        let root_ok = 0 in self._published && self.leaves[0].lo == 0;
+        let chain_ok = all s in self._published {
+            let leaf = self.leaves[s];
+            let valid_range = leaf.active && leaf.lo < leaf.hi;
+            let right_valid = match leaf.right {
+                None => leaf.hi == KEYS,
+                Some(next_leaf) =>
+                    next_leaf in self._published && self.leaves[next_leaf].lo == leaf.hi,
+            };
+            valid_range && right_valid
+        };
+        root_ok && chain_ok
+    }
+
+    // Inductive helper: every notice and stats report ever sent matches published shard geometry
+    // and has an epoch/seq no greater than the shard's current epoch/seq.
+    fn notices_ok(self) -> Bool {
+        let splits_ok = all notice in self.wire.sent {
+            notice.mid < KEYS
+            && notice.right in self._published
+            && self.leaves[notice.right].lo == notice.mid
+        };
+        let reports_ok = all report in self.wire.stats {
+            let leaf = self.leaves[report.shard];
+            let current = ShardStats { epoch: leaf.epoch, seq: leaf.seq, lo: leaf.lo, hi: leaf.hi };
+            report.shard in self._published
+                && report.stats.lo == leaf.lo
+                && report.stats.hi >= leaf.hi
+                && current.is_at_least(report.stats)
+        };
+        splits_ok && reports_ok
+    }
+
+    // Router shard stats are monotonic (never regress on stale/out-of-order reports)
+    // and always describe published shards with exact `lo` and non-under-reported `hi`.
+    fn stats_ok(self) -> Bool {
+        let domains_match = self.router_stats.keys() == self._max_stats.keys();
+        let entries_valid = all s in self.router_stats.keys() {
+            let stored = self.router_stats[s];
+            let max_seen = self._max_stats[s];
+            let leaf = self.leaves[s];
+            let current = ShardStats { epoch: leaf.epoch, seq: leaf.seq, lo: leaf.lo, hi: leaf.hi };
+            s in self._published
+                && stored.lo == leaf.lo
+                && stored.hi >= leaf.hi
+                && current.is_at_least(stored)
+                && stored.epoch == max_seen.epoch
+                && stored.seq == max_seen.seq
+        };
+        domains_match && entries_valid
+    }
+}
+
+model small {
+    const KEYS = 4;
+    const INSERT_AT_MID = true;
+    const CHECK_STATS_MONOTONIC = true;
+    const MAX_SEQ = 0;
+    init = World::init;
+    next = World::next;
+    invariants = [World::leaves_ok, World::routing_never_overshoots, World::stats_ok];
+    deadlock = false;
+}
+
+model small_stats {
+    ..small;
+    const KEYS = 2;
+    const MAX_SEQ = 1;
+}
+
+model unbounded {
+    const INSERT_AT_MID = true;
+    const CHECK_STATS_MONOTONIC = true;
+    assumptions = [keys_positive];
+    init = World::init;
+    next = World::next;
+    invariants = [World::leaves_ok, World::routing_never_overshoots, World::stats_ok];
+    inductive = [World::leaves_ok, World::routing_never_overshoots, World::stats_ok, World::notices_ok];
+    deadlock = false;
+}
+
+model bug_overwrite_lo {
+    ..small;
+    const INSERT_AT_MID = false;
+    expect = invariant(World::routing_never_overshoots);
+}
+
+model bug_stats_overwrite_stale {
+    ..small_stats;
+    const CHECK_STATS_MONOTONIC = false;
+    expect = invariant(World::stats_ok);
+}

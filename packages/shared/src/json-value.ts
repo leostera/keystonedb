@@ -1,0 +1,178 @@
+// Canonical JSON value encoding for KEYSTONE values.
+//
+// Enforces strict JSON serializability at the boundary (rejecting NaN, Infinity,
+// undefined, functions, symbols, bigints, non-plain objects, and cycles) and sorts
+// object keys deterministically so byte-level CAS comparisons are order-independent.
+
+import { bytesEqual } from "./tuple.js";
+
+export type JsonPrimitive = null | boolean | number | string;
+export interface JsonArray extends ReadonlyArray<JsonValue> {}
+export interface JsonObject {
+  readonly [key: string]: JsonValue;
+}
+export type JsonValue = JsonPrimitive | JsonArray | JsonObject;
+
+const MAX_JSON_DEPTH = 64;
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function isPlainObject(value: object): value is Record<string, unknown> {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function writeCanonicalJson(value: unknown, depth: number, seen: Set<object>): string {
+  if (value === null) return "null";
+
+  const kind = typeof value;
+  if (kind === "boolean") return value ? "true" : "false";
+  if (kind === "string") return JSON.stringify(value);
+  if (kind === "number") {
+    if (!Number.isFinite(value)) {
+      throw new TypeError("KEYSTONE JSON values must be finite numbers");
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+
+  if (kind !== "object" || value === undefined) {
+    throw new TypeError(`Unsupported KEYSTONE JSON value type: ${kind}`);
+  }
+
+  if (depth >= MAX_JSON_DEPTH) {
+    throw new RangeError(`KEYSTONE JSON value nesting exceeds maximum depth (${MAX_JSON_DEPTH})`);
+  }
+
+  const obj = value;
+  if (seen.has(obj)) {
+    throw new TypeError("Circular reference in KEYSTONE JSON value");
+  }
+
+  if (Array.isArray(obj)) {
+    seen.add(obj);
+    try {
+      const parts: string[] = [];
+      for (const item of obj) {
+        parts.push(writeCanonicalJson(item, depth + 1, seen));
+      }
+      return `[${parts.join(",")}]`;
+    } finally {
+      seen.delete(obj);
+    }
+  }
+
+  if (!isPlainObject(obj)) {
+    throw new TypeError("KEYSTONE JSON values must be plain objects, arrays, or JSON primitives");
+  }
+
+  seen.add(obj);
+  try {
+    const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts: string[] = [];
+    for (const key of keys) {
+      const prop = obj[key];
+      if (prop === undefined) {
+        throw new TypeError(`KEYSTONE JSON object property "${key}" cannot be undefined`);
+      }
+      parts.push(`${JSON.stringify(key)}:${writeCanonicalJson(prop, depth + 1, seen)}`);
+    }
+    return `{${parts.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+export function canonicalizeJson(value: JsonValue): string {
+  return writeCanonicalJson(value, 0, new Set<object>());
+}
+
+export function encodeJsonValue(value: JsonValue): Uint8Array {
+  return TEXT_ENCODER.encode(canonicalizeJson(value));
+}
+
+function validateParsedJson(value: unknown, depth: number): JsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError("Non-finite number in KEYSTONE JSON payload");
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (depth >= MAX_JSON_DEPTH) {
+    throw new RangeError(`KEYSTONE JSON value nesting exceeds maximum depth (${MAX_JSON_DEPTH})`);
+  }
+  if (Array.isArray(value)) {
+    const items: JsonValue[] = [];
+    for (const item of value) {
+      items.push(validateParsedJson(item, depth + 1));
+    }
+    return items;
+  }
+  if (typeof value === "object") {
+    const out: Record<string, JsonValue> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      Object.defineProperty(out, key, {
+        value: validateParsedJson(entry, depth + 1),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return out;
+  }
+  throw new RangeError("Invalid KEYSTONE JSON payload");
+}
+
+export function decodeJsonValue(bytes: Uint8Array): JsonValue {
+  let text: string;
+  try {
+    text = TEXT_DECODER.decode(bytes);
+  } catch {
+    throw new RangeError("Invalid UTF-8 in KEYSTONE JSON value");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new RangeError("Invalid JSON in KEYSTONE value");
+  }
+  return validateParsedJson(parsed, 0);
+}
+
+// Abstract canonical UTF-8 JSON value bytes stored inside KEYSTONE shards.
+export class EncodedValue {
+  readonly #bytes: Uint8Array;
+
+  private constructor(bytes: Uint8Array) {
+    this.#bytes = bytes;
+  }
+
+  static encode(value: JsonValue): EncodedValue {
+    return new EncodedValue(encodeJsonValue(value));
+  }
+
+  // Parse and re-canonicalize raw UTF-8 JSON bytes at a wire or storage boundary.
+  static parse(bytes: Uint8Array): EncodedValue {
+    const value = decodeJsonValue(bytes);
+    return new EncodedValue(encodeJsonValue(value));
+  }
+
+  get byteLength(): number {
+    return this.#bytes.length;
+  }
+
+  toBytes(): Uint8Array {
+    return new Uint8Array(this.#bytes);
+  }
+
+  decode(): JsonValue {
+    return decodeJsonValue(this.#bytes);
+  }
+
+  equals(other: EncodedValue): boolean {
+    return bytesEqual(this.#bytes, other.#bytes);
+  }
+}

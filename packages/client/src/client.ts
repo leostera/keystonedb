@@ -1,0 +1,849 @@
+// KEYSTONE Worker client with automatic MOVED healing, overload/split backoff, and keyset scans.
+
+import {
+  Cursor,
+  KeystoneInvalidScanLimitError,
+  KeystoneMaxHopsExceededError,
+  KeystoneOverloadedError,
+  KeystoneRetriesExceededError,
+  KEYSTONE_TRACE,
+  EncodedValue,
+  fromWireCountRangeResult,
+  fromWireGetResult,
+  fromWirePutResult,
+  fromWireRmResult,
+  fromWireRouteEntry,
+  fromWireScanPageResult,
+  OrderedTerm,
+  ScanCursor,
+  type JsonValue,
+  type LamportVersion,
+  type OverloadReason,
+  type ScanDirection,
+  type ShardId,
+  type TupleKey,
+  type WireCountRangeResult,
+  type WireGetResult,
+  type WirePutResult,
+  type WireRmResult,
+  type WireRouteEntry,
+  type WireScanPageResult,
+} from "@keystonedb/shared";
+import { createBackoffDelay, DEFAULT_BACKOFF_CONFIG, type BackoffConfig } from "./backoff-delay.js";
+import { IsolateRouteCache } from "./route-cache.js";
+
+const RUNTIME_OVERLOAD_RETRY_AFTER_MS = 1_000;
+
+// Cloudflare's runtime marks DO overload refusals with `overloaded: true` before the DO runs.
+function turnedAwayByRuntime(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "overloaded" in error &&
+    error.overloaded === true
+  );
+}
+
+export interface KeystoneShardClientStub {
+  put(
+    key: Uint8Array,
+    value: Uint8Array,
+    expected?: Uint8Array | null,
+    issuedAt?: number,
+    recordOutbox?: boolean,
+  ): Promise<WirePutResult>;
+  get(key: Uint8Array, issuedAt?: number): Promise<WireGetResult>;
+  rm(
+    key: Uint8Array,
+    expected?: Uint8Array,
+    issuedAt?: number,
+    recordOutbox?: boolean,
+  ): Promise<WireRmResult>;
+  scanPage(
+    cursor: Uint8Array,
+    endBound: Uint8Array | null,
+    limit: number,
+    issuedAt?: number,
+    traceScanId?: number,
+    direction?: ScanDirection,
+  ): Promise<WireScanPageResult>;
+  countRange?(
+    cursor: Uint8Array,
+    endBound: Uint8Array | null,
+    issuedAt?: number,
+    traceCountId?: number,
+  ): Promise<WireCountRangeResult>;
+}
+
+export interface KeystoneRouterClientStub {
+  snapshot(): Promise<readonly WireRouteEntry[]>;
+}
+
+export type PutCondition = { readonly ifAbsent: true } | { readonly expected: JsonValue };
+
+export type RmCondition = { readonly ifExists: true } | { readonly expected: JsonValue };
+
+export interface PutOptions {
+  readonly recordOutbox?: boolean;
+}
+
+export interface RmOptions {
+  readonly recordOutbox?: boolean;
+}
+
+export interface PutResult {
+  readonly swapped: boolean;
+  readonly value: JsonValue | undefined;
+  readonly previous: JsonValue | undefined;
+  readonly version?: LamportVersion;
+}
+
+export interface GetFoundResult {
+  readonly found: true;
+  readonly value: JsonValue;
+}
+
+export interface GetMissingResult {
+  readonly found: false;
+  readonly value: undefined;
+}
+
+export type GetResult = GetFoundResult | GetMissingResult;
+
+export interface RmResult {
+  readonly deleted: boolean;
+  readonly previous: JsonValue | undefined;
+  readonly version?: LamportVersion;
+}
+
+export interface ScanItem {
+  readonly key: OrderedTerm;
+  readonly value: JsonValue;
+}
+
+export interface ScanResult {
+  readonly entries: readonly ScanItem[];
+  readonly cursor: ScanCursor | null;
+}
+
+export interface ScanOptions {
+  readonly limit?: number;
+  readonly direction?: ScanDirection;
+  readonly traceScanId?: number;
+}
+
+export interface CountResult {
+  readonly count: number;
+}
+
+export interface CountOptions {
+  readonly traceCountId?: number;
+}
+
+export interface KeystoneClientConfig {
+  readonly defaultScanLimit: number;
+  readonly maxHops: number;
+  readonly maxRetries: number;
+  readonly routerRefreshAfterMoves: number;
+  readonly backoff: BackoffConfig;
+}
+
+export const DEFAULT_CLIENT_CONFIG: KeystoneClientConfig = {
+  defaultScanLimit: 100,
+  maxHops: 64,
+  maxRetries: 20,
+  routerRefreshAfterMoves: 2,
+  backoff: DEFAULT_BACKOFF_CONFIG,
+};
+
+export interface KeystoneClientOptions {
+  readonly rootShardId: ShardId;
+  readonly getShard: (shardId: ShardId) => KeystoneShardClientStub;
+  readonly router?: KeystoneRouterClientStub;
+  readonly cache?: IsolateRouteCache;
+  readonly defaultScanLimit?: number;
+  readonly maxHops?: number;
+  readonly maxRetries?: number;
+  readonly routerRefreshAfterMoves?: number;
+  readonly backoff?: Partial<BackoffConfig>;
+  readonly onRetryDelay?: (attempt: number) => Promise<void>;
+}
+
+export class KeystoneClient {
+  readonly cache: IsolateRouteCache;
+  private readonly getShard: (shardId: ShardId) => KeystoneShardClientStub;
+  private readonly router: KeystoneRouterClientStub | undefined;
+  private readonly defaultScanLimit: number;
+  private readonly maxHops: number;
+  private readonly maxRetries: number;
+  private readonly routerRefreshAfterMoves: number;
+  private readonly onRetryDelay: (attempt: number) => Promise<void>;
+
+  constructor(options: KeystoneClientOptions) {
+    this.cache = options.cache ?? new IsolateRouteCache(options.rootShardId);
+    this.getShard = options.getShard;
+    this.router = options.router;
+    this.defaultScanLimit = options.defaultScanLimit ?? DEFAULT_CLIENT_CONFIG.defaultScanLimit;
+    this.maxHops = options.maxHops ?? DEFAULT_CLIENT_CONFIG.maxHops;
+    this.maxRetries = options.maxRetries ?? DEFAULT_CLIENT_CONFIG.maxRetries;
+    this.routerRefreshAfterMoves =
+      options.routerRefreshAfterMoves ?? DEFAULT_CLIENT_CONFIG.routerRefreshAfterMoves;
+    this.onRetryDelay = options.onRetryDelay ?? createBackoffDelay(options.backoff);
+  }
+
+  async warmFromRouter(): Promise<void> {
+    if (this.router === undefined || this.cache.isWarmed()) return;
+    try {
+      await this.refreshFromRouter();
+    } catch {
+      // Router is best-effort; root shard + MOVED responses heal cold isolate caches.
+    }
+  }
+
+  // Coalesce concurrent snapshot refreshes on the shared IsolateRouteCache so concurrent
+  // requests on a cold or stale isolate do not thundering-herd the Router DO.
+  async refreshFromRouter(): Promise<boolean> {
+    const router = this.router;
+    if (router === undefined) return false;
+    return this.cache.refresh(async () => {
+      const routes = await router.snapshot();
+      return routes.map(fromWireRouteEntry);
+    });
+  }
+
+  private async nextShardAfterMoved(
+    target: OrderedTerm | Cursor,
+    splitKey: OrderedTerm,
+    rightShardId: ShardId,
+    movedCount: number,
+    alreadyRefreshed: boolean,
+  ): Promise<{ readonly shardId: ShardId; readonly refreshed: boolean }> {
+    this.cache.learn(splitKey, rightShardId);
+    if (
+      !alreadyRefreshed &&
+      this.router !== undefined &&
+      movedCount >= this.routerRefreshAfterMoves
+    ) {
+      try {
+        await this.refreshFromRouter();
+        return { shardId: this.cache.lookup(target).shardId, refreshed: true };
+      } catch {
+        // Router is a best-effort accelerator; fall back to B-link sibling chasing.
+        return { shardId: rightShardId, refreshed: true };
+      }
+    }
+    return { shardId: rightShardId, refreshed: alreadyRefreshed };
+  }
+
+  private async nextShardAfterMovedDesc(
+    endBound: Cursor | null,
+    splitKey: OrderedTerm,
+    rightShardId: ShardId,
+    movedCount: number,
+    alreadyRefreshed: boolean,
+  ): Promise<{ readonly shardId: ShardId; readonly refreshed: boolean }> {
+    this.cache.learn(splitKey, rightShardId);
+    if (
+      !alreadyRefreshed &&
+      this.router !== undefined &&
+      movedCount >= this.routerRefreshAfterMoves
+    ) {
+      try {
+        await this.refreshFromRouter();
+        return { shardId: this.cache.lookupBefore(endBound).shardId, refreshed: true };
+      } catch {
+        // Router is a best-effort accelerator; fall back to B-link sibling chasing.
+        return { shardId: rightShardId, refreshed: true };
+      }
+    }
+    return { shardId: rightShardId, refreshed: alreadyRefreshed };
+  }
+
+  async put(
+    key: TupleKey | OrderedTerm,
+    value: JsonValue,
+    condition?: PutCondition,
+    options?: PutOptions,
+  ): Promise<PutResult> {
+    await this.warmFromRouter();
+    const term = OrderedTerm.from(key);
+    const encodedValue = EncodedValue.encode(value);
+    const expectedBytes =
+      condition === undefined
+        ? undefined
+        : "ifAbsent" in condition
+          ? null
+          : EncodedValue.encode(condition.expected).toBytes();
+    const keyBytes = term.toBytes();
+    const valueBytes = encodedValue.toBytes();
+
+    let shardId = this.cache.lookup(term).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops) {
+      let wireResult: WirePutResult;
+      try {
+        wireResult = await this.getShard(shardId).put(
+          keyBytes,
+          valueBytes,
+          expectedBytes,
+          Date.now(),
+          options?.recordOutbox,
+        );
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "put",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(term).shardId;
+        continue;
+      }
+
+      const result = fromWirePutResult(wireResult);
+      if (result.ok) {
+        return {
+          swapped: result.swapped,
+          value: result.value !== null ? result.value.decode() : undefined,
+          previous: result.previous !== null ? result.previous.decode() : undefined,
+          ...(result.version !== undefined ? { version: result.version } : {}),
+        };
+      }
+      if (result.code === "MOVED") {
+        hops += 1;
+        movedCount += 1;
+        const next = await this.nextShardAfterMoved(
+          term,
+          result.splitKey,
+          result.rightShardId,
+          movedCount,
+          refreshed,
+        );
+        shardId = next.shardId;
+        refreshed = next.refreshed;
+        continue;
+      }
+      retries += 1;
+      if (retries > this.maxRetries) {
+        if (result.code === "OVERLOADED") {
+          throw new KeystoneOverloadedError("put", result.reason, result.retryAfterMs);
+        }
+        throw new KeystoneRetriesExceededError("put", this.maxRetries);
+      }
+      await this.onRetryDelay(retries);
+      shardId = this.cache.lookup(term).shardId;
+    }
+
+    throw new KeystoneMaxHopsExceededError("put", this.maxHops);
+  }
+
+  async get(key: TupleKey | OrderedTerm): Promise<GetResult> {
+    await this.warmFromRouter();
+    const term = OrderedTerm.from(key);
+    const keyBytes = term.toBytes();
+    let shardId = this.cache.lookup(term).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops) {
+      let wireResult: WireGetResult;
+      try {
+        wireResult = await this.getShard(shardId).get(keyBytes, Date.now());
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "get",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(term).shardId;
+        continue;
+      }
+
+      const result = fromWireGetResult(wireResult);
+      if (result.ok) {
+        if (result.found) return { found: true, value: result.value.decode() };
+        return { found: false, value: undefined };
+      }
+      if (result.code === "MOVED") {
+        hops += 1;
+        movedCount += 1;
+        const next = await this.nextShardAfterMoved(
+          term,
+          result.splitKey,
+          result.rightShardId,
+          movedCount,
+          refreshed,
+        );
+        shardId = next.shardId;
+        refreshed = next.refreshed;
+        continue;
+      }
+      retries += 1;
+      if (retries > this.maxRetries) {
+        throw new KeystoneOverloadedError("get", result.reason, result.retryAfterMs);
+      }
+      await this.onRetryDelay(retries);
+      shardId = this.cache.lookup(term).shardId;
+    }
+
+    throw new KeystoneMaxHopsExceededError("get", this.maxHops);
+  }
+
+  async rm(
+    key: TupleKey | OrderedTerm,
+    condition?: RmCondition,
+    options?: RmOptions,
+  ): Promise<RmResult> {
+    await this.warmFromRouter();
+    const term = OrderedTerm.from(key);
+    const keyBytes = term.toBytes();
+    const expectedBytes =
+      condition !== undefined && "expected" in condition
+        ? EncodedValue.encode(condition.expected).toBytes()
+        : undefined;
+    let shardId = this.cache.lookup(term).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops) {
+      let wireResult: WireRmResult;
+      try {
+        wireResult = await this.getShard(shardId).rm(
+          keyBytes,
+          expectedBytes,
+          Date.now(),
+          options?.recordOutbox,
+        );
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "rm",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(term).shardId;
+        continue;
+      }
+
+      const result = fromWireRmResult(wireResult);
+      if (result.ok) {
+        return {
+          deleted: result.deleted,
+          previous: result.previous !== null ? result.previous.decode() : undefined,
+          ...(result.version !== undefined ? { version: result.version } : {}),
+        };
+      }
+      if (result.code === "MOVED") {
+        hops += 1;
+        movedCount += 1;
+        const next = await this.nextShardAfterMoved(
+          term,
+          result.splitKey,
+          result.rightShardId,
+          movedCount,
+          refreshed,
+        );
+        shardId = next.shardId;
+        refreshed = next.refreshed;
+        continue;
+      }
+      retries += 1;
+      if (retries > this.maxRetries) {
+        if (result.code === "OVERLOADED") {
+          throw new KeystoneOverloadedError("rm", result.reason, result.retryAfterMs);
+        }
+        throw new KeystoneRetriesExceededError("rm", this.maxRetries);
+      }
+      await this.onRetryDelay(retries);
+      shardId = this.cache.lookup(term).shardId;
+    }
+
+    throw new KeystoneMaxHopsExceededError("rm", this.maxHops);
+  }
+
+  async scan(
+    target: TupleKey | OrderedTerm | ScanCursor,
+    options: ScanOptions = {},
+  ): Promise<ScanResult> {
+    await this.warmFromRouter();
+    const limit = options.limit ?? this.defaultScanLimit;
+    if (!Number.isSafeInteger(limit) || limit <= 0) {
+      throw new KeystoneInvalidScanLimitError(limit);
+    }
+
+    const isContinuation = target instanceof ScanCursor;
+    let direction: ScanDirection;
+    if (isContinuation) {
+      if (options.direction !== undefined && options.direction !== target.direction) {
+        throw new RangeError("ScanCursor direction does not match requested scan direction");
+      }
+      direction = target.direction;
+    } else {
+      direction = options.direction ?? "asc";
+    }
+
+    const range = isContinuation
+      ? { start: target.start, end: target.end }
+      : Cursor.prefixRange(target);
+    let cursor = range.start;
+    if (range.end !== null && cursor.gte(range.end)) {
+      return { entries: [], cursor: null };
+    }
+
+    const traceScanId = options.traceScanId;
+    if (direction === "desc") {
+      return this.scanDesc(range.start, range.end, limit, isContinuation, traceScanId);
+    }
+
+    if (traceScanId !== undefined && !isContinuation) {
+      KEYSTONE_TRACE.emit("keystone-shard", "scan_start", { scanId: traceScanId });
+    }
+
+    const startCursor = cursor;
+    const endBoundBytes = range.end !== null ? range.end.toBytes() : null;
+    const collected: ScanItem[] = [];
+    let shardId = this.cache.lookup(cursor).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops && collected.length < limit) {
+      const remaining = limit - collected.length;
+      let wirePage: WireScanPageResult;
+      try {
+        wirePage = await this.getShard(shardId).scanPage(
+          cursor.toBytes(),
+          endBoundBytes,
+          remaining,
+          Date.now(),
+          traceScanId,
+          "asc",
+        );
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "scan",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(cursor).shardId;
+        continue;
+      }
+
+      const page = fromWireScanPageResult(wirePage);
+      if (!page.ok) {
+        if (page.code === "MOVED") {
+          hops += 1;
+          movedCount += 1;
+          const next = await this.nextShardAfterMoved(
+            cursor,
+            page.splitKey,
+            page.rightShardId,
+            movedCount,
+            refreshed,
+          );
+          shardId = next.shardId;
+          refreshed = next.refreshed;
+          continue;
+        }
+        retries += 1;
+        if (retries > this.maxRetries) {
+          const reason: OverloadReason = page.reason;
+          throw new KeystoneOverloadedError("scan", reason, page.retryAfterMs);
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(cursor).shardId;
+        continue;
+      }
+
+      for (const entry of page.entries) {
+        collected.push({
+          key: entry.key,
+          value: entry.value.decode(),
+        });
+      }
+
+      if (page.nextCursor === null) {
+        return { entries: collected, cursor: null };
+      }
+
+      if (page.nextShardId !== null && page.shardHi !== null) {
+        hops += 1;
+        this.cache.learn(page.shardHi, page.nextShardId);
+        cursor = page.nextCursor;
+        shardId = page.nextShardId;
+        continue;
+      }
+
+      // Page filled `remaining` entries inside this shard.
+      const lastCollected = collected.at(-1);
+      const nextPos =
+        lastCollected !== undefined ? lastCollected.key.strictlyAfter() : page.nextCursor;
+      if (range.end !== null && nextPos.gte(range.end)) {
+        return { entries: collected, cursor: null };
+      }
+      return {
+        entries: collected,
+        cursor: ScanCursor.create(nextPos, range.end),
+      };
+    }
+
+    if (collected.length === 0 && cursor.equals(startCursor)) {
+      throw new KeystoneMaxHopsExceededError("scan", this.maxHops);
+    }
+
+    if (range.end !== null && cursor.gte(range.end)) {
+      return { entries: collected, cursor: null };
+    }
+    return { entries: collected, cursor: ScanCursor.create(cursor, range.end, "asc") };
+  }
+
+  // Split-safe descending keyset scan using Lehman-Yao right-chase:
+  // starts from the largest cached splitKey < endBound, chases `right` on MOVED
+  // until `cur.lo < endBound <= cur.hi`, and steps left by re-targeting `shard.lo`.
+  private async scanDesc(
+    startBound: Cursor,
+    initialEnd: Cursor | null,
+    limit: number,
+    isContinuation: boolean,
+    traceScanId: number | undefined,
+  ): Promise<ScanResult> {
+    const startBoundBytes = startBound.toBytes();
+    let endBound: Cursor | null = initialEnd;
+    const collected: ScanItem[] = [];
+    let shardId = this.cache.lookupBefore(endBound).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    if (traceScanId !== undefined && !isContinuation) {
+      KEYSTONE_TRACE.emit("keystone-shard", "desc_scan_start", { scanId: traceScanId, shardId });
+    }
+
+    while (hops < this.maxHops && collected.length < limit) {
+      const remaining = limit - collected.length;
+      let wirePage: WireScanPageResult;
+      try {
+        wirePage = await this.getShard(shardId).scanPage(
+          startBoundBytes,
+          endBound !== null ? endBound.toBytes() : null,
+          remaining,
+          Date.now(),
+          traceScanId,
+          "desc",
+        );
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "scan",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookupBefore(endBound).shardId;
+        continue;
+      }
+
+      const page = fromWireScanPageResult(wirePage);
+      if (!page.ok) {
+        if (page.code === "MOVED") {
+          hops += 1;
+          movedCount += 1;
+          const next = await this.nextShardAfterMovedDesc(
+            endBound,
+            page.splitKey,
+            page.rightShardId,
+            movedCount,
+            refreshed,
+          );
+          shardId = next.shardId;
+          refreshed = next.refreshed;
+          continue;
+        }
+        retries += 1;
+        if (retries > this.maxRetries) {
+          const reason: OverloadReason = page.reason;
+          throw new KeystoneOverloadedError("scan", reason, page.retryAfterMs);
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookupBefore(endBound).shardId;
+        continue;
+      }
+
+      for (const entry of page.entries) {
+        collected.push({
+          key: entry.key,
+          value: entry.value.decode(),
+        });
+      }
+
+      if (page.nextCursor === null) {
+        return { entries: collected, cursor: null };
+      }
+
+      if (collected.length >= limit) {
+        const lastCollected = collected.at(-1);
+        const nextEnd =
+          lastCollected !== undefined ? Cursor.at(lastCollected.key) : page.nextCursor;
+        if (nextEnd.lte(startBound)) {
+          return { entries: collected, cursor: null };
+        }
+        return {
+          entries: collected,
+          cursor: ScanCursor.create(startBound, nextEnd, "desc"),
+        };
+      }
+
+      // Shard exhausted with shard.lo > startBound: step left by re-targeting `< shard.lo`
+      // and right-chasing if the cached predecessor split concurrently.
+      endBound = page.nextCursor;
+      if (endBound.lte(startBound)) {
+        return { entries: collected, cursor: null };
+      }
+      hops += 1;
+      movedCount = 0;
+      const nextShardId = this.cache.lookupBefore(endBound).shardId;
+      if (traceScanId !== undefined) {
+        KEYSTONE_TRACE.emit("keystone-shard", "desc_scan_step_left", {
+          scanId: traceScanId,
+          fromShardId: shardId,
+          toShardId: nextShardId,
+        });
+      }
+      shardId = nextShardId;
+    }
+
+    const sameEnd =
+      (endBound === null && initialEnd === null) ||
+      (endBound !== null && initialEnd !== null && endBound.equals(initialEnd));
+    if (collected.length === 0 && sameEnd) {
+      throw new KeystoneMaxHopsExceededError("scan", this.maxHops);
+    }
+    return {
+      entries: collected,
+      cursor: ScanCursor.create(startBound, endBound, "desc"),
+    };
+  }
+
+  // Exact prefix count over [start, end) across 1 or N shards using split-safe B-link traversal.
+  // On a 1-shard table this executes in 1 DO RPC (SQLite PK range COUNT(*)).
+  async count(prefix: TupleKey, options: CountOptions = {}): Promise<CountResult> {
+    await this.warmFromRouter();
+    const range = Cursor.prefixRange(prefix);
+    let cursor = range.start;
+    const endBoundBytes = range.end !== null ? range.end.toBytes() : null;
+    const traceCountId = options.traceCountId;
+    if (traceCountId !== undefined) {
+      KEYSTONE_TRACE.emit("keystone-shard", "count_start", {
+        countId: traceCountId,
+        start: cursor.toBytes(),
+        end: endBoundBytes,
+      });
+    }
+
+    let total = 0;
+    let shardId = this.cache.lookup(cursor).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops) {
+      const stub = this.getShard(shardId);
+      if (stub.countRange === undefined) {
+        throw new Error("KeystoneShardClientStub.countRange is not implemented");
+      }
+
+      let wirePage: WireCountRangeResult;
+      try {
+        wirePage = await stub.countRange(cursor.toBytes(), endBoundBytes, Date.now(), traceCountId);
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "count",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(cursor).shardId;
+        continue;
+      }
+
+      const page = fromWireCountRangeResult(wirePage);
+      if (!page.ok) {
+        if (page.code === "MOVED") {
+          hops += 1;
+          movedCount += 1;
+          const next = await this.nextShardAfterMoved(
+            cursor,
+            page.splitKey,
+            page.rightShardId,
+            movedCount,
+            refreshed,
+          );
+          shardId = next.shardId;
+          refreshed = next.refreshed;
+          continue;
+        }
+        retries += 1;
+        if (retries > this.maxRetries) {
+          const reason: OverloadReason = page.reason;
+          throw new KeystoneOverloadedError("count", reason, page.retryAfterMs);
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(cursor).shardId;
+        continue;
+      }
+
+      total += page.count;
+      if (page.nextCursor === null) {
+        return { count: total };
+      }
+
+      if (page.nextShardId !== null && page.shardHi !== null) {
+        hops += 1;
+        this.cache.learn(page.shardHi, page.nextShardId);
+        cursor = page.nextCursor;
+        shardId = page.nextShardId;
+        continue;
+      }
+
+      return { count: total };
+    }
+
+    throw new KeystoneMaxHopsExceededError("count", this.maxHops);
+  }
+}

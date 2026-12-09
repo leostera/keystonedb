@@ -1,0 +1,600 @@
+// Hot-key read-through cache for KEYSTONE tables (`caches.default` + bounded L1 LRU + SWR).
+//
+// Enforces the three invariants proved in `spec/keystone-read-cache.spock`:
+//   1. Only found rows passing `shouldCache(value)` are cached; misses (`found: false`)
+//      and uncacheable rows are never written to L1 or L2.
+//   2. `put` and `rm` evict local L1 and L2 entries immediately (same-colo RYW/RYD),
+//      and a per-key write generation prevents concurrent reads or SWR refreshes from
+//      resurrecting pre-write values.
+//   3. Remote colos observe bounded staleness strictly below `ttlMs`.
+
+import {
+  decodeJsonValue,
+  KEYSTONE_TRACE,
+  encodeJsonValue,
+  OrderedTerm,
+  type JsonObject,
+  type JsonValue,
+  type TupleKey,
+} from "@keystonedb/shared";
+import type { GetResult, PutCondition, PutResult, RmResult } from "./client.js";
+
+export const DEFAULT_READ_CACHE_TTL_MS = 5_000;
+export const DEFAULT_L1_MAX_ENTRIES = 1_024;
+
+const DEFAULT_CACHE_SCHEME = "https";
+const DEFAULT_CACHE_HOST = "keystone-read-cache.internal";
+const DEFAULT_KEY_PREFIX = "v1";
+const DEFAULT_NAMESPACE = "default";
+
+export interface ReadCacheEntry {
+  readonly value: JsonValue;
+  readonly storedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface ReadCacheStore {
+  get(cacheKey: string, nowMs: number): Promise<ReadCacheEntry | null> | ReadCacheEntry | null;
+  set(cacheKey: string, entry: ReadCacheEntry, ttlMs: number): Promise<void> | void;
+  delete(cacheKey: string): Promise<void> | void;
+}
+
+export interface MemoryReadCacheStoreOptions {
+  readonly maxEntries?: number;
+  readonly onEvict?: (cacheKey: string, reason: "lru" | "expired") => void;
+}
+
+// Bounded in-isolate L1 LRU cache backed by a Map in insertion (recency) order.
+export class MemoryReadCacheStore implements ReadCacheStore {
+  private readonly maxEntries: number;
+  private readonly onEvict: ((cacheKey: string, reason: "lru" | "expired") => void) | undefined;
+  private readonly entries = new Map<string, ReadCacheEntry>();
+
+  constructor(options: number | MemoryReadCacheStoreOptions = DEFAULT_L1_MAX_ENTRIES) {
+    const resolved = typeof options === "number" ? { maxEntries: options } : options;
+    const maxEntries = resolved.maxEntries ?? DEFAULT_L1_MAX_ENTRIES;
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 0) {
+      throw new RangeError(
+        `MemoryReadCacheStore maxEntries must be a non-negative integer, got ${maxEntries}`,
+      );
+    }
+    this.maxEntries = maxEntries;
+    this.onEvict = resolved.onEvict;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get capacity(): number {
+    return this.maxEntries;
+  }
+
+  has(cacheKey: string): boolean {
+    return this.entries.has(cacheKey);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get(cacheKey: string, nowMs: number): ReadCacheEntry | null {
+    const entry = this.entries.get(cacheKey);
+    if (entry === undefined) return null;
+    if (nowMs >= entry.expiresAtMs) {
+      this.entries.delete(cacheKey);
+      this.onEvict?.(cacheKey, "expired");
+      return null;
+    }
+    // Promote accessed key to most-recently-used tail.
+    this.entries.delete(cacheKey);
+    this.entries.set(cacheKey, entry);
+    return {
+      value: structuredClone(entry.value),
+      storedAtMs: entry.storedAtMs,
+      expiresAtMs: entry.expiresAtMs,
+    };
+  }
+
+  set(cacheKey: string, entry: ReadCacheEntry, _ttlMs: number): void {
+    if (this.maxEntries === 0) return;
+    if (this.entries.has(cacheKey)) {
+      this.entries.delete(cacheKey);
+    } else {
+      while (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next();
+        if (oldest.done) break;
+        this.entries.delete(oldest.value);
+        this.onEvict?.(oldest.value, "lru");
+      }
+    }
+    this.entries.set(cacheKey, {
+      value: structuredClone(entry.value),
+      storedAtMs: entry.storedAtMs,
+      expiresAtMs: entry.expiresAtMs,
+    });
+  }
+
+  delete(cacheKey: string): void {
+    this.entries.delete(cacheKey);
+  }
+}
+
+// Structural subset of Cloudflare Workers `Cache` (`caches.default`) needed by `WorkersCacheStore`.
+export interface WorkersCacheLike {
+  match(request: string): Promise<Response | undefined>;
+  put(request: string, response: Response): Promise<void>;
+  delete(request: string): Promise<boolean>;
+}
+
+export interface WorkersCacheStoreOptions {
+  readonly cache?: WorkersCacheLike;
+  readonly origin?: string;
+  readonly keyPrefix?: string;
+}
+
+function isWorkersCacheLike(value: unknown): value is WorkersCacheLike {
+  if (typeof value !== "object" || value === null) return false;
+  return (
+    "match" in value &&
+    typeof value.match === "function" &&
+    "put" in value &&
+    typeof value.put === "function" &&
+    "delete" in value &&
+    typeof value.delete === "function"
+  );
+}
+
+function resolveDefaultWorkersCache(): WorkersCacheLike | undefined {
+  if (!("caches" in globalThis)) return undefined;
+  const cacheStorage: unknown = Reflect.get(globalThis, "caches");
+  if (typeof cacheStorage !== "object" || cacheStorage === null || !("default" in cacheStorage)) {
+    return undefined;
+  }
+  const defaultCache: unknown = Reflect.get(cacheStorage, "default");
+  return isWorkersCacheLike(defaultCache) ? defaultCache : undefined;
+}
+
+function isJsonObject(value: JsonValue): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseEnvelope(decoded: JsonValue): ReadCacheEntry | null {
+  if (!isJsonObject(decoded)) {
+    return null;
+  }
+  const value = decoded["v"];
+  const storedAtMs = decoded["s"];
+  const expiresAtMs = decoded["e"];
+  if (
+    value === undefined ||
+    typeof storedAtMs !== "number" ||
+    !Number.isFinite(storedAtMs) ||
+    typeof expiresAtMs !== "number" ||
+    !Number.isFinite(expiresAtMs)
+  ) {
+    return null;
+  }
+  return { value, storedAtMs, expiresAtMs };
+}
+
+function normalizeOrigin(origin: string | undefined): string {
+  const raw = origin ?? `${DEFAULT_CACHE_SCHEME}://${DEFAULT_CACHE_HOST}`;
+  const trimmed = raw.replace(/\/+$/, "");
+  // Validate synthetic origin as a real URL so `caches.default` never rejects keys.
+  const parsed = new URL(trimmed);
+  return parsed.origin;
+}
+
+// Colo-local L2 read cache backed by Cloudflare Workers `caches.default` using
+// synthetic HTTPS cache URLs and millisecond-accurate expiry envelopes.
+export class WorkersCacheStore implements ReadCacheStore {
+  private readonly cache: WorkersCacheLike;
+  private readonly origin: string;
+  private readonly keyPrefix: string;
+
+  constructor(options: WorkersCacheStoreOptions = {}) {
+    const resolvedCache = options.cache ?? resolveDefaultWorkersCache();
+    if (resolvedCache === undefined) {
+      throw new Error(
+        "WorkersCacheStore requires a Workers Cache instance (caches.default is unavailable in this runtime)",
+      );
+    }
+    this.cache = resolvedCache;
+    this.origin = normalizeOrigin(options.origin);
+    this.keyPrefix = encodeURIComponent(options.keyPrefix ?? DEFAULT_KEY_PREFIX);
+  }
+
+  urlForKey(cacheKey: string): string {
+    return `${this.origin}/${this.keyPrefix}/${cacheKey}`;
+  }
+
+  async get(cacheKey: string, nowMs: number): Promise<ReadCacheEntry | null> {
+    const url = this.urlForKey(cacheKey);
+    const response = await this.cache.match(url);
+    if (response === undefined || !response.ok) return null;
+
+    let entry: ReadCacheEntry | null;
+    try {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      entry = parseEnvelope(decodeJsonValue(bytes));
+    } catch {
+      // Corrupt or truncated cache payload: evict and fall through to origin.
+      await this.cache.delete(url);
+      return null;
+    }
+
+    if (entry === null) {
+      await this.cache.delete(url);
+      return null;
+    }
+
+    // Enforce exact millisecond TTL even though HTTP `max-age` has 1-second resolution.
+    if (nowMs >= entry.expiresAtMs) {
+      await this.cache.delete(url);
+      return null;
+    }
+
+    return entry;
+  }
+
+  async set(cacheKey: string, entry: ReadCacheEntry, ttlMs: number): Promise<void> {
+    const url = this.urlForKey(cacheKey);
+    const maxAgeSeconds = Math.max(1, Math.ceil(ttlMs / 1_000));
+    const body = encodeJsonValue({
+      v: entry.value,
+      s: entry.storedAtMs,
+      e: entry.expiresAtMs,
+    });
+    const response = new Response(new Uint8Array(body), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": `public, max-age=${maxAgeSeconds}`,
+      },
+    });
+    await this.cache.put(url, response);
+  }
+
+  async delete(cacheKey: string): Promise<void> {
+    await this.cache.delete(this.urlForKey(cacheKey));
+  }
+}
+
+// Any KEYSTONE table handle (`KeystoneClient`, `KeystoneTable` RPC stub, or custom test double).
+export interface KeystoneTableHandle<
+  TScanArgs extends readonly unknown[] = readonly never[],
+  TScanResult = unknown,
+> {
+  put(key: TupleKey, value: JsonValue, condition?: PutCondition): Promise<PutResult>;
+  get(key: TupleKey): Promise<GetResult>;
+  rm(key: TupleKey): Promise<RmResult>;
+  scan(...args: TScanArgs): Promise<TScanResult>;
+}
+
+export interface KeystoneReadCacheOptions {
+  readonly namespace?: string;
+  readonly ttlMs?: number;
+  readonly staleAfterMs?: number;
+  readonly shouldCache?: (value: JsonValue) => boolean;
+  readonly l1MaxEntries?: number;
+  readonly l1?: ReadCacheStore;
+  readonly l2?: ReadCacheStore;
+  readonly waitUntil?: (promise: Promise<unknown>) => void;
+  readonly now?: () => number;
+  readonly traceColo?: number;
+}
+
+const DEFAULT_SHOULD_CACHE = (): boolean => true;
+
+function normalizeKey(key: TupleKey | OrderedTerm): {
+  readonly term: OrderedTerm;
+  readonly tuple: TupleKey;
+} {
+  if (key instanceof OrderedTerm) {
+    return { term: key, tuple: key.decode() };
+  }
+  return { term: OrderedTerm.encode(key), tuple: key };
+}
+
+function validateCacheOptions(options: KeystoneReadCacheOptions): {
+  readonly ttlMs: number;
+  readonly staleAfterMs: number | undefined;
+  readonly l1MaxEntries: number;
+} {
+  const ttlMs = options.ttlMs ?? DEFAULT_READ_CACHE_TTL_MS;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new RangeError(`KeystoneReadCache ttlMs must be a positive finite number, got ${ttlMs}`);
+  }
+  const staleAfterMs = options.staleAfterMs;
+  if (
+    staleAfterMs !== undefined &&
+    (!Number.isFinite(staleAfterMs) || staleAfterMs < 0 || staleAfterMs >= ttlMs)
+  ) {
+    throw new RangeError(
+      `KeystoneReadCache staleAfterMs must be >= 0 and < ttlMs (${ttlMs}), got ${staleAfterMs}`,
+    );
+  }
+  const l1MaxEntries = options.l1MaxEntries ?? DEFAULT_L1_MAX_ENTRIES;
+  if (!Number.isSafeInteger(l1MaxEntries) || l1MaxEntries < 0) {
+    throw new RangeError(
+      `KeystoneReadCache l1MaxEntries must be a non-negative integer, got ${l1MaxEntries}`,
+    );
+  }
+  return { ttlMs, staleAfterMs, l1MaxEntries };
+}
+
+export class KeystoneReadCache<
+  TScanArgs extends readonly unknown[] = readonly never[],
+  TScanResult = unknown,
+> {
+  private readonly table: KeystoneTableHandle<TScanArgs, TScanResult>;
+  private readonly namespace: string;
+  private readonly ttlMs: number;
+  private readonly staleAfterMs: number | undefined;
+  private readonly shouldCache: (value: JsonValue) => boolean;
+  private readonly l1: ReadCacheStore | undefined;
+  private readonly l2: ReadCacheStore | undefined;
+  private readonly waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+  private readonly now: () => number;
+  private readonly traceColo: number;
+  private readonly generations = new Map<string, number>();
+  private readonly swrInFlight = new Set<string>();
+
+  constructor(
+    table: KeystoneTableHandle<TScanArgs, TScanResult>,
+    options: KeystoneReadCacheOptions = {},
+  ) {
+    const validated = validateCacheOptions(options);
+    this.table = table;
+    this.namespace = encodeURIComponent(options.namespace ?? DEFAULT_NAMESPACE);
+    this.ttlMs = validated.ttlMs;
+    this.staleAfterMs = validated.staleAfterMs;
+    this.shouldCache = options.shouldCache ?? DEFAULT_SHOULD_CACHE;
+    this.l2 = options.l2;
+    this.waitUntil = options.waitUntil;
+    this.now = options.now ?? Date.now;
+    this.traceColo = options.traceColo ?? 0;
+
+    if (options.l1 !== undefined) {
+      this.l1 = options.l1;
+    } else if (validated.l1MaxEntries > 0) {
+      this.l1 = new MemoryReadCacheStore({
+        maxEntries: validated.l1MaxEntries,
+        onEvict: (cacheKey, reason) => {
+          KEYSTONE_TRACE.emit("keystone-read-cache", "cache_expire", {
+            colo: this.traceColo,
+            cacheKey,
+            reason,
+          });
+        },
+      });
+    } else {
+      this.l1 = undefined;
+    }
+  }
+
+  private buildCacheKey(term: OrderedTerm): string {
+    return `${this.namespace}/${term.toHex()}`;
+  }
+
+  private getGeneration(cacheKey: string): number {
+    return this.generations.get(cacheKey) ?? 0;
+  }
+
+  private bumpGeneration(cacheKey: string): number {
+    const next = this.getGeneration(cacheKey) + 1;
+    this.generations.set(cacheKey, next);
+    return next;
+  }
+
+  private shouldTriggerSwr(entry: ReadCacheEntry, nowMs: number): boolean {
+    if (this.staleAfterMs === undefined) return false;
+    return nowMs - entry.storedAtMs >= this.staleAfterMs;
+  }
+
+  private async storeEntry(cacheKey: string, entry: ReadCacheEntry, ttlMs: number): Promise<void> {
+    const writes: Promise<void>[] = [];
+    if (this.l1 !== undefined) {
+      writes.push(Promise.resolve(this.l1.set(cacheKey, entry, ttlMs)));
+    }
+    if (this.l2 !== undefined) {
+      writes.push(Promise.resolve(this.l2.set(cacheKey, entry, ttlMs)));
+    }
+    if (writes.length > 0) {
+      await Promise.all(writes);
+    }
+  }
+
+  private async evictKey(cacheKey: string): Promise<void> {
+    const deletes: Promise<void>[] = [];
+    if (this.l1 !== undefined) {
+      deletes.push(Promise.resolve(this.l1.delete(cacheKey)));
+    }
+    if (this.l2 !== undefined) {
+      deletes.push(Promise.resolve(this.l2.delete(cacheKey)));
+    }
+    if (deletes.length > 0) {
+      await Promise.all(deletes);
+    }
+  }
+
+  private async runSwrRefresh(
+    tuple: TupleKey,
+    term: OrderedTerm,
+    cacheKey: string,
+    generation: number,
+  ): Promise<void> {
+    try {
+      const result = await this.table.get(tuple);
+      if (this.getGeneration(cacheKey) !== generation) {
+        return;
+      }
+      const cacheable = result.found && this.shouldCache(result.value);
+      KEYSTONE_TRACE.emit("keystone-read-cache", "swr_refresh", {
+        colo: this.traceColo,
+        key: term.toBytes(),
+        found: result.found,
+        cacheable,
+      });
+      if (cacheable) {
+        const refreshedAtMs = this.now();
+        await this.storeEntry(
+          cacheKey,
+          {
+            value: result.value,
+            storedAtMs: refreshedAtMs,
+            expiresAtMs: refreshedAtMs + this.ttlMs,
+          },
+          this.ttlMs,
+        );
+      } else {
+        await this.evictKey(cacheKey);
+      }
+    } catch {
+      // SWR refresh is best-effort; transient origin errors leave the entry to expire at TTL.
+    } finally {
+      this.swrInFlight.delete(cacheKey);
+    }
+  }
+
+  private scheduleSwrRefresh(tuple: TupleKey, term: OrderedTerm, cacheKey: string): void {
+    if (this.swrInFlight.has(cacheKey)) return;
+    this.swrInFlight.add(cacheKey);
+    const generation = this.getGeneration(cacheKey);
+    const refreshPromise = this.runSwrRefresh(tuple, term, cacheKey, generation);
+    if (this.waitUntil !== undefined) {
+      this.waitUntil(refreshPromise);
+    } else {
+      void refreshPromise;
+    }
+  }
+
+  async get(key: TupleKey | OrderedTerm): Promise<GetResult> {
+    const { term, tuple } = normalizeKey(key);
+    const cacheKey = this.buildCacheKey(term);
+    const nowMs = this.now();
+    const generation = this.getGeneration(cacheKey);
+
+    if (this.l1 !== undefined) {
+      const l1Hit = await this.l1.get(cacheKey, nowMs);
+      if (l1Hit !== null && nowMs < l1Hit.expiresAtMs) {
+        KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
+          colo: this.traceColo,
+          key: term.toBytes(),
+          hit: true,
+          tier: "l1",
+        });
+        if (this.shouldTriggerSwr(l1Hit, nowMs)) {
+          this.scheduleSwrRefresh(tuple, term, cacheKey);
+        }
+        return { found: true, value: structuredClone(l1Hit.value) };
+      }
+    }
+
+    if (this.l2 !== undefined) {
+      const l2Hit = await this.l2.get(cacheKey, nowMs);
+      if (l2Hit !== null && nowMs < l2Hit.expiresAtMs) {
+        if (this.l1 !== undefined && this.getGeneration(cacheKey) === generation) {
+          await this.l1.set(cacheKey, l2Hit, Math.max(1, l2Hit.expiresAtMs - nowMs));
+        }
+        KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
+          colo: this.traceColo,
+          key: term.toBytes(),
+          hit: true,
+          tier: "l2",
+        });
+        if (this.shouldTriggerSwr(l2Hit, nowMs)) {
+          this.scheduleSwrRefresh(tuple, term, cacheKey);
+        }
+        return { found: true, value: structuredClone(l2Hit.value) };
+      }
+    }
+
+    const result = await this.table.get(tuple);
+    const cacheable = result.found && this.shouldCache(result.value);
+    KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
+      colo: this.traceColo,
+      key: term.toBytes(),
+      hit: false,
+      found: result.found,
+      cacheable,
+    });
+
+    if (cacheable && this.getGeneration(cacheKey) === generation) {
+      const storedAtMs = this.now();
+      await this.storeEntry(
+        cacheKey,
+        {
+          value: result.value,
+          storedAtMs,
+          expiresAtMs: storedAtMs + this.ttlMs,
+        },
+        this.ttlMs,
+      );
+    }
+
+    return result;
+  }
+
+  async put(
+    key: TupleKey | OrderedTerm,
+    value: JsonValue,
+    condition?: PutCondition,
+  ): Promise<PutResult> {
+    const { term, tuple } = normalizeKey(key);
+    const cacheKey = this.buildCacheKey(term);
+    this.bumpGeneration(cacheKey);
+    const result = await this.table.put(tuple, value, condition);
+    if (result.swapped) {
+      this.bumpGeneration(cacheKey);
+      await this.evictKey(cacheKey);
+      KEYSTONE_TRACE.emit("keystone-read-cache", "put", {
+        colo: this.traceColo,
+        key: term.toBytes(),
+        value,
+        cacheable: this.shouldCache(value),
+      });
+    }
+    return result;
+  }
+
+  async rm(key: TupleKey | OrderedTerm): Promise<RmResult> {
+    const { term, tuple } = normalizeKey(key);
+    const cacheKey = this.buildCacheKey(term);
+    this.bumpGeneration(cacheKey);
+    const result = await this.table.rm(tuple);
+    this.bumpGeneration(cacheKey);
+    await this.evictKey(cacheKey);
+    if (result.deleted) {
+      KEYSTONE_TRACE.emit("keystone-read-cache", "delete", {
+        colo: this.traceColo,
+        key: term.toBytes(),
+      });
+    }
+    return result;
+  }
+
+  async invalidate(key: TupleKey | OrderedTerm): Promise<void> {
+    const { term } = normalizeKey(key);
+    const cacheKey = this.buildCacheKey(term);
+    this.bumpGeneration(cacheKey);
+    await this.evictKey(cacheKey);
+    KEYSTONE_TRACE.emit("keystone-read-cache", "cache_expire", {
+      colo: this.traceColo,
+      key: term.toBytes(),
+      reason: "manual",
+    });
+  }
+
+  scan(...args: TScanArgs): Promise<TScanResult> {
+    return this.table.scan(...args);
+  }
+
+  [Symbol.dispose](): void {
+    const disposeFn: unknown = Reflect.get(this.table, Symbol.dispose);
+    if (typeof disposeFn === "function") {
+      Reflect.apply(disposeFn, this.table, []);
+    }
+  }
+}

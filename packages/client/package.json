@@ -1,0 +1,37 @@
+{
+  "name": "@keystonedb/client",
+  "version": "0.1.0",
+  "description": "Routing client, isolate LRU route cache, SWR read cache, and split-safe declarative secondary indexes for KeystoneDB.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/leostera/keystonedb.git",
+    "directory": "packages/client"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "check": "tsc -p tsconfig.test.json --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@keystonedb/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "fast-check": "^4.10.2"
+  }
+}

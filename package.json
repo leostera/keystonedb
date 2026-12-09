@@ -1,0 +1,46 @@
+{
+  "name": "keystonedb-workspace",
+  "private": true,
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "worker"
+  ],
+  "type": "module",
+  "scripts": {
+    "dev": "bun --cwd worker dev",
+    "build": "tsc -b tsconfig.build.json",
+    "clean": "tsc -b --clean tsconfig.build.json",
+    "fmt": "vp fmt",
+    "lint": "vp lint",
+    "check": "bun run build && bun --filter '*' check && vp check",
+    "test": "bun run build && bun --filter '*' test",
+    "specs": "spock check --max-distinct 500000 spec",
+    "traces": "vitest run --config vitest.traces.config.ts",
+    "guard": "semguard check",
+    "publish:all": "bun scripts/publish-all.ts"
+  },
+  "dependencies": {
+    "cf": "^1.0.0-rc.8",
+    "durability": "^5.6.1",
+    "semguard": "^0.8.0",
+    "spock-cli": "^0.14.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "@keystonedb/client": "workspace:*",
+    "@keystonedb/server": "workspace:*",
+    "@keystonedb/shared": "workspace:*",
+    "@types/bun": "latest",
+    "keystonedb": "workspace:*",
+    "typescript": "^7.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
+    "vite-plus": "1.4.0",
+    "vitest": "5.0.5",
+    "vitest-spock": "^0.14.0"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
+    "vitest": "5.0.5"
+  }
+}

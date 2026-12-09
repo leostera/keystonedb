@@ -1,0 +1,406 @@
+// KEYSTONE Hot-Key Read Cache (`caches.default` + SWR) — single logical key across
+// multiple Worker isolates/colos backed by an authoritative KEYSTONE shard.
+//
+// Models the three read-cache invariants:
+//   1. Only found rows satisfying `shouldCache(value)` are cached; misses
+//      (`found: false`) and uncacheable states (e.g. `status: "pending"`) are never cached.
+//   2. `put` and `delete` evict the local colo's cache immediately, preserving
+//      same-colo read-your-writes and read-your-deletes.
+//   3. Remote colos observe bounded staleness strictly below `TTL` ticks.
+
+const COLOS: Int;                // number of Worker isolates/colos
+const VALUES: Int;               // distinct logical values 0..VALUES
+const TTL: Int;                  // cache entry lifetime in logical ticks
+const MAX_TIME: Int;             // logical clock horizon
+
+// Protocol toggles (valid: false, false, true).
+const CACHE_NEGATIVES: Bool;     // bug toggle: cache `found: false` misses
+const CACHE_UNCACHEABLE: Bool;   // bug toggle: cache rows rejected by `shouldCache`
+const LOCAL_EVICT_ON_WRITE: Bool;// bug toggle: evict local colo cache on put/delete
+
+type Colo = 0..COLOS;
+type Value = 0..VALUES;
+
+// A stored KEYSTONE row and whether it satisfies the caller's `shouldCache` predicate.
+struct Row {
+    value: Value,
+    cacheable: Bool,
+}
+
+// Payload stored inside a colo's read cache.
+// `CachedMissing` is only reachable when `CACHE_NEGATIVES` is enabled.
+type CachedPayload =
+    | CachedRow { row: Row }
+    | CachedMissing
+
+// One cached entry on a single colo with logical write timestamp and TTL deadline.
+struct CacheEntry {
+    payload: CachedPayload,
+    stored_at: Int,
+    expires_at: Int,
+}
+
+// Whole-system state: authoritative KEYSTONE shard, logical clock, per-colo read caches,
+// and `_`-prefixed ghost state for inductive safety proofs.
+struct World {
+    shard: Option<Row>,
+    now: Int,
+    caches: Map<Colo, Option<CacheEntry>>,
+    _local_deleted: Set<Colo>,
+    _stale_from_self: Set<Colo>,
+    _stale_since: Map<Colo, Option<Int>>,
+}
+
+fn bounds_valid() -> Bool {
+    COLOS >= 1 && VALUES >= 1 && TTL >= 1 && MAX_TIME >= 1
+}
+
+impl World {
+    fn shard_payload(shard: Option<Row>) -> CachedPayload {
+        match shard {
+            None => CachedMissing,
+            Some(row) => CachedRow { row },
+        }
+    }
+
+    fn fresh_entry(payload: CachedPayload, now: Int) -> CacheEntry {
+        CacheEntry { payload, stored_at: now, expires_at: now + TTL }
+    }
+
+    // Mark every colo still holding a previously fresh entry as diverging at `now`.
+    fn mark_diverged(
+        caches: Map<Colo, Option<CacheEntry>>,
+        stale_since: Map<Colo, Option<Int>>,
+        writer: Colo,
+        now: Int,
+    ) -> Map<Colo, Option<Int>> {
+        {
+            colo -> if colo == writer && LOCAL_EVICT_ON_WRITE {
+                None
+            } else {
+                match caches[colo] {
+                    None => None,
+                    Some(_) => match stale_since[colo] {
+                        None => Some(now),
+                        Some(since) => Some(since),
+                    },
+                }
+            }
+            for colo: Colo
+        }
+    }
+
+    // Update ghost `_stale_from_self` when `writer` mutates the shard.
+    fn next_stale_from_self(self, writer: Colo) -> Set<Colo> {
+        if LOCAL_EVICT_ON_WRITE {
+            self._stale_from_self - {writer}
+        } else {
+            match self.caches[writer] {
+                None => self._stale_from_self - {writer},
+                Some(_) => self._stale_from_self | {writer},
+            }
+        }
+    }
+
+    // Populate or clear `colo`'s cache entry from the authoritative `shard`.
+    fn sync_cache_from_shard(self, colo: Colo) -> World {
+        match self.shard {
+            None => if CACHE_NEGATIVES {
+                let entry = World::fresh_entry(CachedMissing, self.now);
+                Self {
+                    ..self,
+                    caches: self.caches.update(colo, Some(entry)),
+                    _stale_from_self: self._stale_from_self - {colo},
+                    _stale_since: self._stale_since.update(colo, None),
+                }
+            } else {
+                Self {
+                    ..self,
+                    caches: self.caches.update(colo, None),
+                    _stale_from_self: self._stale_from_self - {colo},
+                    _stale_since: self._stale_since.update(colo, None),
+                }
+            },
+            Some(row) => if row.cacheable || CACHE_UNCACHEABLE {
+                let entry = World::fresh_entry(CachedRow { row }, self.now);
+                Self {
+                    ..self,
+                    caches: self.caches.update(colo, Some(entry)),
+                    _stale_from_self: self._stale_from_self - {colo},
+                    _stale_since: self._stale_since.update(colo, None),
+                }
+            } else {
+                Self {
+                    ..self,
+                    caches: self.caches.update(colo, None),
+                    _stale_from_self: self._stale_from_self - {colo},
+                    _stale_since: self._stale_since.update(colo, None),
+                }
+            },
+        }
+    }
+
+    action init() -> World {
+        World {
+            shard: None,
+            now: 0,
+            caches: { colo -> None for colo: Colo },
+            _local_deleted: {},
+            _stale_from_self: {},
+            _stale_since: { colo -> None for colo: Colo },
+        }
+    }
+
+    // Create or overwrite the key via `colo`, evicting `colo`'s local cache.
+    action put(self, colo: Colo, value: Value, cacheable: Bool) -> World {
+        let next_row = Row { value, cacheable };
+        let next_caches = if LOCAL_EVICT_ON_WRITE {
+            self.caches.update(colo, None)
+        } else {
+            self.caches
+        };
+        let next_stale = World::mark_diverged(self.caches, self._stale_since, colo, self.now);
+        Self {
+            ..self,
+            shard: Some(next_row),
+            caches: next_caches,
+            _local_deleted: {},
+            _stale_from_self: self.next_stale_from_self(colo),
+            _stale_since: next_stale,
+        }
+    }
+
+    // Delete the key via `colo`, evicting `colo`'s local cache.
+    action delete(self, colo: Colo) -> World {
+        require self.shard != None;
+        let next_caches = if LOCAL_EVICT_ON_WRITE {
+            self.caches.update(colo, None)
+        } else {
+            self.caches
+        };
+        let next_stale = World::mark_diverged(self.caches, self._stale_since, colo, self.now);
+        Self {
+            ..self,
+            shard: None,
+            caches: next_caches,
+            _local_deleted: self._local_deleted | {colo},
+            _stale_from_self: self.next_stale_from_self(colo),
+            _stale_since: next_stale,
+        }
+    }
+
+    // Read-through cache lookup on `colo`.
+    // Serves a live cached entry directly; otherwise fetches from `shard` and caches
+    // only found rows passing `shouldCache`.
+    action get(self, colo: Colo) -> World {
+        let is_live_hit = match self.caches[colo] {
+            None => false,
+            Some(entry) => self.now < entry.expires_at,
+        };
+        if is_live_hit {
+            self
+        } else {
+            self.sync_cache_from_shard(colo)
+        }
+    }
+
+    // Background stale-while-revalidate refresh (`waitUntil`) on `colo`.
+    action swr_refresh(self, colo: Colo) -> World {
+        require let Some(entry) = self.caches[colo];
+        require self.now < entry.expires_at;
+        self.sync_cache_from_shard(colo)
+    }
+
+    // Evict a colo's cache entry due to TTL expiration or L1 LRU capacity eviction.
+    action cache_expire(self, colo: Colo) -> World {
+        require self.caches[colo] != None;
+        Self {
+            ..self,
+            caches: self.caches.update(colo, None),
+            _stale_from_self: self._stale_from_self - {colo},
+            _stale_since: self._stale_since.update(colo, None),
+        }
+    }
+
+    // Advance logical clock by one tick.
+    action tick(self) -> World {
+        require self.now < MAX_TIME;
+        Self { ..self, now: self.now + 1 }
+    }
+
+    action next(self) -> World {
+        any {
+            any colo: Colo {
+                any {
+                    any value: Value, cacheable: Bool { self.put(colo, value, cacheable) },
+                    self.delete(colo),
+                    self.get(colo),
+                    self.swr_refresh(colo),
+                    self.cache_expire(colo),
+                }
+            },
+            self.tick(),
+        }
+    }
+
+    // Rule (a.1): once a row exists in KEYSTONE, no colo holds a negative cache entry hiding it.
+    fn created_is_visible(self) -> Bool {
+        match self.shard {
+            None => true,
+            Some(_) => all colo: Colo {
+                match self.caches[colo] {
+                    None => true,
+                    Some(entry) => match entry.payload {
+                        CachedMissing => false,
+                        CachedRow { .. } => true,
+                    },
+                }
+            },
+        }
+    }
+
+    // Rule (a.2): caches only ever store found rows satisfying `shouldCache`.
+    fn only_cacheable_rows_cached(self) -> Bool {
+        all colo: Colo {
+            match self.caches[colo] {
+                None => true,
+                Some(entry) => match entry.payload {
+                    CachedMissing => false,
+                    CachedRow { row } => row.cacheable,
+                },
+            }
+        }
+    }
+
+    // Rule (b.1): after a colo deletes the key, its local cache never serves a stale row.
+    fn local_ryw_after_delete(self) -> Bool {
+        all colo in self._local_deleted {
+            self.caches[colo] == None
+        }
+    }
+
+    // Rule (b.2): no colo ever holds a cached entry from before its own latest put or delete.
+    fn local_read_your_writes(self) -> Bool {
+        all colo: Colo {
+            !(colo in self._stale_from_self)
+        }
+    }
+
+    // Rule (c): every live cached entry either matches the shard or diverged strictly < TTL ago.
+    fn bounded_staleness(self) -> Bool {
+        all colo: Colo {
+            match self.caches[colo] {
+                None => true,
+                Some(entry) => self.now < entry.expires_at ==> {
+                    let age_bounded =
+                        entry.stored_at <= self.now
+                        && entry.expires_at == entry.stored_at + TTL
+                        && self.now - entry.stored_at < TTL;
+                    let divergence_bounded = match self._stale_since[colo] {
+                        None => entry.payload == World::shard_payload(self.shard),
+                        Some(since) =>
+                            entry.stored_at <= since
+                            && since <= self.now
+                            && self.now - since < TTL,
+                    };
+                    age_bounded && divergence_bounded
+                },
+            }
+        }
+    }
+
+    // Inductive helper: logical clock stays within [0, MAX_TIME].
+    fn clock_ok(self) -> Bool {
+        0 <= self.now && self.now <= MAX_TIME
+    }
+
+    // Inductive helper: cache timestamps and `_stale_since` metadata remain consistent even after expiry.
+    fn entries_well_formed(self) -> Bool {
+        all colo: Colo {
+            match self.caches[colo] {
+                None => self._stale_since[colo] == None,
+                Some(entry) =>
+                    0 <= entry.stored_at
+                    && entry.stored_at <= self.now
+                    && entry.expires_at == entry.stored_at + TTL
+                    && match self._stale_since[colo] {
+                        None => entry.payload == World::shard_payload(self.shard),
+                        Some(since) => entry.stored_at <= since && since <= self.now,
+                    },
+            }
+        }
+    }
+
+    // Inductive helper: `_local_deleted` is only populated while the shard row is absent.
+    fn deleted_set_ok(self) -> Bool {
+        self._local_deleted == {} || self.shard == None
+    }
+}
+
+model two_colos {
+    const COLOS = 2;
+    const VALUES = 2;
+    const TTL = 2;
+    const MAX_TIME = 4;
+    const CACHE_NEGATIVES = false;
+    const CACHE_UNCACHEABLE = false;
+    const LOCAL_EVICT_ON_WRITE = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::created_is_visible,
+        World::only_cacheable_rows_cached,
+        World::local_ryw_after_delete,
+        World::local_read_your_writes,
+        World::bounded_staleness,
+    ];
+    deadlock = false;
+}
+
+model unbounded {
+    const CACHE_NEGATIVES = false;
+    const CACHE_UNCACHEABLE = false;
+    const LOCAL_EVICT_ON_WRITE = true;
+    assumptions = [bounds_valid];
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::created_is_visible,
+        World::only_cacheable_rows_cached,
+        World::local_ryw_after_delete,
+        World::local_read_your_writes,
+        World::bounded_staleness,
+    ];
+    inductive = [
+        World::created_is_visible,
+        World::only_cacheable_rows_cached,
+        World::local_ryw_after_delete,
+        World::local_read_your_writes,
+        World::bounded_staleness,
+        World::clock_ok,
+        World::entries_well_formed,
+        World::deleted_set_ok,
+    ];
+    deadlock = false;
+}
+
+model bug_cache_negatives {
+    ..two_colos;
+    const CACHE_NEGATIVES = true;
+    invariants = [World::created_is_visible];
+    expect = invariant(World::created_is_visible);
+}
+
+model bug_no_local_evict {
+    ..two_colos;
+    const LOCAL_EVICT_ON_WRITE = false;
+    invariants = [World::local_ryw_after_delete];
+    expect = invariant(World::local_ryw_after_delete);
+}
+
+model bug_cache_uncacheable {
+    ..two_colos;
+    const CACHE_UNCACHEABLE = true;
+    invariants = [World::only_cacheable_rows_cached];
+    expect = invariant(World::only_cacheable_rows_cached);
+}

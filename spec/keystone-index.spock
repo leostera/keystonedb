@@ -1,0 +1,575 @@
+// KEYSTONE Split-Safe Outbox & Declarative Secondary Indexes (`defineKeystoneTable`).
+//
+// Primary mutations (`put` / `rm`) atomically increment a monotonic Lamport
+// `version_clock` (carried to the right shard on every split) and append a
+// versioned OutboxEntry into `keystone_outbox` in the same SQLite transaction.
+//
+// Splits partition `keystone_outbox` cleanly by key (`key < mid` stays on L,
+// `key >= mid` moves to R) while [mid, hi) is frozen, so no outbox event is
+// ever lost or stranded across splits.
+//
+// Index projection delivery may arrive out-of-order, duplicated, or concurrently
+// with online `building -> ready` backfill (which runs at version 0). Per-key
+// version fencing (`fence[k]`) ensures stale deliveries and stale backfill never
+// overwrite newer mutations, and once all outbox events are drained and backfill
+// completes, the secondary index matches the exact projection of primary state.
+
+const KEYS: Int;
+const VALUES: Int;
+const MAX_VER: Int;
+const MAX_OUTBOX: Int;              // max pending outbox rows per shard before backpressure
+const USE_VERSION_FENCE: Bool;      // bug toggle: enforce `event.ver > fence[k]` on index apply
+const PARTITION_OUTBOX_SPLIT: Bool; // bug toggle: copy `key >= mid` outbox entries to right shard on split
+const BACKFILL_RESPECTS_FENCE: Bool;// bug toggle: backfill applies at version 0 only when unfenced
+const ENFORCE_OUTBOX_CAP: Bool;     // bug toggle: shed writes when outbox reaches MAX_OUTBOX
+const ACK_ONLY_AFTER_APPLY: Bool;   // bug toggle: ack outbox only after index_apply succeeds
+
+const SHARDS: Int = KEYS;
+
+type Key = 0..KEYS;
+type Bound = 0..=KEYS;
+type Shard = 0..SHARDS;
+type Value = 0..VALUES;
+
+// Secondary index lifecycle: Building (scanning primary at ver 0) -> Ready.
+type IndexStatus =
+    | Building
+    | Ready
+
+// One versioned mutation captured atomically inside a shard's `keystone_outbox`.
+struct OutboxEvent {
+    key: Key,
+    version: Int,
+    value: Option<Value>, // Some(v) for put, None for rm
+}
+
+// Durable SQLite state inside one primary shard DO (primary KV + Lamport clock + outbox).
+struct PrimaryShard {
+    active: Bool,
+    lo: Bound,
+    hi: Bound,
+    right: Option<Shard>,
+    version_clock: Int,
+    kv: Map<Key, Value>,
+    outbox: Set<OutboxEvent>,
+    outbox_count: Int,
+}
+
+impl PrimaryShard {
+    fn root() -> PrimaryShard {
+        PrimaryShard {
+            active: true,
+            lo: 0,
+            hi: KEYS,
+            right: None,
+            version_clock: 0,
+            kv: {},
+            outbox: {},
+            outbox_count: 0,
+        }
+    }
+
+    fn unused() -> PrimaryShard {
+        PrimaryShard {
+            active: false,
+            lo: 0,
+            hi: 0,
+            right: None,
+            version_clock: 0,
+            kv: {},
+            outbox: {},
+            outbox_count: 0,
+        }
+    }
+
+    fn owns(self, key: Key) -> Bool {
+        self.lo <= key && key < self.hi
+    }
+
+    fn is_valid_split(self, mid: Bound) -> Bool {
+        self.lo < mid && mid < self.hi
+    }
+
+    fn put_with_outbox(self, key: Key, val: Value) -> PrimaryShard {
+        let next_version = self.version_clock + 1;
+        let event = OutboxEvent { key, version: next_version, value: Some(val) };
+        PrimaryShard {
+            ..self,
+            version_clock: next_version,
+            kv: self.kv.update(key, val),
+            outbox: self.outbox | {event},
+            outbox_count: self.outbox_count + 1,
+        }
+    }
+
+    fn rm_with_outbox(self, key: Key) -> PrimaryShard {
+        let next_version = self.version_clock + 1;
+        let event = OutboxEvent { key, version: next_version, value: None };
+        let remaining = self.kv.keys() - {key};
+        PrimaryShard {
+            ..self,
+            version_clock: next_version,
+            kv: { j -> self.kv[j] for j in remaining },
+            outbox: self.outbox | {event},
+            outbox_count: self.outbox_count + 1,
+        }
+    }
+
+    fn right_half(self, mid: Bound, right_count: Int) -> PrimaryShard {
+        let right_keys = { k for k in self.kv.keys() if k >= mid };
+        let right_kv = { k -> self.kv[k] for k in right_keys };
+        let right_outbox = if PARTITION_OUTBOX_SPLIT {
+            { ev for ev in self.outbox if ev.key >= mid }
+        } else {
+            {}
+        };
+        PrimaryShard {
+            active: true,
+            lo: mid,
+            hi: self.hi,
+            right: self.right,
+            version_clock: self.version_clock,
+            kv: right_kv,
+            outbox: right_outbox,
+            outbox_count: if PARTITION_OUTBOX_SPLIT { right_count } else { 0 },
+        }
+    }
+
+    fn left_half(self, mid: Bound, right_shard: Shard, left_count: Int) -> PrimaryShard {
+        let left_keys = { k for k in self.kv.keys() if k < mid };
+        let left_kv = { k -> self.kv[k] for k in left_keys };
+        let left_outbox = { ev for ev in self.outbox if ev.key < mid };
+        PrimaryShard {
+            active: true,
+            lo: self.lo,
+            hi: mid,
+            right: Some(right_shard),
+            version_clock: self.version_clock,
+            kv: left_kv,
+            outbox: left_outbox,
+            outbox_count: left_count,
+        }
+    }
+
+    fn ack_event(self, event: OutboxEvent) -> PrimaryShard {
+        let next_count = if event in self.outbox && self.outbox_count > 0 {
+            self.outbox_count - 1
+        } else {
+            self.outbox_count
+        };
+        PrimaryShard {
+            ..self,
+            outbox: self.outbox - {event},
+            outbox_count: next_count,
+        }
+    }
+}
+
+// Secondary index state: materialized projected values + per-primary-key version fence
+// + online backfill cursor (`Building` -> `Ready`).
+struct SecondaryIndex {
+    status: IndexStatus,
+    backfill_cursor: Bound,
+    entries: Map<Key, Value>, // projected value per primary key (absent = deleted)
+    fence: Map<Key, Int>,     // highest applied version per primary key (-1 if never applied)
+}
+
+impl SecondaryIndex {
+    fn building() -> SecondaryIndex {
+        SecondaryIndex {
+            status: Building,
+            backfill_cursor: 0,
+            entries: {},
+            fence: { k -> -1 for k: Key },
+        }
+    }
+
+    fn apply_value(self, key: Key, val: Option<Value>, version: Int) -> SecondaryIndex {
+        let next_entries = match val {
+            Some(v) => self.entries.update(key, v),
+            None => {
+                let remaining = self.entries.keys() - {key};
+                { j -> self.entries[j] for j in remaining }
+            },
+        };
+        SecondaryIndex {
+            ..self,
+            entries: next_entries,
+            fence: self.fence.update(key, version),
+        }
+    }
+}
+
+// Whole-system world: primary shards with split-safe outbox, async delivery wire
+// (allowing duplicates and out-of-order delivery across splits), secondary index,
+// and `_`-prefixed ghost state for inductive proofs.
+struct World {
+    shards: Map<Shard, PrimaryShard>,
+    wire: Set<OutboxEvent>,
+    index: SecondaryIndex,
+    _published: Set<Shard>,
+    _owner: Map<Key, Shard>,
+    _oracle: Map<Key, Value>,
+    _key_ver: Map<Key, Int>, // ghost: exact latest version written for each key (0 = initial pre-index)
+    _pre_backfill: Map<Key, Value>, // ghost: snapshot of keys present when backfill began
+}
+
+fn bounds_positive() -> Bool {
+    KEYS >= 1 && VALUES >= 1 && MAX_VER >= 1 && MAX_OUTBOX >= 1
+}
+
+impl World {
+    action init() -> World {
+        World {
+            shards: { s -> if s == 0 { PrimaryShard::root() } else { PrimaryShard::unused() } for s: Shard },
+            wire: {},
+            index: SecondaryIndex::building(),
+            _published: {0},
+            _owner: { k -> 0 for k: Key },
+            _oracle: {},
+            _key_ver: { k -> 0 for k: Key },
+            _pre_backfill: {},
+        }
+    }
+
+    // Primary put: atomically updates KV, increments version_clock, and appends OutboxEvent.
+    // Sheds writes with OVERLOADED when `outbox_count` reaches `MAX_OUTBOX` (no silent drops).
+    action put(self, shard_id: Shard, key: Key, val: Value) -> World {
+        let shard = self.shards[shard_id];
+        require shard_id in self._published && shard.owns(key) && shard.version_clock < MAX_VER;
+        require !ENFORCE_OUTBOX_CAP || shard.outbox_count < MAX_OUTBOX;
+        let next_shard = shard.put_with_outbox(key, val);
+        Self {
+            ..self,
+            shards: self.shards.update(shard_id, next_shard),
+            _oracle: self._oracle.update(key, val),
+            _key_ver: self._key_ver.update(key, next_shard.version_clock),
+        }
+    }
+
+    // Primary rm: atomically deletes KV, increments version_clock, and appends OutboxEvent(None).
+    action rm(self, shard_id: Shard, key: Key) -> World {
+        let shard = self.shards[shard_id];
+        require shard_id in self._published && shard.owns(key) && key in shard.kv.keys();
+        require shard.version_clock < MAX_VER;
+        require !ENFORCE_OUTBOX_CAP || shard.outbox_count < MAX_OUTBOX;
+        let next_shard = shard.rm_with_outbox(key);
+        let remaining_oracle = self._oracle.keys() - {key};
+        Self {
+            ..self,
+            shards: self.shards.update(shard_id, next_shard),
+            _oracle: { j -> self._oracle[j] for j in remaining_oracle },
+            _key_ver: self._key_ver.update(key, next_shard.version_clock),
+        }
+    }
+
+    // Primary split: partitions both KV and `keystone_outbox` at `mid` and inherits `version_clock`.
+    action split(self, shard_id: Shard, right_id: Shard, mid: Bound, right_count: 0..=MAX_OUTBOX) -> World {
+        let shard = self.shards[shard_id];
+        let target_fresh = !(right_id in self._published) && !self.shards[right_id].active;
+        require shard_id in self._published && shard.is_valid_split(mid) && target_fresh;
+        require right_count <= shard.outbox_count;
+        let left_count = shard.outbox_count - right_count;
+        let next_shards = self.shards
+            .update(right_id, shard.right_half(mid, right_count))
+            .update(shard_id, shard.left_half(mid, right_id, left_count));
+        Self {
+            ..self,
+            shards: next_shards,
+            _published: self._published | {right_id},
+            _owner: {
+                k -> if mid <= k && k < shard.hi { right_id } else { self._owner[k] }
+                for k: Key
+            },
+        }
+    }
+
+    // Drainer reads an outbox event from a published shard and puts it on the async delivery wire.
+    // Must NEVER ack before `index_apply` succeeds (`ACK_ONLY_AFTER_APPLY = true`).
+    action outbox_emit(self, shard_id: Shard) -> World {
+        let shard = self.shards[shard_id];
+        require shard_id in self._published;
+        let event = one_of(shard.outbox);
+        let next_shards = if ACK_ONLY_AFTER_APPLY {
+            self.shards
+        } else {
+            self.shards.update(shard_id, shard.ack_event(event))
+        };
+        Self { ..self, shards: next_shards, wire: self.wire | {event} }
+    }
+
+    // Index applies any event on the wire (possibly out-of-order or duplicated), guarded by fence.
+    // When applied (or already superseded by fence), the owning shard may ACK it from `keystone_outbox`.
+    action index_apply(self) -> World {
+        let event = one_of(self.wire);
+        let current_fence = self.index.fence[event.key];
+        let is_newer = event.version > current_fence;
+        let should_apply = if USE_VERSION_FENCE { is_newer } else { true };
+        let next_index = if should_apply {
+            self.index.apply_value(event.key, event.value, event.version)
+        } else {
+            self.index
+        };
+        let owner = self._owner[event.key];
+        let next_shards = self.shards.update(owner, self.shards[owner].ack_event(event));
+        Self {
+            ..self,
+            shards: next_shards,
+            index: next_index,
+        }
+    }
+
+    // Online backfill scans key `backfill_cursor` from its owning shard and applies at version 0
+    // (only if no live mutation has already fenced that key!).
+    action backfill_step(self) -> World {
+        require self.index.status == Building && self.index.backfill_cursor < KEYS;
+        let key = self.index.backfill_cursor;
+        let owner = self._owner[key];
+        let shard = self.shards[owner];
+        let observed: Option<Value> = if key in shard.kv.keys() {
+            Some(shard.kv[key])
+        } else {
+            None
+        };
+        let should_apply = if BACKFILL_RESPECTS_FENCE {
+            self.index.fence[key] < 0
+        } else {
+            true
+        };
+        let applied = if should_apply {
+            self.index.apply_value(key, observed, 0)
+        } else {
+            self.index
+        };
+        let next_cursor = key + 1;
+        let next_status = if next_cursor == KEYS { Ready } else { Building };
+        Self {
+            ..self,
+            index: SecondaryIndex { ..applied, backfill_cursor: next_cursor, status: next_status },
+        }
+    }
+
+    // Replay a stale backfill read from an old snapshot (models concurrent write beating backfill scan).
+    action backfill_stale(self, key: Key) -> World {
+        require self.index.status == Building && key < self.index.backfill_cursor;
+        let stale_val: Option<Value> = if key in self._pre_backfill.keys() {
+            Some(self._pre_backfill[key])
+        } else {
+            None
+        };
+        let should_apply = if BACKFILL_RESPECTS_FENCE {
+            self.index.fence[key] < 0
+        } else {
+            true
+        };
+        let next_index = if should_apply {
+            self.index.apply_value(key, stale_val, 0)
+        } else {
+            self.index
+        };
+        Self { ..self, index: next_index }
+    }
+
+    action next(self) -> World {
+        any {
+            any s: Shard {
+                any {
+                    any k: Key, v: Value { self.put(s, k, v) },
+                    any k: Key { self.rm(s, k) },
+                    any r: Shard, mid: Bound, rc: 0..=MAX_OUTBOX { self.split(s, r, mid, rc) },
+                    self.outbox_emit(s),
+                }
+            },
+            self.index_apply(),
+            self.backfill_step(),
+            any k: Key { self.backfill_stale(k) },
+        }
+    }
+
+    // Safety 1: Index fence never exceeds primary's latest key version, and whenever a key's
+    // fence equals `_key_ver[k]`, its materialized index entry matches `_oracle` exactly!
+    fn fence_sound(self) -> Bool {
+        all k: Key {
+            let fence_ver = self.index.fence[k];
+            let latest_ver = self._key_ver[k];
+            let bounded = fence_ver <= latest_ver && latest_ver >= 0;
+            let matches_when_caught_up = (fence_ver == latest_ver) ==> (
+                (k in self.index.entries.keys()) == (k in self._oracle.keys())
+                && ((k in self._oracle.keys() && k in self.index.entries.keys()) ==> self.index.entries[k] == self._oracle[k])
+            );
+            bounded && matches_when_caught_up
+        }
+    }
+
+    // Safety 2 (Per-Key Split-Safe Convergence): Once backfill is Ready and key `k` has no
+    // pending outbox events in its owning shard, key `k` in the secondary index matches the
+    // primary table 100% identically — no lost updates, no stale zombies!
+    fn index_converges_to_primary(self) -> Bool {
+        all k: Key {
+            let owner = self._owner[k];
+            let key_drained = all ev in self.shards[owner].outbox { ev.key != k };
+            (self.index.status == Ready && key_drained) ==> (
+                (k in self.index.entries.keys()) == (k in self._oracle.keys())
+                && ((k in self._oracle.keys() && k in self.index.entries.keys()) ==> self.index.entries[k] == self._oracle[k])
+            )
+        }
+    }
+
+    // Safety 3 (Bounded Outbox): Every published shard's outbox stays <= MAX_OUTBOX,
+    // preventing runaway SQLite growth if an index consumer stalls.
+    fn outbox_bounded(self) -> Bool {
+        all s in self._published {
+            0 <= self.shards[s].outbox_count && self.shards[s].outbox_count <= MAX_OUTBOX
+        }
+    }
+
+    // Inductive helper: primary shards partition keyspace, own matching KV, and preserve Lamport clock >= _key_ver.
+    fn primary_ok(self) -> Bool {
+        let owners_valid = all k: Key {
+            let owner = self._owner[k];
+            let shard = self.shards[owner];
+            owner in self._published
+                && shard.active
+                && shard.owns(k)
+                && self._key_ver[k] <= shard.version_clock
+                && ((k in shard.kv.keys()) == (k in self._oracle.keys()))
+                && ((k in self._oracle.keys() && k in shard.kv.keys()) ==> shard.kv[k] == self._oracle[k])
+        };
+        let clocks_nonneg = all s in self._published {
+            let shard = self.shards[s];
+            shard.active && shard.lo < shard.hi && shard.version_clock >= 0
+        };
+        let disjoint = all s1 in self._published, s2 in self._published {
+            s1 != s2 ==> (self.shards[s1].hi <= self.shards[s2].lo || self.shards[s2].hi <= self.shards[s1].lo)
+        };
+        owners_valid && clocks_nonneg && disjoint
+    }
+
+    // Inductive helper: for every key whose latest mutation hasn't yet reached the index (`fence < _key_ver`),
+    // an outbox event with that exact latest version and latest oracle value still resides in the key's owning shard!
+    fn outbox_preserves_latest(self) -> Bool {
+        let latest_pending_in_owner = all k: Key {
+            let latest_ver = self._key_ver[k];
+            let owner = self._owner[k];
+            let latest_val: Option<Value> = if k in self._oracle.keys() {
+                Some(self._oracle[k])
+            } else {
+                None
+            };
+            let latest_event = OutboxEvent { key: k, version: latest_ver, value: latest_val };
+            (self.index.fence[k] < latest_ver && latest_ver > 0) ==> (
+                latest_event in self.shards[owner].outbox
+            )
+        };
+        let ready_keys_fenced = all k: Key {
+            (k < self.index.backfill_cursor) ==> (self.index.fence[k] >= 0)
+        };
+        let status_cursor_ok = (self.index.status == Ready) == (self.index.backfill_cursor == KEYS);
+        let wire_events_valid = all ev in self.wire {
+            ev.version > 0
+                && ev.version <= self._key_ver[ev.key]
+                && (ev.version == self._key_ver[ev.key] ==> (
+                    match ev.value {
+                        Some(v) => ev.key in self._oracle.keys() && self._oracle[ev.key] == v,
+                        None => !(ev.key in self._oracle.keys()),
+                    }
+                ))
+        };
+        let outbox_events_valid = all s in self._published {
+            all ev in self.shards[s].outbox {
+                self.shards[s].owns(ev.key)
+                    && ev.version > 0
+                    && ev.version <= self._key_ver[ev.key]
+                    && (ev.version == self._key_ver[ev.key] ==> (
+                        match ev.value {
+                            Some(v) => ev.key in self._oracle.keys() && self._oracle[ev.key] == v,
+                            None => !(ev.key in self._oracle.keys()),
+                        }
+                    ))
+            }
+        };
+        latest_pending_in_owner && ready_keys_fenced && status_cursor_ok && wire_events_valid && outbox_events_valid
+    }
+}
+
+model small {
+    const KEYS = 2;
+    const VALUES = 1;
+    const MAX_VER = 2;
+    const MAX_OUTBOX = 2;
+    const USE_VERSION_FENCE = true;
+    const PARTITION_OUTBOX_SPLIT = true;
+    const BACKFILL_RESPECTS_FENCE = true;
+    const ENFORCE_OUTBOX_CAP = true;
+    const ACK_ONLY_AFTER_APPLY = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::fence_sound,
+        World::index_converges_to_primary,
+        World::outbox_bounded,
+    ];
+    deadlock = false;
+}
+
+model unbounded {
+    const USE_VERSION_FENCE = true;
+    const PARTITION_OUTBOX_SPLIT = true;
+    const BACKFILL_RESPECTS_FENCE = true;
+    const ENFORCE_OUTBOX_CAP = true;
+    const ACK_ONLY_AFTER_APPLY = true;
+    assumptions = [bounds_positive];
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::fence_sound,
+        World::index_converges_to_primary,
+        World::outbox_bounded,
+    ];
+    inductive = [
+        World::fence_sound,
+        World::index_converges_to_primary,
+        World::outbox_bounded,
+        World::primary_ok,
+        World::outbox_preserves_latest,
+    ];
+    deadlock = false;
+}
+
+model bug_no_version_fence {
+    ..small;
+    const VALUES = 2;
+    const MAX_VER = 2;
+    const USE_VERSION_FENCE = false;
+    expect = invariant(World::index_converges_to_primary);
+}
+
+model bug_drop_outbox_on_split {
+    ..small;
+    const VALUES = 1;
+    const MAX_VER = 1;
+    const PARTITION_OUTBOX_SPLIT = false;
+    expect = invariant(World::index_converges_to_primary);
+}
+
+model bug_backfill_overwrites_live {
+    ..small;
+    const VALUES = 1;
+    const MAX_VER = 1;
+    const BACKFILL_RESPECTS_FENCE = false;
+    expect = invariant(World::index_converges_to_primary);
+}
+
+model bug_unbounded_outbox {
+    ..small;
+    const MAX_OUTBOX = 1;
+    const ENFORCE_OUTBOX_CAP = false;
+    expect = invariant(World::outbox_bounded);
+}
+
+model bug_ack_before_apply {
+    ..small;
+    const MAX_VER = 1;
+    const ACK_ONLY_AFTER_APPLY = false;
+    expect = invariant(World::index_converges_to_primary);
+}

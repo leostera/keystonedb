@@ -1,0 +1,149 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Verify release version matches package manifests
+        run: bun scripts/publish-all.ts --verify-version "${GITHUB_REF_NAME#v}" --dry-run
+      - name: Check, test, specs, and traces
+        run: |
+          bun run check
+          bun run test
+          bun run specs
+          bun run traces
+
+  github-release:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release $GITHUB_REF_NAME already exists"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi
+
+  npm:
+    needs: github-release
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: oven-sh/setup-bun@v2
+      # Do not set registry-url here: actions/setup-node writes
+      # //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN} into .npmrc, and
+      # with no secret set npm keeps that literal string as a token, masking
+      # OIDC exchange failures as E404 instead of ENEEDAUTH.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      # npm trusted publishing: npm exchanges this job's OIDC token (id-token:
+      # write) for a short-lived publish token, so no npm secret exists. It is
+      # configured for release.yml in the release environment and needs npm
+      # 11.5.1 or newer. Provenance is attached automatically.
+      - name: Publish @keystonedb/* and keystonedb to npm via OIDC
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" \
+            || { echo "npm trusted publishing needs npm 11.5.1 or newer" >&2; exit 1; }
+          bun scripts/publish-all.ts --verify-version "$version" --provenance --loglevel=verbose
+
+  verify-npm-oidc:
+    # Manual dry check of npm trusted publishing from release.yml in the
+    # release environment, without tagging or publishing anything.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Verify npm OIDC token exchange for all packages without publishing
+        run: |
+          node - <<'EOF'
+          const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+          const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+          if (!reqUrl || !reqToken) {
+            console.error("missing GitHub OIDC request environment");
+            process.exit(1);
+          }
+          const oidcUrl = new URL(reqUrl);
+          oidcUrl.searchParams.set("audience", "npm:registry.npmjs.org");
+          const oidcRes = await fetch(oidcUrl, {
+            headers: { Accept: "application/json", Authorization: `Bearer ${reqToken}` },
+          });
+          if (!oidcRes.ok) {
+            console.error(`GitHub OIDC token request failed: HTTP ${oidcRes.status}`);
+            process.exit(1);
+          }
+          const { value: idToken } = await oidcRes.json();
+          const claims = JSON.parse(Buffer.from(idToken.split(".")[1], "base64url").toString("utf8"));
+          console.log("OIDC claims:", JSON.stringify({
+            repository: claims.repository,
+            job_workflow_ref: claims.job_workflow_ref,
+            environment: claims.environment,
+          }));
+
+          const packages = [
+            "@keystonedb/shared",
+            "@keystonedb/client",
+            "@keystonedb/server",
+            "keystonedb",
+          ];
+          let failed = false;
+          for (const pkg of packages) {
+            const encoded = encodeURIComponent(pkg);
+            const exchange = await fetch(`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${encoded}`, {
+              method: "POST",
+              headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` },
+            });
+            const body = await exchange.json().catch(() => ({}));
+            if (!exchange.ok || !body.token) {
+              console.error(`npm OIDC exchange failed for ${pkg}: HTTP ${exchange.status}`, body.message || body.error || "");
+              failed = true;
+            } else {
+              console.log(`npm OIDC token exchange succeeded for ${pkg} (token redacted).`);
+            }
+          }
+          if (failed) process.exit(1);
+          EOF
