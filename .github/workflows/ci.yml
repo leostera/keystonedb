@@ -17,6 +17,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+      - name: Install Z3 for Spock unbounded proofs
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Cache Spock proof results
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/spock
+          key: spock-${{ runner.os }}-${{ hashFiles('spec/**/*.spock') }}
+          restore-keys: |
+            spock-${{ runner.os }}-
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Build packages (tsc -b)
