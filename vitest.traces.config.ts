@@ -5,13 +5,11 @@ import { defineConfig } from "vitest/config";
 import { spock } from "vitest-spock/node";
 
 const rootDir = resolve(import.meta.dirname);
-const spockBin = process.env["SPOCK_BIN"] ?? resolve(rootDir, "node_modules/.bin/spock");
 
 export default defineConfig({
   plugins: [
     spock({
       rootDir,
-      spockBin,
     }),
   ],
   resolve: {
