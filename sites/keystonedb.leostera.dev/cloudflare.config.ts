@@ -11,7 +11,7 @@ export default defineConfig(({ isPreview }) => ({
     assets: {
       htmlHandling: "auto-trailing-slash",
       notFoundHandling: "404-page",
-      runWorkerFirst: ["/llms.txt"],
+      runWorkerFirst: false,
     },
     env: { ASSETS: bindings.assets() },
   },

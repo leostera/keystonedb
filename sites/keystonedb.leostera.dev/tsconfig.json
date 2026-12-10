@@ -3,11 +3,10 @@
   "compilerOptions": {
     "jsx": "react-jsx",
     "jsxImportSource": "react",
-    "noEmit": true,
-    "allowImportingTsExtensions": true,
-    "skipLibCheck": true,
-    "types": ["bun", "@cloudflare/workers-types"]
+    "paths": {
+      "@/*": ["./src/*"]
+    }
   },
-  "include": [".astro/types.d.ts", "src", "tests", "cloudflare.config.ts", "vite.config.ts"],
-  "exclude": ["dist", "dist-site", "node_modules"]
+  "include": [".astro/types.d.ts", "**/*"],
+  "exclude": ["dist", "src/kit/architecture/*.test.ts"]
 }

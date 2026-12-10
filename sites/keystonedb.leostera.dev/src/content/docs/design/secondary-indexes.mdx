@@ -1,0 +1,74 @@
+---
+title: Secondary Indexes & Outbox
+description: How KeystoneIndexedTable keeps secondary indexes accurate across live shard splits using a transactional outbox and Lamport version fencing.
+tableOfContents: false
+---
+
+Ordered tuple keys make primary lookups and prefix scans fast, but most real applications also need to query by secondary attributes — looking up a user by email, listing repositories by owner, or searching titles by trigram substring.
+
+`KeystoneIndexedTable` stores each secondary index in its own auto-sharding KeystoneDB table and keeps it synchronized through a **split-safe transactional outbox**. Because index updates happen asynchronously across Durable Objects, KeystoneDB uses **Lamport version fencing** so out-of-order replays can never overwrite a newer value with an older one.
+
+## Architecture and ownership
+
+<ArchitectureWalkthrough example="indexes">
+
+<Render file="architecture-help" />
+
+</ArchitectureWalkthrough>
+
+- **Primary ShardDO** owns both the authoritative KV row and the `keystone_outbox` log, written together in one SQLite transaction.
+- **KeystoneOutboxDrainerDO** pulls batches of unacked outbox entries on a coalesced alarm schedule and wakes only when work is queued.
+- **Secondary Index Table** is an ordinary KeystoneDB table (so it also auto-splits as it grows). Each index entry records the Lamport version of the primary mutation that wrote it.
+
+## Follow one indexed write
+
+1. Your application calls `table.put(key, doc)` through `KeystoneIndexedTable`.
+2. The primary shard writes the KV row and appends an entry `(seq, key, oldValue, newValue, version)` to `keystone_outbox` inside the **same SQLite transaction**, incrementing its monotonic `version_clock`.
+3. The primary shard nudges `KeystoneOutboxDrainerDO` with a coalesced generation counter so bursts of writes schedule one alarm loop instead of thousands.
+4. The drainer reads a batch of unacked entries via `readOutbox(limit)` and computes the derived index keys (supporting single-key, multi-key, and trigram extractors).
+5. The drainer applies those updates to the index table using **apply-before-ack**: every index row checks whether the incoming Lamport `version` is strictly newer than the stored version.
+6. Only after all index mutations in the batch succeed does the drainer call `ackOutbox(lastSeq)` on the primary shard.
+
+```ts
+import { KeystoneIndexedTable, trigrams } from "keystonedb/client";
+
+const repos = new KeystoneIndexedTable({
+  primary: env.KEYSTONE.open("acme:repos"),
+  indexes: {
+    byOwner: {
+      table: env.KEYSTONE.open("acme:repos:by-owner"),
+      extract: (_key, doc) => [[doc.owner, doc.name]],
+    },
+    byTitle: {
+      table: env.KEYSTONE.open("acme:repos:by-title"),
+      extract: (_key, doc) => trigrams(doc.title).map((t) => [t, doc.name]),
+    },
+  },
+});
+```
+
+## Where a simpler design breaks
+
+Two subtle failure modes break naive async secondary indexes on sharded databases:
+
+- **Updating the index after a shard split delivers events out of order.** Suppose key `"repo/z"` is updated to `v1` on shard `s0`, then `s0` splits so `"repo/z"` moves to `s1`, and `"repo/z"` is updated to `v2` on `s1`. If `s1`'s drainer delivers `v2` before `s0` finishes draining `v1`, a naive upsert would overwrite `v2` with the stale `v1`.
+  **What repairs it:** `applySplitCopy` carries `s0`'s `version_clock` and matching outbox partition to `s1`, guaranteeing `v2 > v1`. Every index write is fenced on `incomingVersion > storedVersion`, so late replays are safely ignored.
+- **Unbounded outbox growth during an index outage.** If the secondary index is unavailable for hours, letting the primary shard queue millions of unacked outbox rows will eventually fill SQLite storage.
+  **What repairs it:** `keystone_outbox` enforces a configurable `maxOutboxRows` ceiling (default `10,000`). Once reached, new mutating writes fail closed with `OVERLOADED: OUTBOX_BACKPRESSURE` without dropping queued events or corrupting KV state.
+
+## Online backfill (`building → ready`)
+
+When you add a new index to an existing table with data already in it, you do not need downtime:
+
+1. Create the index in `"building"` state so new primary writes begin flowing into it immediately via the outbox.
+2. Stream existing rows from the primary table using a forward scan and write them into the index with the same Lamport version fence (so backfill can never overwrite a newer live write).
+3. Flip the index to `"ready"` once the scan completes.
+
+## Failure and recovery contract
+
+| Failure | Durable state and recovery | Application responsibility |
+| --- | --- | --- |
+| Drainer crashes after writing to index, before `ackOutbox` | Outbox entries remain unacked; next alarm replays them and version fencing makes the replay a no-op | None |
+| Primary shard splits while outbox has pending entries | `applySplitCopy` partitions outbox rows along `mid` and forwards `version_clock` to the sibling | None |
+| Secondary index is overloaded or unreachable | Outbox retries with backoff; primary fails closed with `OUTBOX_BACKPRESSURE` at `maxOutboxRows` | Alert on `OUTBOX_BACKPRESSURE` and let traffic drain |
+| Application needs read-your-own-writes immediately | Primary reads are linearizable; secondary index reads reflect drained outbox state | Read primary by key for immediate read-your-writes, or await `drain()` in tests |

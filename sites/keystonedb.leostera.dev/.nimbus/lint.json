@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "rules": {
+    "nimbus/frontmatter-shape": "error",
+    "nimbus/internal-link": "error"
+  },
+  "collections": {},
+  "site": "https://keystonedb.leostera.dev",
+  "markdownFeatures": {
+    "gfm": true,
+    "smartPunctuation": true,
+    "headingAttributes": true
+  },
+  "base": ""
+}
