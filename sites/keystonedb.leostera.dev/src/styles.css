@@ -245,6 +245,26 @@ code {
   align-items: center;
   gap: 12px;
 }
+.docs-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: 0 20px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: #ffffff;
+  text-decoration: none;
+  font-size: 14.5px;
+  font-weight: 650;
+  transition:
+    background 0.14s ease,
+    transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.docs-cta:hover {
+  background: var(--accent-hover);
+  transform: translateY(-1px);
+}
 .install-pill {
   display: inline-flex;
   align-items: center;
@@ -519,6 +539,29 @@ code {
   font-size: 15.5px;
   line-height: 1.58;
   color: var(--ink-secondary);
+}
+.pillar-link {
+  display: inline-block;
+  margin-top: 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--accent);
+  text-decoration: none;
+}
+.pillar-link:hover {
+  text-decoration: underline;
+}
+.section-more {
+  margin: 22px 0 0;
+  font-size: 14.5px;
+  font-weight: 650;
+}
+.section-more a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.section-more a:hover {
+  text-decoration: underline;
 }
 
 /* 4. Full-Bleed Dark Band: Live B-link Split */

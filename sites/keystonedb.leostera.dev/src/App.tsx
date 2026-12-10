@@ -122,10 +122,11 @@ export default function App() {
             <span>KeystoneDB</span>
           </a>
           <nav className="topbar-nav" aria-label="Primary">
-            <a href="#architecture">Architecture</a>
+            <a href="/docs/get-started/introduction/">Docs</a>
+            <a href="#architecture">The engine</a>
             <a href="#live-split">Live split</a>
             <a href="#benchmarks">Benchmarks</a>
-            <a href="#quickstart">Quickstart</a>
+            <a href="/docs/get-started/quickstart/">Quickstart</a>
           </nav>
           <div className="topbar-links">
             <a href="/llms.txt">/llms.txt</a>
@@ -165,6 +166,9 @@ export default function App() {
               </p>
 
               <div className="hero-actions">
+                <a className="docs-cta" href="/docs/get-started/introduction/">
+                  Read the docs
+                </a>
                 <button
                   type="button"
                   className="install-pill"
@@ -321,6 +325,9 @@ export default function App() {
                   <div>
                     <h3>{pillar.title}</h3>
                     <p>{pillar.body}</p>
+                    <a className="pillar-link" href={pillar.docHref}>
+                      {pillar.docLabel}
+                    </a>
                   </div>
                 </article>
               ))}
@@ -375,6 +382,11 @@ export default function App() {
               fences — or layer edge SWR caching for hot reads up to 76k RPS at 6.3 ms p50.
             </p>
             <BenchPanel concurrency={concurrency} onSelectConcurrency={setConcurrency} />
+            <p className="section-more">
+              <a href="/docs/operations/benchmarks/">
+                Full benchmark methodology, staleness probes &amp; 1 → 19 shard results →
+              </a>
+            </p>
           </div>
         </section>
 
@@ -425,14 +437,17 @@ export default function App() {
                 </div>
               </div>
               <div className="proof-buttons">
+                <a className="btn-terracotta" href="/docs/design/formal-verification/">
+                  Formal verification docs
+                </a>
                 <a
-                  className="btn-terracotta"
+                  className="btn-outline-dark"
                   href="https://github.com/leostera/keystonedb/tree/main/spec"
                 >
-                  Read the Spock specs
+                  Spock specs on GitHub
                 </a>
                 <a className="btn-outline-dark" href="/llms.txt">
-                  Read /llms.txt
+                  /llms.txt
                 </a>
               </div>
             </div>

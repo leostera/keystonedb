@@ -7,6 +7,8 @@ export interface EnginePillar {
   readonly id: string;
   readonly title: string;
   readonly body: string;
+  readonly docHref: string;
+  readonly docLabel: string;
 }
 
 export const ENGINE_PILLARS: readonly EnginePillar[] = [
@@ -14,26 +16,36 @@ export const ENGINE_PILLARS: readonly EnginePillar[] = [
     id: "instant",
     title: "A database per user, tenant, or agent",
     body: "Call open(name) and start reading and writing on the first request. No provisioning APIs, no connection pools, no shared-table tenant_id filters.",
+    docHref: "/docs/design/overview/",
+    docLabel: "Topology & lifecycle →",
   },
   {
     id: "sharding",
     title: "Splits live past a single Durable Object",
     body: "Start small on one Durable Object. When storage or throughput climbs, KeystoneDB splits the keyspace online into sibling shards without blocking reads or dropping writes.",
+    docHref: "/docs/design/splits-and-routing/",
+    docLabel: "B-link split protocol →",
   },
   {
     id: "idle",
     title: "Zero idle compute",
     body: "Dormant databases hibernate automatically. Keep ten thousand or ten million tenant databases around and pay only for stored bytes and active requests.",
+    docHref: "/docs/get-started/faq/",
+    docLabel: "Economics & limits →",
   },
   {
     id: "primitives",
     title: "Ordered keys, atomic writes, secondary indexes",
     body: "Lexicographic tuple keys, compare-and-swap on put and rm, forward and reverse paginated scans, exact prefix counts, and split-safe secondary indexes.",
+    docHref: "/docs/design/data-model/",
+    docLabel: "Data model & indexes →",
   },
   {
     id: "sovereign",
     title: "Data residency as an architectural default",
     body: "Pin a database to eu or fedramp once. Every future child shard split inherits that jurisdiction fail-closed — not an enterprise add-on.",
+    docHref: "/docs/design/jurisdictions/",
+    docLabel: "Jurisdiction splits →",
   },
 ];
 

@@ -8,7 +8,11 @@ export default defineConfig(({ isPreview }) => ({
     entrypoint,
     domains: isPreview ? [] : ["keystonedb.leostera.dev"],
     workersDev: false,
-    assets: { runWorkerFirst: ["/llms.txt"] },
+    assets: {
+      htmlHandling: "auto-trailing-slash",
+      notFoundHandling: "404-page",
+      runWorkerFirst: ["/llms.txt"],
+    },
     env: { ASSETS: bindings.assets() },
   },
 }));

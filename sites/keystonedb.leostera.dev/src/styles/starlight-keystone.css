@@ -1,0 +1,55 @@
+@import "@fontsource/bricolage-grotesque/600.css";
+@import "@fontsource/bricolage-grotesque/700.css";
+@import "@fontsource/bricolage-grotesque/800.css";
+
+/* Match KeystoneDB's warm limestone + terracotta + obsidian palette across Starlight docs */
+:root {
+  --sl-font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --sl-font-mono: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Dark mode (Starlight default) — warm obsidian + burnt terracotta */
+  --sl-color-accent-low: #3a1a0e;
+  --sl-color-accent: #d96438;
+  --sl-color-accent-high: #f6c6b0;
+
+  --sl-color-white: #f6f2ea;
+  --sl-color-gray-1: #e4ddd2;
+  --sl-color-gray-2: #bfb6a9;
+  --sl-color-gray-3: #92897c;
+  --sl-color-gray-4: #5a5349;
+  --sl-color-gray-5: #332e28;
+  --sl-color-gray-6: #211e19;
+  --sl-color-black: #171512;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #fae4d9;
+  --sl-color-accent: #c24d25;
+  --sl-color-accent-high: #6f270e;
+
+  --sl-color-white: #181512;
+  --sl-color-gray-1: #2a2520;
+  --sl-color-gray-2: #4c453d;
+  --sl-color-gray-3: #6c645a;
+  --sl-color-gray-4: #998f82;
+  --sl-color-gray-5: #ded7c9;
+  --sl-color-gray-6: #efeae0;
+  --sl-color-gray-7: #f7f4ed;
+  --sl-color-black: #f7f4ed;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.site-title {
+  font-family: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -0.025em;
+}
+
+.site-title {
+  font-weight: 800;
+}
+
+::selection {
+  background: rgba(194, 77, 37, 0.25);
+}

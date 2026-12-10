@@ -1,9 +1,17 @@
+---
+import "@fontsource/bricolage-grotesque/600.css";
+import "@fontsource/bricolage-grotesque/700.css";
+import "@fontsource/bricolage-grotesque/800.css";
+import "../styles.css";
+import App from "../App";
+---
+
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f8f6f0" />
+    <meta name="theme-color" content="#f7f4ed" />
     <meta
       name="description"
       content="The edge database built on Cloudflare Durable Objects. Spin up an isolated database on first call, scale infinitely across shards, and pay zero idle compute."
@@ -39,7 +47,6 @@
     <title>KeystoneDB — The edge database built on Durable Objects</title>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <App client:load />
   </body>
 </html>
