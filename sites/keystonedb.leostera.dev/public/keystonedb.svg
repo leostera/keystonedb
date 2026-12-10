@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 76 76" fill="none">
+  <defs>
+    <linearGradient id="keystone-wedge" x1="38" y1="8" x2="38" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e37949" />
+      <stop offset="55%" stop-color="#c2542d" />
+      <stop offset="100%" stop-color="#963919" />
+    </linearGradient>
+    <linearGradient id="arch-stone" x1="38" y1="22" x2="38" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3c3731" />
+      <stop offset="100%" stop-color="#221e1a" />
+    </linearGradient>
+  </defs>
+  <!-- Left arch stone (voussoir + pier) -->
+  <path
+    d="M11 66V41c0-11.5 6.8-20.8 16.4-24.8l4.4 17.6c-4.4 1.9-7.3 5.9-7.3 11.2V66H11Z"
+    fill="url(#arch-stone)"
+    stroke="#181512"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+  <!-- Right arch stone (voussoir + pier) -->
+  <path
+    d="M65 66V41c0-11.5-6.8-20.8-16.4-24.8l-4.4 17.6c4.4 1.9 7.3 5.9 7.3 11.2V66H65Z"
+    fill="url(#arch-stone)"
+    stroke="#181512"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+  <!-- Central terracotta keystone wedge -->
+  <path
+    d="M27.6 11.5c6.8-2 14-2 20.8 0L43.2 38.2c-3.4-.9-7-.9-10.4 0L27.6 11.5Z"
+    fill="url(#keystone-wedge)"
+    stroke="#6d260f"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+  <!-- Subtle bevel highlight on keystone -->
+  <path
+    d="M31.2 15.2c4.4-1.1 9.2-1.1 13.6 0"
+    stroke="#f7bfa2"
+    stroke-width="2"
+    stroke-linecap="round"
+    opacity="0.7"
+  />
+</svg>

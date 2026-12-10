@@ -1,0 +1,30 @@
+{
+  "name": "@keystonedb/site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test tests/worker.test.ts",
+    "og": "bun scripts/generate-og.ts",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "@fontsource/bricolage-grotesque": "^5.2.8",
+    "hono": "^4.12.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-beta.v.17",
+    "@cloudflare/workers-types": "^5.20261115.1",
+    "@types/bun": "^1.4.4",
+    "@types/react": "^19.2.10",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "cf": "1.0.0-beta.32",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.0"
+  }
+}

@@ -1,5 +1,5 @@
 [files]
-exclude = ["node_modules/**", "worker/.cloudflare/**", "bench/worker/.cloudflare/**"]
+exclude = ["node_modules/**", "worker/.cloudflare/**", "bench/worker/.cloudflare/**", "sites/**"]
 
 [rules]
 packs = ["typescript", "structure", "spock"]
