@@ -47,5 +47,13 @@
     "@keystonedb/client": "workspace:*",
     "@keystonedb/server": "workspace:*",
     "@keystonedb/shared": "workspace:*"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    }
   }
 }

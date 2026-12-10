@@ -39,5 +39,13 @@
   },
   "devDependencies": {
     "fast-check": "^4.10.2"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    }
   }
 }

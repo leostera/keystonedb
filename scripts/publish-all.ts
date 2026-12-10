@@ -63,9 +63,14 @@ function runCapture(cmd: readonly string[], cwd: string): CommandResult {
   };
 }
 
-function isAlreadyPublished(name: string, version: string): boolean {
-  const res = runCapture(["npm", "view", `${name}@${version}`, "version"], REPO_ROOT);
-  return res.exitCode === 0 && res.stdout.trim() === version;
+async function isAlreadyPublished(name: string, version: string): Promise<boolean> {
+  const url = `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
+  try {
+    const res = await fetch(url, { method: "HEAD" });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function extractTarballPath(stdout: string, packDir: string): string {
@@ -122,7 +127,7 @@ if (buildRes.exitCode !== 0) {
 const packTempDir = await mkdtemp(join(tmpdir(), "keystonedb-pack-"));
 try {
   for (const { pkgDir, name, version } of manifests) {
-    if (!dryRun && isAlreadyPublished(name, version)) {
+    if (!dryRun && (await isAlreadyPublished(name, version))) {
       console.log(`[skip] ${name}@${version} already on npm`);
       continue;
     }
