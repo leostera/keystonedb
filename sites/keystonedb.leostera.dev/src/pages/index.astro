@@ -1,0 +1,43 @@
+---
+import "@fontsource/bricolage-grotesque/600.css";
+import "@fontsource/bricolage-grotesque/700.css";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/jetbrains-mono";
+import App from "../landing/App";
+import "../landing/styles.css";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>KeystoneDB — An edge database built on Cloudflare Durable Objects</title>
+    <meta
+      name="description"
+      content="Create an isolated database for every user, tenant, or AI agent on Cloudflare Durable Objects. Zero idle compute, live sharding, and linearizable reads."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="KeystoneDB" />
+    <meta property="og:title" content="KeystoneDB — An edge database built on Durable Objects" />
+    <meta
+      property="og:description"
+      content="Instant per-tenant databases on Cloudflare Durable Objects. Zero idle compute, live sharding, and linearizable reads."
+    />
+    <meta property="og:url" content="https://keystonedb.leostera.dev/" />
+    <meta property="og:image" content="https://keystonedb.leostera.dev/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="KeystoneDB — An edge database built on Durable Objects" />
+    <meta
+      name="twitter:description"
+      content="Instant per-tenant databases on Cloudflare Durable Objects. Zero idle compute, live sharding, and linearizable reads."
+    />
+    <meta name="twitter:image" content="https://keystonedb.leostera.dev/og.png" />
+    <link rel="icon" href="/keystonedb.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <App client:load />
+  </body>
+</html>

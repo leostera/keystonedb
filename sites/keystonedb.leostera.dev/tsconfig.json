@@ -8,5 +8,5 @@
     }
   },
   "include": [".astro/types.d.ts", "**/*"],
-  "exclude": ["dist", "src/kit/architecture/*.test.ts"]
+  "exclude": ["dist", "dist-site", ".cloudflare", "src/kit/architecture/*.test.ts"]
 }

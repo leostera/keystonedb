@@ -23,12 +23,12 @@ KeystoneDB handles that layer for you. Every database begins as a single Durable
 
 | If you need to… | Reach for… | Where to read more |
 | --- | --- | --- |
-| Store and range-scan ordered records per tenant | `env.KEYSTONE.open(table)` | [Quick Start](/get-started/quickstart/) |
-| Scale past one Durable Object's storage or RPS | Automatic 3-phase B-link splits | [B-link Splits & Routing](/design/splits-and-routing/) |
-| Query by email, tag, slug, or substring | `KeystoneIndexedTable` | [Secondary Indexes & Outbox](/design/secondary-indexes/) |
-| Delete an entire tenant safely under concurrent writes | Dekker generation fencing | [Consistency, Scans & Fences](/design/consistency-and-scans/) |
-| Serve 10k–76k RPS on hot keys | `KeystoneReadCache` & edge SWR | [Edge Read Caching](/design/caching/) |
-| Keep EU or FedRAMP data strictly inside one jurisdiction | `{ jurisdiction: "eu" }` | [Jurisdictions](/design/jurisdictions/) |
+| Store and range-scan ordered records per tenant | `env.KEYSTONE.open(table)` | [Quick Start](/docs/get-started/quickstart/) |
+| Scale past one Durable Object's storage or RPS | Automatic 3-phase B-link splits | [B-link Splits & Routing](/docs/design/splits-and-routing/) |
+| Query by email, tag, slug, or substring | `KeystoneIndexedTable` | [Secondary Indexes & Outbox](/docs/design/secondary-indexes/) |
+| Delete an entire tenant safely under concurrent writes | Dekker generation fencing | [Consistency, Scans & Fences](/docs/design/consistency-and-scans/) |
+| Serve 10k–76k RPS on hot keys | `KeystoneReadCache` & edge SWR | [Edge Read Caching](/docs/design/caching/) |
+| Keep EU or FedRAMP data strictly inside one jurisdiction | `{ jurisdiction: "eu" }` | [Jurisdictions](/docs/design/jurisdictions/) |
 
 ## Know the contract
 
@@ -39,4 +39,4 @@ Before putting KeystoneDB in front of production traffic, keep four guarantees i
 - **Secondary indexes are eventually consistent.** Updates flow through a split-safe transactional outbox with Lamport version fencing, so indexes converge without losing updates or regressing to stale values.
 - **One database per tenant is the default unit.** Isolation comes from separate Durable Objects, not row-level filters inside a shared cluster.
 
-Ready to try it? Head to the [Quick Start](/get-started/quickstart/) to wire up a working Worker in three files, or explore the interactive [Architecture Overview](/design/overview/).
+Ready to try it? Head to the [Quick Start](/docs/get-started/quickstart/) to wire up a working Worker in three files, or explore the interactive [Architecture Overview](/docs/design/overview/).

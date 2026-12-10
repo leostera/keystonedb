@@ -1,4 +1,11 @@
 :root {
+  /* Crisp warm paper — subtle limestone warmth that bridges seamlessly from the landing page */
+  --nb-background: #fbfaf7;
+  --nb-card: #ffffff;
+  --nb-muted: #f5f2eb;
+  --nb-accent: #efeae0;
+  --nb-border: #e7e1d6;
+  --nb-border-strong: #d4cbbd;
   --nb-brand: #b8431c;
   --nb-ring: color-mix(in srgb, var(--nb-brand) 40%, transparent);
 }

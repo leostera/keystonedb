@@ -32,8 +32,8 @@ export const walkthrough = validateWalkthrough({
   summary:
     'Deleting a tenant while concurrent requests may still create child rows needs no distributed locks or 2PC. Write-then-read ordering on pure single-key CAS primitives guarantees zero orphaned rows.',
   diagram: {
-    canvas: { width: 920, height: 580 },
-    direction: 'right',
+    canvas: { width: 1000, height: 860 },
+    direction: 'down',
     routing: 'auto',
     flows: {
       delete: { label: 'deleter: fence then count', color: 'blue' },
@@ -46,6 +46,7 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'Delete Worker',
         sublabel: 'deleteNamespace()',
+        size: [240, 72],
         icon: 'trash',
         tone: 'external',
       },
@@ -54,6 +55,7 @@ export const walkthrough = validateWalkthrough({
         row: 0,
         label: 'Namespace Table',
         sublabel: '["ns", name] + gen',
+        size: [250, 72],
         icon: 'durable-objects',
       },
       repoTable: {
@@ -61,6 +63,7 @@ export const walkthrough = validateWalkthrough({
         row: 2,
         label: 'Tenant Data Table',
         sublabel: '["repo", ns, r]',
+        size: [260, 72],
         icon: 'database',
       },
       creator: {
@@ -68,41 +71,42 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'Create Worker',
         sublabel: 'createRepo()',
+        size: [240, 72],
         icon: 'workers',
         tone: 'external',
       },
     },
     edges: [
-      { from: 'deleter', to: 'nsTable', label: '1. CAS Active -> Deleting', flow: 'delete' },
-      { from: 'deleter', to: 'repoTable', label: '2. count / sweep children', flow: 'delete' },
-      { from: 'creator', to: 'repoTable', label: '1. put(ifAbsent) Creating(g)', flow: 'create', back: true },
-      { from: 'creator', to: 'nsTable', label: '2. strong get(["ns", ns])', flow: 'create', back: true },
-      { id: 'creator-rollback', from: 'creator', to: 'repoTable', label: '3. CAS rm rollback', flow: 'rollback', back: true },
+      { from: 'deleter', to: 'nsTable', label: '1. CAS Deleting', flow: 'delete' },
+      { from: 'deleter', to: 'repoTable', label: '2. count / sweep', flow: 'delete' },
+      { from: 'creator', to: 'repoTable', label: '1. put(ifAbsent)', flow: 'create', back: true },
+      { from: 'creator', to: 'nsTable', label: '2. strong get', flow: 'create', back: true },
+      { id: 'creator-rollback', from: 'creator', to: 'repoTable', label: '3. CAS rollback', flow: 'rollback', back: true },
     ],
   },
   details: {
     deleter: {
       description:
         'Flips the namespace to Deleting(g) before counting or sweeping child records, then finalizes to Absent only when count == 0.',
-      href: '/design/consistency-and-scans/',
+      href: '/docs/design/consistency-and-scans/',
       source: 'dekker-protocol',
     },
     creator: {
       description:
         'Reserves the child record with ifAbsent BEFORE checking the namespace record directly (bypassing any read cache).',
-      href: '/design/consistency-and-scans/',
+      href: '/docs/design/consistency-and-scans/',
       source: 'dekker-protocol',
     },
     nsTable: {
       description:
         'Stores Active(gen) or Deleting(gen). Recreating a namespace strictly bumps gen so stale writers can never promote into a new incarnation.',
-      href: '/design/formal-verification/',
+      href: '/docs/design/formal-verification/',
       source: 'dekker-world',
     },
     repoTable: {
       description:
         'Holds child keys tagged with Creating(w, g) or Ready(g). Every state transition uses single-key compare-and-swap.',
-      href: '/design/consistency-and-scans/',
+      href: '/docs/design/consistency-and-scans/',
       source: 'dekker-protocol',
     },
   },

@@ -52,8 +52,8 @@ export const walkthrough = validateWalkthrough({
   summary:
     'Primary writes append to keystone_outbox atomically with a monotonic Lamport version. A Durability-backed drainer applies updates to secondary index tables before acknowledging, while per-key version fencing drops stale out-of-order replays.',
   diagram: {
-    canvas: { width: 960, height: 640 },
-    direction: 'right',
+    canvas: { width: 1000, height: 860 },
+    direction: 'down',
     routing: 'auto',
     flows: {
       write: { label: 'atomic KV + outbox write', color: 'blue' },
@@ -66,6 +66,7 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'KeystoneIndexedTable',
         sublabel: 'caller Worker',
+        size: [280, 72],
         icon: 'workers',
         tone: 'external',
       },
@@ -74,27 +75,30 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'Primary ShardDO',
         sublabel: 'kv + keystone_outbox',
+        size: [250, 72],
         icon: 'durable-objects',
       },
       drainer: {
-        rank: 1,
-        row: 2,
+        rank: 2,
+        row: 0,
         label: 'OutboxDrainerDO',
         sublabel: 'Durability alarm',
+        size: [250, 72],
         icon: 'clock',
       },
       indexTable: {
         rank: 2,
-        row: 1,
+        row: 2,
         label: 'Index Table Shards',
         sublabel: 'fence + entry rows',
+        size: [260, 72],
         icon: 'database',
       },
     },
     edges: [
-      { from: 'worker', to: 'primary', label: 'put(..., recordOutbox)', flow: 'write' },
-      { from: 'primary', to: 'drainer', label: 'notifyPending()', flow: 'drain' },
-      { from: 'drainer', to: 'primary', label: 'readOutbox / ackOutbox', flow: 'apply', back: true },
+      { from: 'worker', to: 'primary', label: 'put (outbox)', flow: 'write' },
+      { from: 'primary', to: 'drainer', label: 'notifyPending', flow: 'drain' },
+      { from: 'drainer', to: 'primary', label: 'read / ack', flow: 'apply', back: true },
       { from: 'drainer', to: 'indexTable', label: 'upsert if v > stored', flow: 'apply' },
     ],
   },
@@ -102,25 +106,25 @@ export const walkthrough = validateWalkthrough({
     worker: {
       description:
         'Calls put() and rm() on KeystoneIndexedTable. On 1-shard tables, it can drain inline for immediate read-your-writes.',
-      href: '/design/secondary-indexes/',
+      href: '/docs/design/secondary-indexes/',
       source: 'indexed-put',
     },
     primary: {
       description:
         'Commits the primary KV mutation and an outbox row stamped with version_clock in one SQLite transaction.',
-      href: '/design/secondary-indexes/',
+      href: '/docs/design/secondary-indexes/',
       source: 'indexed-put',
     },
     drainer: {
       description:
         'Durability-backed Durable Object that coalesces burst wakeups with a persisted SQLite generation counter.',
-      href: '/design/secondary-indexes/',
+      href: '/docs/design/secondary-indexes/',
       source: 'drainer-job',
     },
     indexTable: {
       description:
         'An ordinary auto-sharding KeystoneDB table storing per-key version fences and projected index entries.',
-      href: '/design/secondary-indexes/',
+      href: '/docs/design/secondary-indexes/',
       source: 'upsert-fenced',
     },
   },

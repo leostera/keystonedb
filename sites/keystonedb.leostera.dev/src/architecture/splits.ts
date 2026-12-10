@@ -43,8 +43,8 @@ export const walkthrough = validateWalkthrough({
   summary:
     'When a shard exceeds its logical byte or RPS threshold, it splits into two Durable Objects in three phases while reads stay completely live. Step through a normal split and a copy failure mid-flight.',
   diagram: {
-    canvas: { width: 960, height: 640 },
-    direction: 'right',
+    canvas: { width: 1000, height: 880 },
+    direction: 'down',
     routing: 'auto',
     flows: {
       freeze: { label: 'Phase 1: beginSplit', color: 'blue' },
@@ -58,28 +58,32 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'KeystoneClient',
         sublabel: 'reads live, writes retry',
+        size: [240, 72],
         icon: 'workers',
         tone: 'external',
-      },
-      left: {
-        rank: 1,
-        row: 1,
-        label: 'Left Shard (s0)',
-        sublabel: 'drives split phases',
-        icon: 'durable-objects',
       },
       leftSql: {
         rank: 1,
         row: 0,
         label: 's0 SQLite',
         sublabel: 'kv + split_intent',
+        size: [220, 72],
         icon: 'database',
+      },
+      left: {
+        rank: 1,
+        row: 1,
+        label: 'Left Shard (s0)',
+        sublabel: 'drives split phases',
+        size: [240, 72],
+        icon: 'durable-objects',
       },
       right: {
         rank: 2,
         row: 1,
         label: 'Right Shard (s1)',
         sublabel: 'new sibling DO',
+        size: [240, 72],
         icon: 'durable-objects',
       },
       router: {
@@ -87,46 +91,47 @@ export const walkthrough = validateWalkthrough({
         row: 2,
         label: 'KeystoneRouterDO',
         sublabel: 'async SplitNotice',
+        size: [260, 72],
         icon: 'database',
       },
     },
     edges: [
-      { from: 'client', to: 'left', label: 'reads / retried writes', flow: 'freeze', both: true },
-      { from: 'left', to: 'leftSql', label: 'tx: freeze / commit / abort', flow: 'freeze', both: true },
-      { from: 'left', to: 'right', label: 'applySplitCopy(payload)', flow: 'copy' },
-      { from: 'right', to: 'left', label: 'applied / timeout', flow: 'abort', back: true },
-      { from: 'left', to: 'router', label: 'applyNotice(mid, s1)', flow: 'cutover' },
+      { from: 'client', to: 'left', label: 'reads / writes', flow: 'freeze', both: true },
+      { from: 'left', to: 'leftSql', label: 'freeze / commit', flow: 'freeze', both: true },
+      { from: 'left', to: 'right', label: 'copy [mid, hi)', flow: 'copy' },
+      { from: 'right', to: 'left', label: 'ack / timeout', flow: 'abort', back: true },
+      { from: 'left', to: 'router', label: 'SplitNotice', flow: 'cutover' },
     ],
   },
   details: {
     client: {
       description:
         'Reads keep hitting s0 uninterrupted. Writes targeting [mid, hi) receive SPLIT_IN_PROGRESS and retry cleanly.',
-      href: '/operations/errors/',
+      href: '/docs/operations/errors/',
       source: 'run-split-once',
     },
     left: {
       description:
         'The splitting shard orchestrates all three phases and remains the sole owner of [lo, hi) until Phase 3 commits.',
-      href: '/design/splits-and-routing/',
+      href: '/docs/design/splits-and-routing/',
       source: 'run-split-once',
     },
     leftSql: {
       description:
         'Persists split intent, incremental kvBytes, outbox entries, and the atomic cutover that narrows hi = mid.',
-      href: '/design/splits-and-routing/',
+      href: '/docs/design/splits-and-routing/',
       source: 'run-split-once',
     },
     right: {
       description:
         'Receives [mid, hi), its outbox partition, Lamport clock, and jurisdiction in one idempotent transaction.',
-      href: '/design/splits-and-routing/',
+      href: '/docs/design/splits-and-routing/',
       source: 'apply-split-copy',
     },
     router: {
       description:
         'Receives SplitNotice asynchronously after commit. Out-of-order or duplicate notices merge monotonically.',
-      href: '/design/overview/',
+      href: '/docs/design/overview/',
       source: 'router-apply-notice',
     },
   },

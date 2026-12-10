@@ -151,7 +151,7 @@ while (true) {
 
 ## 6. Next Steps
 
-- Understand the component topology in [Architecture Overview](/design/overview/).
-- Learn how keys sort and encode in [Data Model & Tuple Encoding](/design/data-model/).
-- Dive into the live splitting protocol in [B-link Splits & Routing](/design/splits-and-routing/).
-- Add secondary indexes in [Secondary Indexes & Outbox](/design/secondary-indexes/).
+- Understand the component topology in [Architecture Overview](/docs/design/overview/).
+- Learn how keys sort and encode in [Data Model & Tuple Encoding](/docs/design/data-model/).
+- Dive into the live splitting protocol in [B-link Splits & Routing](/docs/design/splits-and-routing/).
+- Add secondary indexes in [Secondary Indexes & Outbox](/docs/design/secondary-indexes/).

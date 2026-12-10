@@ -4,11 +4,10 @@
     "docs"
   ],
   "mdxFiles": [
-    "src/content/docs/design/consistency-and-scans.mdx",
-    "src/content/docs/design/overview.mdx",
-    "src/content/docs/design/secondary-indexes.mdx",
-    "src/content/docs/design/splits-and-routing.mdx",
-    "src/content/docs/index.mdx",
+    "src/content/docs/docs/design/consistency-and-scans.mdx",
+    "src/content/docs/docs/design/overview.mdx",
+    "src/content/docs/docs/design/secondary-indexes.mdx",
+    "src/content/docs/docs/design/splits-and-routing.mdx",
     "src/content/partials/architecture-help.mdx"
   ]
 }

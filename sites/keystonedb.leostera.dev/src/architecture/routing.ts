@@ -43,8 +43,8 @@ export const walkthrough = validateWalkthrough({
   summary:
     'Warm requests resolve the owning shard in Worker isolate memory and complete in one RPC. When a shard splits in the background, stale isolates follow a MOVED hint and heal their local cache without routing traffic through a central proxy.',
   diagram: {
-    canvas: { width: 960, height: 640 },
-    direction: 'right',
+    canvas: { width: 1000, height: 880 },
+    direction: 'down',
     routing: 'auto',
     flows: {
       fast: { label: 'warm 1-RPC read', color: 'blue' },
@@ -57,6 +57,7 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'Caller Worker',
         sublabel: 'KeystoneClient',
+        size: [240, 72],
         icon: 'workers',
         tone: 'external',
       },
@@ -65,6 +66,7 @@ export const walkthrough = validateWalkthrough({
         row: 0,
         label: 'IsolateRouteCache',
         sublabel: 'in-memory LRU',
+        size: [260, 72],
         icon: 'shield',
       },
       left: {
@@ -72,13 +74,7 @@ export const walkthrough = validateWalkthrough({
         row: 1,
         label: 'Left Shard (s0)',
         sublabel: 'owns [-inf, "m")',
-        icon: 'durable-objects',
-      },
-      right: {
-        rank: 2,
-        row: 1,
-        label: 'Right Shard (s1)',
-        sublabel: 'owns ["m", +inf)',
+        size: [240, 72],
         icon: 'durable-objects',
       },
       router: {
@@ -86,7 +82,16 @@ export const walkthrough = validateWalkthrough({
         row: 2,
         label: 'KeystoneRouterDO',
         sublabel: 'monotonic routes',
+        size: [260, 72],
         icon: 'database',
+      },
+      right: {
+        rank: 2,
+        row: 1,
+        label: 'Right Shard (s1)',
+        sublabel: 'owns ["m", +inf)',
+        size: [240, 72],
+        icon: 'durable-objects',
       },
     },
     edges: [
@@ -94,7 +99,7 @@ export const walkthrough = validateWalkthrough({
       { from: 'worker', to: 'left', label: 'get(key)', flow: 'fast' },
       { from: 'left', to: 'worker', label: 'MOVED(s1, "m")', flow: 'moved', back: true },
       { from: 'left', to: 'right', label: 'right-link', flow: 'moved' },
-      { from: 'worker', to: 'right', label: 'retry get(key)', flow: 'moved' },
+      { from: 'worker', to: 'right', label: 'retry on s1', flow: 'moved' },
       { from: 'worker', to: 'router', label: 'snapshot()', flow: 'refresh', both: true },
     ],
   },
@@ -102,31 +107,31 @@ export const walkthrough = validateWalkthrough({
     worker: {
       description:
         'Your Worker calls env.KEYSTONE.open(table) and executes typed operations through KeystoneClient.',
-      href: '/get-started/quickstart/',
+      href: '/docs/get-started/quickstart/',
       source: 'client-get',
     },
     cache: {
       description:
         'Bounded per-isolate LRU mapping split boundaries to shard IDs. Never touches the network on warm hits.',
-      href: '/design/overview/',
+      href: '/docs/design/overview/',
       source: 'next-moved',
     },
     left: {
       description:
         'Authoritative SQLite Durable Object for keys strictly below "m". Keeps an immutable right-link pointer to s1.',
-      href: '/design/splits-and-routing/',
+      href: '/docs/design/splits-and-routing/',
       source: 'client-get',
     },
     right: {
       description:
         'Sibling shard created during a live B-link split. Serves all keys >= "m" with linearizable consistency.',
-      href: '/design/splits-and-routing/',
+      href: '/docs/design/splits-and-routing/',
       source: 'next-moved',
     },
     router: {
       description:
         'Grow-only route table and stats cache per database. Only consulted on cold starts or after two consecutive MOVED hops.',
-      href: '/design/overview/',
+      href: '/docs/design/overview/',
       source: 'router-snapshot',
     },
   },

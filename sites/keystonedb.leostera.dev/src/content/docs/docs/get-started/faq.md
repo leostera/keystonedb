@@ -39,7 +39,7 @@ A configurable `splitCooldownMs` (default 30 s) prevents split storms while load
 
 ## Can I enforce EU or FedRAMP data residency?
 
-Yes. Pass `{ jurisdiction: "eu" }` or `{ jurisdiction: "fedramp" }` to `env.KEYSTONE.open(table, { jurisdiction })`. KeystoneDB persists the jurisdiction in shard metadata and propagates it fail-closed into every child shard split, router stub, and outbox drainer — a child split can never accidentally spill into the global jurisdiction. See [Jurisdictions](/design/jurisdictions/).
+Yes. Pass `{ jurisdiction: "eu" }` or `{ jurisdiction: "fedramp" }` to `env.KEYSTONE.open(table, { jurisdiction })`. KeystoneDB persists the jurisdiction in shard metadata and propagates it fail-closed into every child shard split, router stub, and outbox drainer — a child split can never accidentally spill into the global jurisdiction. See [Jurisdictions](/docs/design/jurisdictions/).
 
 ## Should I put all tenants in one table or one table per tenant?
 
