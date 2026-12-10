@@ -1,50 +1,43 @@
 ---
-import "@fontsource/bricolage-grotesque/600.css";
-import "@fontsource/bricolage-grotesque/700.css";
-import "@fontsource/bricolage-grotesque/800.css";
+import "@fontsource/inter/400.css";
+import "@fontsource/inter/500.css";
+import "@fontsource/inter/600.css";
+import "@fontsource/inter/700.css";
+import "@fontsource/jetbrains-mono/400.css";
+import "@fontsource/jetbrains-mono/500.css";
+import { App } from "../App";
 import "../styles.css";
-import App from "../App";
 ---
 
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
+    <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f7f4ed" />
+    <title>KeystoneDB — An edge database built on Cloudflare Durable Objects</title>
     <meta
       name="description"
-      content="The edge database built on Cloudflare Durable Objects. Spin up an isolated database on first call, scale infinitely across shards, and pay zero idle compute."
+      content="Create an isolated database for every user, tenant, or AI agent on Cloudflare Durable Objects. Zero idle compute, live sharding, and strongly consistent reads."
     />
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://keystonedb.leostera.dev/" />
-    <meta
-      property="og:title"
-      content="KeystoneDB — The edge database built on Durable Objects"
-    />
+    <meta property="og:site_name" content="KeystoneDB" />
+    <meta property="og:title" content="KeystoneDB — An edge database built on Durable Objects" />
     <meta
       property="og:description"
-      content="Spin up an isolated database on first call. Scales infinitely across Durable Objects with live sharding, costs nothing while idle except storage, and serves up to 76k RPS at the edge."
+      content="Instant per-tenant databases on Cloudflare Durable Objects. Zero idle compute, automatic live sharding, and linearizable reads."
     />
+    <meta property="og:url" content="https://keystonedb.leostera.dev/" />
     <meta property="og:image" content="https://keystonedb.leostera.dev/og.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta
-      property="og:image:alt"
-      content="KeystoneDB — The edge database built on Durable Objects. Instant per-tenant databases, infinite live sharding, zero idle compute."
-    />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta
-      name="twitter:title"
-      content="KeystoneDB — The edge database built on Durable Objects"
-    />
+    <meta name="twitter:title" content="KeystoneDB — An edge database built on Durable Objects" />
     <meta
       name="twitter:description"
-      content="Spin up an isolated edge database on first call. Infinite live sharding on Durable Objects, zero idle compute, ordered tuples, CAS, scans, and secondary indexes."
+      content="Instant per-tenant databases on Cloudflare Durable Objects. Zero idle compute, automatic live sharding, and linearizable reads."
     />
     <meta name="twitter:image" content="https://keystonedb.leostera.dev/og.png" />
-    <link rel="icon" type="image/svg+xml" href="/keystonedb.svg" />
-    <title>KeystoneDB — The edge database built on Durable Objects</title>
+    <link rel="icon" href="/keystonedb.svg" type="image/svg+xml" />
   </head>
   <body>
     <App client:load />

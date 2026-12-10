@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   CONCURRENCY_LEVELS,
   formatMs,
@@ -6,13 +7,11 @@ import {
   type ConcurrencyLevel,
 } from "./benchmarks";
 
-export function BenchPanel({
-  concurrency,
-  onSelectConcurrency,
-}: {
-  concurrency: ConcurrencyLevel;
-  onSelectConcurrency: (c: ConcurrencyLevel) => void;
-}) {
+export function BenchPanel() {
+  const [concurrency, setConcurrency] = useState<ConcurrencyLevel>(
+    CONCURRENCY_LEVELS[CONCURRENCY_LEVELS.length - 1]!,
+  );
+
   const activeRows = READ_POLICIES.flatMap((policy) => {
     const point = policy.points[concurrency];
     return point ? [{ policy, point }] : [];
@@ -20,58 +19,55 @@ export function BenchPanel({
   const maxRps = Math.max(...activeRows.map((r) => r.point.rps), 1);
 
   return (
-    <div className="bench-table-wrap">
-      <div className="bench-bar-head">
-        <span className="bench-meta-note">
-          Client-perceived E2E latency · 1 hot key · Cloudflare <code>weur</code>
-        </span>
-        <div className="pill-switch" role="group" aria-label="Concurrent clients">
-          {CONCURRENCY_LEVELS.map((c) => (
-            <button
-              key={c}
-              type="button"
-              aria-pressed={concurrency === c}
-              onClick={() => onSelectConcurrency(c)}
-            >
-              {c} clients
-            </button>
-          ))}
-        </div>
+    <div className="bench-panel">
+      <div className="bench-tabs" role="group" aria-label="Concurrent clients">
+        {CONCURRENCY_LEVELS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            className={`bench-tab ${concurrency === c ? "is-active" : ""}`}
+            aria-pressed={concurrency === c}
+            onClick={() => setConcurrency(c)}
+          >
+            {c} concurrent clients
+          </button>
+        ))}
       </div>
 
-      <div className="bench-list">
-        {activeRows.map(({ policy, point }, idx) => {
-          const widthPct = Math.max(2.5, (point.rps / maxRps) * 100);
-          const isLeader = idx === 0;
-          return (
-            <div className="bench-row" key={policy.id}>
-              <div className="bench-row-info">
-                <div className="bench-row-name">{policy.label}</div>
-                <div className="bench-row-desc">{policy.summary}</div>
-              </div>
-              <div className="bench-row-bar">
-                <div className="bar-track">
+      <div className="bench-body">
+        <p className="bench-summary">
+          Client-perceived end-to-end latency against a single hot key on Cloudflare{" "}
+          <code>weur</code>. Compare strict linearizable Durable Object reads with tunable edge
+          caching policies.
+        </p>
+
+        <div className="bench-bars">
+          {activeRows.map(({ policy, point }, idx) => {
+            const widthPct = Math.max(2.5, (point.rps / maxRps) * 100);
+            return (
+              <div className="bench-bar-row" key={policy.id}>
+                <div className="bench-bar-label">
+                  {policy.label}
+                  <span className="bench-bar-sub">{policy.summary}</span>
+                </div>
+                <div className="bench-track">
                   <div
-                    className={isLeader ? "bar-fill bar-fill-primary" : "bar-fill bar-fill-stone"}
+                    className={`bench-fill ${idx === 0 ? "is-accent" : ""}`}
                     style={{ width: `${widthPct}%` }}
                   />
                 </div>
-                <div className="bench-numbers">
-                  <span className="num-rps">{formatRps(point.rps)} rps</span>
-                  <span>p50 {formatMs(point.p50Ms)}</span>
-                  <span>p99 {formatMs(point.p99Ms)}</span>
-                  <span>DO {formatRps(point.doRps)} rps</span>
-                  {policy.stalePct !== null && (
-                    <span>
-                      {policy.stalePct === 0 ? "0.00% stale" : `${policy.stalePct}% stale`}
-                    </span>
-                  )}
-                  {point.errPct > 0 && <span className="num-warn">{point.errPct}% 429</span>}
+                <div className="bench-bar-val">
+                  {formatRps(point.rps)} RPS · p50 {formatMs(point.p50Ms)}
                 </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
+
+        <div className="bench-meta-row">
+          <span>Write split storm: 1 → 19 shards live · 1,452 RPS · 0% errors</span>
+          <span>Hot key SWR: 99.8% DO offload · 0.58% stale (4.5× fresher than max-age=60)</span>
+        </div>
       </div>
     </div>
   );

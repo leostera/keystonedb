@@ -1,0 +1,46 @@
+---
+title: B-link Splits & Routing
+description: How KeystoneDB splits hot or large shards in three phases without blocking reads, and how stale caches heal.
+---
+
+import { ArchitectureWalkthrough } from "../../../../walkthroughs/ArchitectureWalkthrough";
+
+Every KeystoneDB database starts on a single Durable Object owning the entire key space `[−∞, +∞)`. As long as that database stays modest, it stays one object.
+
+When a shard crosses its logical byte threshold (`splitBytes`, default 128 MiB) or sustained request-rate threshold (`splitRps`), KeystoneDB splits it into two Durable Objects using a three-phase Lehman-Yao B-link protocol. Reads keep serving throughout the split, and writes recover cleanly even if a network failure interrupts the copy halfway through.
+
+## Architecture and ownership
+
+Use the scenario selector below to step through both a **normal 3-phase split** and a **crash mid-copy**, inspecting what lives durably in SQLite versus in memory at every step.
+
+<ArchitectureWalkthrough client:load id="live-split" />
+
+- **Left shard (`s0`)** drives the split. It is the sole source of truth for `[lo, hi)` until Phase 3 commits.
+- **New right sibling (`s1`)** starts uninitialized and invisible to clients. It becomes active only after receiving a complete copy of `[mid, hi)`, its outbox partition, its Lamport clock, and its jurisdiction.
+- **KeystoneRouterDO** learns about the split asynchronously after Phase 3 commits. It never participates in a two-phase commit.
+
+## Follow one split
+
+1. **Choose the split boundary (`mid`).** For size-triggered splits, `s0` picks the byte-weighted median key so both halves receive roughly equal storage. For RPS-triggered splits, it uses a sliding-window sketch of recent hot keys so hotspots are separated onto distinct shards.
+2. **Phase 1 — `beginSplit(s1, mid)`.** `s0` persists its split intent and flips `status` from `"active"` to `"splitting"`. Reads across the entire range continue without waiting. Writes to `[mid, hi)` return `OVERLOADED: SPLIT_IN_PROGRESS` so `KeystoneClient` backs off briefly instead of racing the copy.
+3. **Phase 2 — `applySplitCopy(payload)`.** `s0` sends all KV rows `>= mid`, all matching `keystone_outbox` rows, the current Lamport `version_clock`, and its jurisdiction tag to `s1`. `s1` writes everything in a single SQLite transaction and marks itself `"active"`.
+4. **Phase 3 — `commitSplit()`.** In one atomic SQLite transaction, `s0` deletes rows `>= mid`, adjusts its tracked `kvBytes`, narrows its upper bound to `hi = mid`, records `right_shard_id = s1`, and flips back to `"active"`.
+5. **Async router update.** `s0` sends `SplitNotice(mid, s1)` to `KeystoneRouterDO` inside `ctx.waitUntil(...)`. Even if notices arrive out of order across cascading splits, the router merges them monotonically.
+
+## Where a simpler design breaks
+
+Two shortcuts often appear in hand-rolled sharding layers, and both lose data under concurrency:
+
+- **Copying rows without freezing writes on `[mid, hi)`.** If `s0` accepts a write to `"zebra"` after copying `"zebra"` to `s1` but before cutting over, that write silently vanishes the moment `s0` deletes `[mid, hi)`. Phase 1's targeted write-freeze eliminates that window while leaving reads and lower-half writes untouched.
+- **Using SQLite `databaseSize` as the split trigger.** SQLite retains freed pages on its freelist after deletes or splits. If you trigger splits from `databaseSize`, a shard that just split in half still reports the old high-water mark and can enter an infinite split loop. KeystoneDB instead maintains an exact incremental `kvBytes` counter inside `shard_meta` across every `put`, overwrite, `rm`, and `split`.
+
+Switch the walkthrough above to **"Where a simpler design breaks: crash mid-copy"** to see how `abortSplit()` recovers cleanly if `s1` becomes unreachable during Phase 2: because `s0` has neither narrowed `hi` nor exposed `right_shard_id`, clearing the intent unfreezes writes with zero lost updates and zero split-brain.
+
+## Failure and recovery contract
+
+| Failure | Durable state and recovery | Application responsibility |
+| --- | --- | --- |
+| `applySplitCopy` times out or fails | `s0` calls `abortSplit()`, clears intent, and keeps owning `[lo, hi)` | None — retried writes succeed on `s0` |
+| Duplicate `applySplitCopy` delivered to `s1` | `s1` treats identical copies idempotently and rejects stale copies once active | None |
+| `s0` crashes after Phase 3 before router notice arrives | `s0` already persists `right_shard_id = s1`; stale callers follow `MOVED(s1, mid)` | None |
+| Client sends write to `[mid, hi)` during Phase 1–2 | Shard returns `OVERLOADED: SPLIT_IN_PROGRESS` | Use `KeystoneClient`, which retries with exponential backoff |

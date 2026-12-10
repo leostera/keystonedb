@@ -8,13 +8,13 @@ import {
   READ_POLICIES,
 } from "../src/benchmarks.ts";
 import {
-  createInitialBlinkSim,
-  formatRange,
-  insertHotBatch,
-  simulateStaleRead,
-  triggerBlinkSplit,
-} from "../src/blink-sim.ts";
-import { ENTRANCE_MS, entrancePose, LOCKED, SPLIT_CYCLE_MS, splitPulsePose } from "../src/keystone-mark.ts";
+  ENTRANCE_MS,
+  entrancePose,
+  LOCKED,
+  SPLIT_CYCLE_MS,
+  splitPulsePose,
+} from "../src/keystone-mark.ts";
+import { WALKTHROUGHS } from "../src/walkthroughs/data.ts";
 import app, { onboarding } from "../src/worker.ts";
 
 describe("keystonedb.leostera.dev worker", () => {
@@ -65,28 +65,33 @@ describe("keystonedb.leostera.dev worker", () => {
     }
   });
 
-  test("B-link simulator preserves key partition invariants and zero lost writes across splits", () => {
-    let sim = createInitialBlinkSim();
-    expect(sim.shards.length).toBe(1);
-    expect(sim.lostWrites).toBe(0);
+  test("every interactive architecture walkthrough has valid nodes, edges, and line ranges", () => {
+    const models = Object.values(WALKTHROUGHS);
+    expect(models.length).toBe(4);
+    for (const model of models) {
+      const nodeIds = new Set(model.nodes.map((n) => n.id));
+      const edgeIds = new Set(model.edges.map((e) => e.id));
+      const totalLines = model.sourceCode.split("\n").length;
 
-    sim = insertHotBatch(sim);
-    sim = triggerBlinkSplit(sim);
-    expect(sim.shards.length).toBe(2);
-    expect(sim.shards[0]!.rightLink).toBe(sim.shards[1]!.id);
-    expect(sim.shards[0]!.hi).toBe(sim.shards[1]!.lo);
-    expect(sim.isolateCache.length).toBeLessThan(sim.router.length);
+      for (const edge of model.edges) {
+        expect(nodeIds.has(edge.from)).toBe(true);
+        expect(nodeIds.has(edge.to)).toBe(true);
+      }
 
-    // Every key in left < splitKey <= every key in right
-    const splitKey = sim.shards[0]!.hi!;
-    for (const k of sim.shards[0]!.keys) expect(k < splitKey).toBe(true);
-    for (const k of sim.shards[1]!.keys) expect(k >= splitKey).toBe(true);
-
-    // Stale isolate read chases MOVED and heals cache
-    sim = simulateStaleRead(sim);
-    expect(sim.lastEvent.kind).toBe("moved");
-    expect(sim.isolateCache.length).toBe(sim.router.length);
-    expect(formatRange("", "m/07")).toBe('[−∞, "m/07")');
+      expect(model.scenarios.length).toBeGreaterThan(0);
+      for (const scenario of model.scenarios) {
+        expect(scenario.steps.length).toBeGreaterThan(0);
+        for (const step of scenario.steps) {
+          for (const nid of step.activeNodes) expect(nodeIds.has(nid)).toBe(true);
+          for (const eid of step.activeEdges) expect(edgeIds.has(eid)).toBe(true);
+          expect(step.lines[0]).toBeGreaterThanOrEqual(1);
+          expect(step.lines[1]).toBeGreaterThanOrEqual(step.lines[0]);
+          expect(step.lines[1]).toBeLessThanOrEqual(totalLines);
+          expect(step.durable.length).toBeGreaterThan(0);
+          expect(step.volatile.length).toBeGreaterThan(0);
+        }
+      }
+    }
   });
 
   test("keystone mark animation settles cleanly to LOCKED pose", () => {

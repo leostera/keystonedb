@@ -1,3 +1,4 @@
+import mdx from "@astrojs/mdx";
 import react from "@astrojs/react";
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
@@ -9,7 +10,7 @@ export default defineConfig({
     starlight({
       title: "KeystoneDB",
       description:
-        "The edge database built on Cloudflare Durable Objects. Instant per-tenant databases, live B-link auto-sharding, and zero idle compute.",
+        "An edge database built on Cloudflare Durable Objects. Instant per-tenant databases, live sharding, and zero idle compute.",
       logo: {
         src: "./public/keystonedb.svg",
         alt: "KeystoneDB",
@@ -26,7 +27,15 @@ export default defineConfig({
         baseUrl:
           "https://github.com/leostera/keystonedb/edit/main/sites/keystonedb.leostera.dev/",
       },
-      customCss: ["./src/styles/starlight-keystone.css"],
+      customCss: [
+        "@fontsource/inter/400.css",
+        "@fontsource/inter/500.css",
+        "@fontsource/inter/600.css",
+        "@fontsource/inter/700.css",
+        "@fontsource/jetbrains-mono/400.css",
+        "@fontsource/jetbrains-mono/500.css",
+        "./src/styles/starlight-keystone.css",
+      ],
       sidebar: [
         {
           label: "Get Started",
@@ -59,6 +68,7 @@ export default defineConfig({
         },
       ],
     }),
+    mdx(),
     react(),
   ],
 });
