@@ -33,8 +33,6 @@ import {
   type ShardStatus,
   type SplitCopyPayload,
   type SplitTrigger,
-  type WatchLogEntry,
-  type WatchServerFrame,
   type WireCountRangeResult,
   type WireGetResult,
   type WireOutboxEntry,
@@ -61,6 +59,7 @@ import type { KeystoneMigrationStorage, DurabilityMigrationResult } from "./migr
 import { KeystoneRouterCore } from "./router-core.js";
 import { KeystoneShardCore } from "./shard-core.js";
 import { ShardLoadTracker } from "./shard-load.js";
+import { ShardWatchHub, WATCH_SOCKET_TAG } from "./watch-hub.js";
 
 export interface KeystoneRouterRpcStub {
   applyNotice(
@@ -97,12 +96,6 @@ export interface KeystoneShardEnv {
   readonly KEYSTONE_MAX_OUTBOX_ROWS?: string;
   readonly KEYSTONE_WATCH_LOG_MAX_ROWS?: string;
   readonly KEYSTONE_TTL_REAP_BATCH_SIZE?: string;
-}
-
-interface WatchSocketAttachment {
-  readonly prefixHex: string;
-  readonly endHex: string | null;
-  readonly lastVersion: number;
 }
 
 interface SnapshotCapableStorage {
@@ -148,31 +141,6 @@ const STATS_REPORT_INTERVAL_MS = 5_000;
 const STATS_REPORT_DELTA_OPS = 32;
 const OUTBOX_DRAINER_NOTIFY_INTERVAL_MS = 1_000;
 const ROOT_NAME_PREFIX = `${DEFAULT_ROOT_NAME}:`;
-const WATCH_SOCKET_TAG = "keystone:watch";
-
-function isWatchSocketAttachment(value: unknown): value is WatchSocketAttachment {
-  if (typeof value !== "object" || value === null) return false;
-  if (!("prefixHex" in value) || typeof value.prefixHex !== "string") return false;
-  if (!("endHex" in value) || (value.endHex !== null && typeof value.endHex !== "string")) {
-    return false;
-  }
-  if (!("lastVersion" in value) || typeof value.lastVersion !== "number") return false;
-  return true;
-}
-
-function keyMatchesPrefix(key: OrderedTerm, prefixHex: string, endHex: string | null): boolean {
-  const start = prefixHex.length > 0 ? OrderedTerm.fromHex(prefixHex) : OrderedTerm.EMPTY;
-  if (key.lt(start)) return false;
-  if (endHex === null) return true;
-  const end = Cursor.fromHex(endHex);
-  return key.lt(end);
-}
-
-function prefixOverlapsRightHalf(splitKey: OrderedTerm, endHex: string | null): boolean {
-  if (endHex === null) return true;
-  const end = Cursor.fromHex(endHex);
-  return splitKey.lt(end);
-}
 
 function serializeStatsReport(report: ShardStatsReport): SerializedStatsReport {
   return {
@@ -307,6 +275,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     notifyRouter: (call: DurableCall<NotifyRouterPayload>) => Promise<boolean>;
   }>;
   private readonly alarms: DurabilityAlarms<"reapTtl">;
+  private readonly watchHub: ShardWatchHub;
   private scheduledTtlDeadlineMs: number | null = null;
   private lastRpsSplitAt = Number.NEGATIVE_INFINITY;
   private lastStatsReportAt = 0;
@@ -379,10 +348,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         },
       },
     });
-    // Handle keep-alive pings in the runtime without waking a hibernated shard DO.
-    if (typeof this.ctx.setWebSocketAutoResponse === "function") {
-      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    }
+    this.watchHub = new ShardWatchHub(this.ctx);
   }
 
   private resolveTableName(explicit?: string): TableName {
@@ -596,7 +562,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWirePutResult(result);
       }
       if (result.ok && result.swapped) {
-        this.broadcastWatchEvent({
+        this.watchHub.broadcastEvent({
           version: result.version ?? this.core.versionClock(),
           key: term,
           op: "put",
@@ -655,7 +621,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWireRmResult(result);
       }
       if (result.ok && result.deleted) {
-        this.broadcastWatchEvent({
+        this.watchHub.broadcastEvent({
           version: result.version ?? this.core.versionClock(),
           key: term,
           op: "rm",
@@ -974,7 +940,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       watchLogMaxRows: this.config.watchLogMaxRows,
     });
     for (const entry of outcome.reaped) {
-      this.broadcastWatchEvent(entry);
+      this.watchHub.broadcastEvent(entry);
     }
     if (outcome.reaped.length > 0) {
       const table = this.core.tableName();
@@ -995,76 +961,6 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       nextDeadlineMs: outcome.nextDeadlineMs,
       hasMore: outcome.hasMore,
     };
-  }
-
-  private sendWatchFrame(ws: WebSocket, frame: WatchServerFrame): boolean {
-    try {
-      ws.send(JSON.stringify(frame));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private broadcastWatchEvent(entry: WatchLogEntry): void {
-    const sockets = this.ctx.getWebSockets(WATCH_SOCKET_TAG);
-    if (sockets.length === 0) return;
-    const shardId = this.ctx.id.toString();
-    const keyHex = entry.key.toHex();
-    const decodedValue = entry.value !== null ? entry.value.decode() : null;
-    const frame: WatchServerFrame = {
-      type: "event",
-      shardId,
-      keyHex,
-      op: entry.op,
-      version: entry.version,
-      value: decodedValue,
-      ...(entry.expiresAtMs !== null ? { expiresAtMs: entry.expiresAtMs } : {}),
-    };
-    const serialized = JSON.stringify(frame);
-    for (const ws of sockets) {
-      const att = ws.deserializeAttachment();
-      if (!isWatchSocketAttachment(att)) continue;
-      if (entry.version <= att.lastVersion) continue;
-      if (!keyMatchesPrefix(entry.key, att.prefixHex, att.endHex)) continue;
-      try {
-        ws.send(serialized);
-        ws.serializeAttachment({
-          prefixHex: att.prefixHex,
-          endHex: att.endHex,
-          lastVersion: entry.version,
-        });
-      } catch {
-        // Closed socket will be cleaned up by platform WebSocket close handler.
-      }
-    }
-  }
-
-  private broadcastWatchSplit(
-    splitKey: OrderedTerm,
-    rightShardId: ShardId,
-    resumeVersion: LamportVersion,
-  ): void {
-    const sockets = this.ctx.getWebSockets(WATCH_SOCKET_TAG);
-    if (sockets.length === 0) return;
-    const frame: WatchServerFrame = {
-      type: "split",
-      shardId: this.ctx.id.toString(),
-      splitKeyHex: splitKey.toHex(),
-      rightShardId,
-      resumeVersion,
-    };
-    const serialized = JSON.stringify(frame);
-    for (const ws of sockets) {
-      const att = ws.deserializeAttachment();
-      if (!isWatchSocketAttachment(att)) continue;
-      if (!prefixOverlapsRightHalf(splitKey, att.endHex)) continue;
-      try {
-        ws.send(serialized);
-      } catch {
-        // Closed socket ignored.
-      }
-    }
   }
 
   // Hibernatable WebSocket endpoint for split-safe key/prefix subscriptions.
@@ -1101,7 +997,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const meta = this.core.meta();
     const moved = this.core.movedFor(prefixStart);
     if (moved !== null) {
-      this.sendWatchFrame(serverSocket, {
+      this.watchHub.sendFrame(serverSocket, {
         type: "moved",
         shardId,
         splitKeyHex: moved.splitKey.toHex(),
@@ -1122,12 +1018,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           this.config.watchLogMaxRows,
         );
         if (replay.compacted) {
-          serverSocket.serializeAttachment({
+          this.watchHub.register(serverSocket, {
             prefixHex,
             endHex,
             lastVersion: replay.currentVersion,
           });
-          this.sendWatchFrame(serverSocket, {
+          this.watchHub.sendFrame(serverSocket, {
             type: "resync_required",
             shardId,
             currentVersion: replay.currentVersion,
@@ -1135,7 +1031,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           });
           return new Response(null, { status: 101, webSocket: clientSocket });
         }
-        this.sendWatchFrame(serverSocket, {
+        this.watchHub.sendFrame(serverSocket, {
           type: "ready",
           shardId,
           loHex: meta.lo.toHex(),
@@ -1147,7 +1043,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         // never cause this shard to drop future live events.
         lastVersion = LamportVersion.parse(Math.min(parsedAfter, replay.currentVersion));
         for (const ev of replay.events) {
-          this.sendWatchFrame(serverSocket, {
+          this.watchHub.sendFrame(serverSocket, {
             type: "event",
             shardId,
             keyHex: ev.key.toHex(),
@@ -1160,7 +1056,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             lastVersion = ev.version;
           }
         }
-        serverSocket.serializeAttachment({
+        this.watchHub.register(serverSocket, {
           prefixHex,
           endHex,
           lastVersion,
@@ -1169,12 +1065,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
     }
 
-    serverSocket.serializeAttachment({
+    this.watchHub.register(serverSocket, {
       prefixHex,
       endHex,
       lastVersion,
     });
-    this.sendWatchFrame(serverSocket, {
+    this.watchHub.sendFrame(serverSocket, {
       type: "ready",
       shardId,
       loHex: meta.lo.toHex(),
@@ -1186,29 +1082,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   }
 
   override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    if (typeof message === "string" && message === "ping") {
-      try {
-        ws.send("pong");
-      } catch {
-        // Ignore closed socket.
-      }
-    }
+    this.watchHub.handleMessage(ws, message);
   }
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
-    try {
-      ws.close(code, reason);
-    } catch {
-      // Already closed.
-    }
+    this.watchHub.handleClose(ws, code, reason);
   }
 
   override webSocketError(ws: WebSocket): void {
-    try {
-      ws.close(1011, "error");
-    } catch {
-      // Already closed.
-    }
+    this.watchHub.handleError(ws);
   }
 
   override async alarm(info?: AlarmInvocationInfo): Promise<void> {
@@ -1304,7 +1186,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       // advance L's version_clock ahead of R!
       const resumeVersion =
         copied.rightInitVersion ?? notice.splitVersion ?? this.core.versionClock();
-      this.broadcastWatchSplit(notice.splitKey, notice.rightShardId, resumeVersion);
+      this.watchHub.broadcastSplit(notice.splitKey, notice.rightShardId, resumeVersion);
       await this.syncTtlReapAlarm();
       this.load.resetHotKeys();
       const leftStats = this.core.nextStatsReport(

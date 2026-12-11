@@ -23,3 +23,9 @@ export {
   type WatchLogReadResult,
 } from "./shard-core.js";
 export { ShardLoadTracker } from "./shard-load.js";
+export {
+  ShardWatchHub,
+  WATCH_SOCKET_TAG,
+  type WatchHubContext,
+  type WatchSocketAttachment,
+} from "./watch-hub.js";

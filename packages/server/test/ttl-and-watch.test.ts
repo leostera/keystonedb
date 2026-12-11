@@ -24,7 +24,7 @@ import {
   type WatchEvent,
   type WatchServerFrame,
 } from "@keystonedb/shared";
-import { KeystoneShardCore } from "../src/core.ts";
+import { KeystoneShardCore, ShardWatchHub, type WatchHubContext } from "../src/core.ts";
 
 function createSqliteHost(): {
   readonly db: Database;
@@ -837,5 +837,116 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
       ]);
       expect(replay.events.map((e) => e.value?.decode())).toEqual(["z1", "z2"]);
     }
+  });
+
+  test("ShardWatchHub dispatches exact/prefix/root in O(depth) with zero hot-path attachment I/O and hydrates cleanly after hibernation", () => {
+    class MockHibernatableSocket {
+      attachment: unknown = null;
+      serializeCalls = 0;
+      deserializeCalls = 0;
+      readonly sent: string[] = [];
+      closed = false;
+
+      send(data: string): void {
+        if (this.closed) throw new Error("closed");
+        this.sent.push(data);
+      }
+
+      close(): void {
+        this.closed = true;
+      }
+
+      serializeAttachment(value: unknown): void {
+        this.serializeCalls += 1;
+        this.attachment = value;
+      }
+
+      deserializeAttachment(): unknown {
+        this.deserializeCalls += 1;
+        return this.attachment;
+      }
+    }
+
+    const accepted: MockHibernatableSocket[] = [];
+    const makeCtx = (): WatchHubContext => ({
+      id: { toString: () => "shard-hub-0" } as DurableObjectId,
+      acceptWebSocket: () => undefined,
+      getWebSockets: () => accepted as unknown as WebSocket[],
+      setWebSocketAutoResponse: () => undefined,
+    });
+
+    const hub = new ShardWatchHub(makeCtx());
+
+    // Register 5,000 disjoint exact-key watchers + 1 prefix watcher ["jobs"] + 1 root watcher []
+    for (let i = 0; i < 5_000; i += 1) {
+      const sock = new MockHibernatableSocket();
+      accepted.push(sock);
+      const b = resolvePrefixBounds(["jobs", `k-${i}`]);
+      hub.register(sock as unknown as WebSocket, {
+        prefixHex: b.prefix.toHex(),
+        endHex: b.endBound?.toHex() ?? null,
+        lastVersion: 0,
+      });
+    }
+    const prefixSock = new MockHibernatableSocket();
+    accepted.push(prefixSock);
+    const prefixBounds = resolvePrefixBounds(["jobs"]);
+    hub.register(prefixSock as unknown as WebSocket, {
+      prefixHex: prefixBounds.prefix.toHex(),
+      endHex: prefixBounds.endBound?.toHex() ?? null,
+      lastVersion: 0,
+    });
+    const rootSock = new MockHibernatableSocket();
+    accepted.push(rootSock);
+    hub.register(rootSock as unknown as WebSocket, {
+      prefixHex: "",
+      endHex: null,
+      lastVersion: 0,
+    });
+
+    expect(hub.activeCount()).toBe(5_002);
+
+    // Broadcast to ["jobs", "k-42"] -> hits ONLY k-42, prefixSock, and rootSock; ZERO hot-path serialize/deserialize!
+    hub.broadcastEvent({
+      version: LamportVersion.parse(1),
+      key: OrderedTerm.encode(["jobs", "k-42"]),
+      op: "put",
+      value: EncodedValue.encode({ ok: true }),
+      expiresAtMs: null,
+    });
+    expect(accepted[42]?.sent.length).toBe(1);
+    expect(accepted[43]?.sent.length).toBe(0);
+    expect(prefixSock.sent.length).toBe(1);
+    expect(rootSock.sent.length).toBe(1);
+    // Each socket serialized ONLY once (at register), NEVER during broadcastEvent!
+    expect(accepted[42]?.serializeCalls).toBe(1);
+    expect(accepted[42]?.deserializeCalls).toBe(0);
+    expect(accepted[43]?.deserializeCalls).toBe(0);
+
+    // Simulate DO hibernation + wake: brand-new ShardWatchHub hydrates lazily ONCE from getWebSockets()
+    const wokenHub = new ShardWatchHub(makeCtx());
+    wokenHub.broadcastEvent({
+      version: LamportVersion.parse(2),
+      key: OrderedTerm.encode(["jobs", "k-42"]),
+      op: "rm",
+      value: null,
+      expiresAtMs: null,
+    });
+    expect(accepted[42]?.sent.length).toBe(2);
+    expect(prefixSock.sent.length).toBe(2);
+    expect(rootSock.sent.length).toBe(2);
+    expect(accepted[43]?.deserializeCalls).toBe(1); // hydrated ONCE on wake
+
+    // Second write after wake performs ZERO additional deserializeAttachment() calls!
+    wokenHub.broadcastEvent({
+      version: LamportVersion.parse(3),
+      key: OrderedTerm.encode(["jobs", "k-42"]),
+      op: "put",
+      value: EncodedValue.encode({ v: 3 }),
+      expiresAtMs: null,
+    });
+    expect(accepted[42]?.sent.length).toBe(3);
+    expect(accepted[43]?.deserializeCalls).toBe(1);
+    expect(accepted[42]?.serializeCalls).toBe(1);
   });
 });
