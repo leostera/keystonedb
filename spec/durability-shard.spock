@@ -1,0 +1,632 @@
+// DurabilityShard Split & State Partitioning Protocol.
+//
+// Proves the 4 core invariants of `DurabilityShard` across both snapshot-clone
+// and logical-copy splits, including early alarms on unsettled clones and split
+// aborts:
+//   1. no_clone_exec_before_settle: a snapshot-cloned right sibling whose
+//      `owner_do_id != self` NEVER executes inherited `durability_calls` or
+//      `durability_alarms` before `settle_right` completes.
+//   2. no_split_brain_call_ownership: across a committed split, every pending
+//      call (and its memos) is owned by at most one shard (never executed on
+//      both L and R) and shard-control calls never land on active R.
+//   3. alarm_matches_surviving_user_data: after `settle_right` and `commit_left`,
+//      each active shard's derived `reap_alarm` equals `min(ttl)` queried over
+//      that shard's already-pruned user rows (or `None` if no TTL rows remain).
+//   4. monotonic_outbox_and_no_overlap: outbox rows partition with zero overlap
+//      and `outbox_seq` on active R is monotonically >= L's split version.
+
+const KEYS: Int;
+const CALLS: Int;
+const OUTBOX: Int;
+const ENFORCE_OWNER_FENCE: Bool;      // bug toggle: block alarm() when owner_do_id != self
+const PRUNE_BEFORE_ALARM_QUERY: Bool; // bug toggle: prune user rows before evaluating alarms()
+const USE_CLAIMED_BY_RIGHT: Bool;     // bug toggle: pass R's claimedCallIds into L.commitLeft()
+
+type Key = 0..KEYS;
+type Bound = 0..=KEYS;
+type CallId = 0..CALLS;
+type OutboxId = 0..OUTBOX;
+
+type Side = Left | Right;
+type ShardStatus = Unused | Active | Splitting;
+type CallKind = UserKey | Control;
+
+struct DurableCall {
+    kind: CallKind,
+    key: Key,
+}
+
+struct OutboxRow {
+    key: Key,
+    version: Int,
+}
+
+struct PartitionState {
+    status: ShardStatus,
+    owner_do_id: Side,
+    lo: Bound,
+    hi: Bound,
+    split_mid: Option<Bound>,
+    user_ttl: Map<Key, Int>,
+    calls: Map<CallId, DurableCall>,
+    memos: Set<CallId>,
+    outbox: Map<OutboxId, OutboxRow>,
+    outbox_seq: Int,
+    reap_alarm: Option<Int>,
+    executed_calls: Set<CallId>,
+    _unsettled_exec: Bool,
+}
+
+fn min_opt(a: Option<Int>, b: Option<Int>) -> Option<Int> {
+    match a {
+        None => b,
+        Some(x) => match b {
+            None => Some(x),
+            Some(y) => if x <= y { Some(x) } else { Some(y) },
+        },
+    }
+}
+
+fn min_ttl_in_map(m: Map<Key, Int>) -> Option<Int> {
+    if exists k: Key { k in m.keys() && m[k] == 1 } {
+        Some(1)
+    } else if exists k: Key { k in m.keys() && m[k] == 2 } {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn right_claims_call(c: DurableCall, mid: Bound) -> Bool {
+    match c.kind {
+        Control => false,
+        UserKey => c.key >= mid,
+    }
+}
+
+// Simulates an imperfect/asymmetric SQL closure on Left when claimedByRight handoff is disabled
+// (boundary key `c.key == mid` is kept by Left as well as Right!).
+fn left_keeps_call_without_handoff(c: DurableCall, mid: Bound) -> Bool {
+    match c.kind {
+        Control => true,
+        UserKey => c.key <= mid,
+    }
+}
+
+struct World {
+    left: PartitionState,
+    right: PartitionState,
+    split_mid: Option<Bound>,
+    right_settled: Bool,
+    claimed_calls: Set<CallId>,
+    claimed_outbox: Set<OutboxId>,
+    split_outbox_seq: Int,
+    _committed: Bool,
+}
+
+fn bounds_positive() -> Bool {
+    KEYS >= 2 && CALLS >= 1 && OUTBOX >= 1
+}
+
+impl World {
+    action init() -> World {
+        World {
+            left: PartitionState {
+                status: Active,
+                owner_do_id: Left,
+                lo: 0,
+                hi: KEYS,
+                split_mid: None,
+                user_ttl: {},
+                calls: {},
+                memos: {},
+                outbox: {},
+                outbox_seq: 1,
+                reap_alarm: None,
+                executed_calls: {},
+                _unsettled_exec: false,
+            },
+            right: PartitionState {
+                status: Unused,
+                owner_do_id: Right,
+                lo: 0,
+                hi: KEYS,
+                split_mid: None,
+                user_ttl: {},
+                calls: {},
+                memos: {},
+                outbox: {},
+                outbox_seq: 1,
+                reap_alarm: None,
+                executed_calls: {},
+                _unsettled_exec: false,
+            },
+            split_mid: None,
+            right_settled: false,
+            claimed_calls: {},
+            claimed_outbox: {},
+            split_outbox_seq: 1,
+            _committed: false,
+        }
+    }
+
+    action put_ttl(self, k: Key, deadline: Int) -> World {
+        require self.left.status == Active && !self._committed;
+        require deadline == 1 || deadline == 2;
+        let next_ttl = self.left.user_ttl.update(k, deadline);
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                user_ttl: next_ttl,
+                reap_alarm: min_ttl_in_map(next_ttl),
+            },
+        }
+    }
+
+    action enqueue_user_call(self, cid: CallId, k: Key) -> World {
+        require self.left.status == Active && !self._committed;
+        require !(cid in self.left.calls.keys()) && !(cid in self.left.executed_calls);
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                calls: self.left.calls.update(cid, DurableCall { kind: UserKey, key: k }),
+                memos: self.left.memos | {cid},
+            },
+        }
+    }
+
+    action enqueue_control_call(self, cid: CallId) -> World {
+        require self.left.status == Active && !self._committed;
+        require !(cid in self.left.calls.keys()) && !(cid in self.left.executed_calls);
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                calls: self.left.calls.update(cid, DurableCall { kind: Control, key: 0 }),
+            },
+        }
+    }
+
+    action append_outbox(self, oid: OutboxId, k: Key) -> World {
+        require self.left.status == Active && !self._committed;
+        require !(oid in self.left.outbox.keys());
+        require self.left.outbox_seq < 4;
+        let ver = self.left.outbox_seq;
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                outbox: self.left.outbox.update(oid, OutboxRow { key: k, version: ver }),
+                outbox_seq: ver + 1,
+            },
+        }
+    }
+
+    action begin_split(self, mid: Bound) -> World {
+        require self.left.status == Active && self.right.status == Unused && !self._committed;
+        require mid > 0 && mid < KEYS;
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                status: Splitting,
+                split_mid: Some(mid),
+            },
+            split_mid: Some(mid),
+            split_outbox_seq: self.left.outbox_seq,
+        }
+    }
+
+    // Verbatim SQLite snapshot clone: R inherits owner_do_id == Left, all SQLite tables,
+    // and L's physical alarm (but R itself has not executed any calls yet).
+    action snapshot_clone(self) -> World {
+        require self.left.status == Splitting && self.right.status == Unused;
+        Self {
+            ..self,
+            right: PartitionState {
+                ..self.left,
+                executed_calls: {},
+                _unsettled_exec: false,
+            },
+        }
+    }
+
+    // Early physical alarm firing on R BEFORE settleRight runs (the BUG 3B scenario).
+    action early_right_alarm(self, cid: CallId) -> World {
+        require self.right.status == Splitting;
+        require cid in self.right.calls.keys();
+        let unsettled = self.right.owner_do_id != Right;
+        if ENFORCE_OWNER_FENCE && unsettled {
+            self
+        } else {
+            Self {
+                ..self,
+                right: PartitionState {
+                    ..self.right,
+                    executed_calls: self.right.executed_calls | {cid},
+                    _unsettled_exec: self.right._unsettled_exec || unsettled,
+                },
+            }
+        }
+    }
+
+    // Snapshot settle on R: prune user data, partition calls/memos/outbox, re-derive alarms,
+    // set owner_do_id = Right, and return claimedByRight.
+    action settle_right_snapshot(self) -> World {
+        require self.left.status == Splitting;
+        require self.right.status == Splitting && self.right.owner_do_id == Left;
+        match self.split_mid {
+            None => self,
+            Some(mid) => {
+                let pre_ttl = self.right.user_ttl;
+                let keep_keys = { k for k in self.right.user_ttl.keys() if k >= mid };
+                let pruned_ttl = { k -> self.right.user_ttl[k] for k in keep_keys };
+                let keep_cids = {
+                    cid for cid in self.right.calls.keys()
+                    if right_claims_call(self.right.calls[cid], mid)
+                };
+                let next_calls = { cid -> self.right.calls[cid] for cid in keep_cids };
+                let next_memos = { cid for cid in self.right.memos if cid in keep_cids };
+                let keep_oids = {
+                    oid for oid in self.right.outbox.keys()
+                    if self.right.outbox[oid].key >= mid
+                };
+                let next_outbox = { oid -> self.right.outbox[oid] for oid in keep_oids };
+                let next_alarm = if PRUNE_BEFORE_ALARM_QUERY {
+                    min_ttl_in_map(pruned_ttl)
+                } else {
+                    min_ttl_in_map(pre_ttl)
+                };
+                Self {
+                    ..self,
+                    right: PartitionState {
+                        ..self.right,
+                        status: Active,
+                        owner_do_id: Right,
+                        lo: mid,
+                        hi: KEYS,
+                        split_mid: None,
+                        user_ttl: pruned_ttl,
+                        calls: next_calls,
+                        memos: next_memos,
+                        outbox: next_outbox,
+                        outbox_seq: self.left.outbox_seq,
+                        reap_alarm: next_alarm,
+                    },
+                    claimed_calls: next_calls.keys(),
+                    claimed_outbox: next_outbox.keys(),
+                    right_settled: true,
+                }
+            },
+        }
+    }
+
+    // Logical-copy alternative: L exports right slice -> R imports it directly.
+    action logical_copy_to_right(self) -> World {
+        require self.left.status == Splitting && self.right.status == Unused;
+        match self.split_mid {
+            None => self,
+            Some(mid) => {
+                let pre_ttl = self.left.user_ttl;
+                let keep_keys = { k for k in self.left.user_ttl.keys() if k >= mid };
+                let right_ttl = { k -> self.left.user_ttl[k] for k in keep_keys };
+                let keep_cids = {
+                    cid for cid in self.left.calls.keys()
+                    if right_claims_call(self.left.calls[cid], mid)
+                };
+                let right_calls = { cid -> self.left.calls[cid] for cid in keep_cids };
+                let right_memos = { cid for cid in self.left.memos if cid in keep_cids };
+                let keep_oids = {
+                    oid for oid in self.left.outbox.keys()
+                    if self.left.outbox[oid].key >= mid
+                };
+                let right_outbox = { oid -> self.left.outbox[oid] for oid in keep_oids };
+                let right_alarm = if PRUNE_BEFORE_ALARM_QUERY {
+                    min_ttl_in_map(right_ttl)
+                } else {
+                    min_ttl_in_map(pre_ttl)
+                };
+                Self {
+                    ..self,
+                    right: PartitionState {
+                        status: Active,
+                        owner_do_id: Right,
+                        lo: mid,
+                        hi: KEYS,
+                        split_mid: None,
+                        user_ttl: right_ttl,
+                        calls: right_calls,
+                        memos: right_memos,
+                        outbox: right_outbox,
+                        outbox_seq: self.left.outbox_seq,
+                        reap_alarm: right_alarm,
+                        executed_calls: {},
+                        _unsettled_exec: false,
+                    },
+                    claimed_calls: right_calls.keys(),
+                    claimed_outbox: right_outbox.keys(),
+                    right_settled: true,
+                }
+            },
+        }
+    }
+
+    // Phase 3: commit cutover on L using `claimedByRight` from R's settle/import.
+    action commit_left(self) -> World {
+        require self.left.status == Splitting && self.right_settled;
+        match self.split_mid {
+            None => self,
+            Some(mid) => {
+                let pre_ttl = self.left.user_ttl;
+                let keep_keys = { k for k in self.left.user_ttl.keys() if k < mid };
+                let pruned_ttl = { k -> self.left.user_ttl[k] for k in keep_keys };
+                let keep_cids = {
+                    cid for cid in self.left.calls.keys()
+                    if (if USE_CLAIMED_BY_RIGHT {
+                        !(cid in self.claimed_calls)
+                    } else {
+                        left_keeps_call_without_handoff(self.left.calls[cid], mid)
+                    })
+                };
+                let next_calls = { cid -> self.left.calls[cid] for cid in keep_cids };
+                let next_memos = { cid for cid in self.left.memos if cid in keep_cids };
+                let keep_oids = {
+                    oid for oid in self.left.outbox.keys()
+                    if !(oid in self.claimed_outbox)
+                };
+                let next_outbox = { oid -> self.left.outbox[oid] for oid in keep_oids };
+                let next_alarm = if PRUNE_BEFORE_ALARM_QUERY {
+                    min_ttl_in_map(pruned_ttl)
+                } else {
+                    min_ttl_in_map(pre_ttl)
+                };
+                Self {
+                    ..self,
+                    left: PartitionState {
+                        ..self.left,
+                        status: Active,
+                        hi: mid,
+                        split_mid: None,
+                        user_ttl: pruned_ttl,
+                        calls: next_calls,
+                        memos: next_memos,
+                        outbox: next_outbox,
+                        reap_alarm: next_alarm,
+                    },
+                    _committed: true,
+                }
+            },
+        }
+    }
+
+    action abort_split(self) -> World {
+        require self.left.status == Splitting && !self.right_settled;
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                status: Active,
+                split_mid: None,
+            },
+            right: PartitionState {
+                status: Unused,
+                owner_do_id: Right,
+                lo: 0,
+                hi: KEYS,
+                split_mid: None,
+                user_ttl: {},
+                calls: {},
+                memos: {},
+                outbox: {},
+                outbox_seq: 1,
+                reap_alarm: None,
+                executed_calls: {},
+                _unsettled_exec: false,
+            },
+            split_mid: None,
+        }
+    }
+
+    action run_call_left(self, cid: CallId) -> World {
+        require self.left.status == Active && cid in self.left.calls.keys();
+        let rem_cids = self.left.calls.keys() - {cid};
+        Self {
+            ..self,
+            left: PartitionState {
+                ..self.left,
+                executed_calls: self.left.executed_calls | {cid},
+                calls: { c -> self.left.calls[c] for c in rem_cids },
+                memos: self.left.memos - {cid},
+            },
+        }
+    }
+
+    action run_call_right(self, cid: CallId) -> World {
+        require self.right.status == Active && cid in self.right.calls.keys();
+        let rem_cids = self.right.calls.keys() - {cid};
+        Self {
+            ..self,
+            right: PartitionState {
+                ..self.right,
+                executed_calls: self.right.executed_calls | {cid},
+                calls: { c -> self.right.calls[c] for c in rem_cids },
+                memos: self.right.memos - {cid},
+            },
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            any k: Key, d: 1..=2 { self.put_ttl(k, d) },
+            any cid: CallId, k: Key { self.enqueue_user_call(cid, k) },
+            any cid: CallId { self.enqueue_control_call(cid) },
+            any oid: OutboxId, k: Key { self.append_outbox(oid, k) },
+            any mid: Bound { self.begin_split(mid) },
+            self.snapshot_clone(),
+            any cid: CallId { self.early_right_alarm(cid) },
+            self.settle_right_snapshot(),
+            self.logical_copy_to_right(),
+            self.commit_left(),
+            self.abort_split(),
+            any cid: CallId { self.run_call_left(cid) },
+            any cid: CallId { self.run_call_right(cid) },
+        }
+    }
+
+    fn no_clone_exec_before_settle(self) -> Bool {
+        !self.right._unsettled_exec
+    }
+
+    fn no_split_brain_call_ownership(self) -> Bool {
+        (!self._committed || (
+            all cid: CallId {
+                !(cid in self.left.calls.keys() && cid in self.right.calls.keys())
+                && !(cid in self.left.memos && cid in self.right.memos)
+                && !(cid in self.left.executed_calls && cid in self.right.executed_calls)
+            }
+        )) && (
+            self.right.status != Active || (
+                all cid: CallId {
+                    !(cid in self.right.calls.keys()) || self.right.calls[cid].kind != Control
+                }
+            )
+        )
+    }
+
+    fn alarm_matches_surviving_user_data(self) -> Bool {
+        (self.left.status != Active || self.left.reap_alarm == min_ttl_in_map(self.left.user_ttl))
+        && (self.right.status != Active || self.right.reap_alarm == min_ttl_in_map(self.right.user_ttl))
+    }
+
+    fn monotonic_outbox_and_no_overlap(self) -> Bool {
+        (!self._committed || (
+            all oid: OutboxId {
+                !(oid in self.left.outbox.keys() && oid in self.right.outbox.keys())
+            }
+        )) && (
+            self.right.status != Active || self.right.outbox_seq >= self.split_outbox_seq
+        )
+    }
+    fn structural_ok(self) -> Bool {
+        (self.left.status != Unused)
+        && (self.left.owner_do_id == Left)
+        && (self.left.reap_alarm == min_ttl_in_map(self.left.user_ttl))
+        && (self.right.status == Splitting ==> (
+            self.left.status == Splitting
+            && self.right.owner_do_id == Left
+            && !self.right_settled
+            && (all cid: CallId {
+                !(cid in self.right.calls.keys() && cid in self.left.executed_calls)
+            })
+        ))
+        && ((self.left.status == Active && self.right.status == Active) ==> self._committed)
+        && (self._committed ==> (
+            self.left.status == Active
+            && self.right.status == Active
+            && self.right_settled
+            && (all cid: CallId {
+                !(cid in self.left.calls.keys() && cid in self.claimed_calls)
+            })
+        ))
+        && (self.right_settled ==> (
+            self.right.status == Active
+            && self.right.owner_do_id == Right
+            && (all cid: CallId {
+                !(cid in self.right.calls.keys()) || cid in self.claimed_calls
+            })
+            && (all cid: CallId {
+                !(cid in self.right.memos) || cid in self.claimed_calls
+            })
+            && (all cid: CallId {
+                !(cid in self.right.executed_calls) || cid in self.claimed_calls
+            })
+            && (all oid: OutboxId {
+                !(oid in self.right.outbox.keys()) || oid in self.claimed_outbox
+            })
+        ))
+        && (!self.right_settled ==> (
+            self.right.status != Active
+            && !(exists cid: CallId { cid in self.right.executed_calls })
+        ))
+        && (all cid: CallId {
+            !(cid in self.left.calls.keys() && cid in self.left.executed_calls)
+        })
+        && (self.right.status == Active ==> (
+            all cid: CallId {
+                !(cid in self.left.executed_calls && cid in self.claimed_calls)
+            }
+        ))
+        && ((self.left.status == Splitting) ==> (
+            self.split_outbox_seq == self.left.outbox_seq
+            && match self.split_mid {
+                None => false,
+                Some(mid) => mid > 0 && mid < KEYS,
+            }
+        ))
+    }
+}
+
+model small {
+    const KEYS = 2;
+    const CALLS = 2;
+    const OUTBOX = 1;
+    const ENFORCE_OWNER_FENCE = true;
+    const PRUNE_BEFORE_ALARM_QUERY = true;
+    const USE_CLAIMED_BY_RIGHT = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_clone_exec_before_settle,
+        World::no_split_brain_call_ownership,
+        World::alarm_matches_surviving_user_data,
+        World::monotonic_outbox_and_no_overlap,
+        World::structural_ok,
+    ];
+    deadlock = false;
+}
+
+model unbounded {
+    const ENFORCE_OWNER_FENCE = true;
+    const PRUNE_BEFORE_ALARM_QUERY = true;
+    const USE_CLAIMED_BY_RIGHT = true;
+    assumptions = [bounds_positive];
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_clone_exec_before_settle,
+        World::no_split_brain_call_ownership,
+        World::alarm_matches_surviving_user_data,
+        World::monotonic_outbox_and_no_overlap,
+    ];
+    inductive = [
+        World::no_clone_exec_before_settle,
+        World::no_split_brain_call_ownership,
+        World::alarm_matches_surviving_user_data,
+        World::monotonic_outbox_and_no_overlap,
+        World::structural_ok,
+    ];
+    deadlock = false;
+}
+
+// Bug 1: Omitting `owner_do_id != self` fence lets R execute L's cloned job before settle.
+model bug_no_owner_fence {
+    ..small;
+    const ENFORCE_OWNER_FENCE = false;
+    expect = invariant(World::no_clone_exec_before_settle);
+}
+
+// Bug 2: Querying alarms() BEFORE pruneUserData() leaves stale TTL alarm on R or L.
+model bug_alarm_before_prune {
+    ..small;
+    const PRUNE_BEFORE_ALARM_QUERY = false;
+    expect = invariant(World::alarm_matches_surviving_user_data);
+}
+
+// Bug 3: Without `claimedByRight` handoff, an asymmetric user closure causes split-brain double execution.
+model bug_no_claimed_handoff {
+    ..small;
+    const USE_CLAIMED_BY_RIGHT = false;
+    expect = invariant(World::no_split_brain_call_ownership);
+}
