@@ -57,6 +57,12 @@ import {
 import { DurabilityRouting } from "durability/routing";
 import type { KeystoneMigrationStorage, DurabilityMigrationResult } from "./migrations.js";
 import { KeystoneRouterCore } from "./router-core.js";
+import {
+  DurabilityShard,
+  EMPTY_CLAIMED_BY_RIGHT,
+  type ClaimedByRight,
+  type RightShardSlice,
+} from "./durability-shard.js";
 import { KeystoneShardCore } from "./shard-core.js";
 import { ShardLoadTracker } from "./shard-load.js";
 import { ShardWatchHub, WATCH_SOCKET_TAG } from "./watch-hub.js";
@@ -275,6 +281,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     notifyRouter: (call: DurableCall<NotifyRouterPayload>) => Promise<boolean>;
   }>;
   private readonly alarms: DurabilityAlarms<"reapTtl">;
+  private readonly shard: DurabilityShard<OrderedTerm>;
   private readonly watchHub: ShardWatchHub;
   private scheduledTtlDeadlineMs: number | null = null;
   private lastRpsSplitAt = Number.NEGATIVE_INFINITY;
@@ -346,6 +353,31 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         reapTtl: async () => {
           await this.runTtlReap();
         },
+      },
+    });
+    this.shard = new DurabilityShard<OrderedTerm>({
+      selfId: this.ctx.id.toString(),
+      storage: this.ctx.storage,
+      scheduler: this.scheduler,
+      partition: {
+        // Shard-control jobs (`split`, `notifyRouter`) stay on L and are dropped on R.
+        calls: (_call, { side }) => (side === "left" ? "left" : "drop"),
+        // Drop non-reconciled alarms on R; `reapTtl` is derived from surviving user rows below.
+        alarms: (_alarm, { side }) => (side === "left" ? { action: "keep" } : { action: "drop" }),
+      },
+      reconcileAlarms: ({ sql: shardSql }) => {
+        const row = shardSql
+          .exec(
+            "SELECT MIN(expires_at_ms) AS next_deadline FROM keystone_kv WHERE expires_at_ms IS NOT NULL",
+          )
+          .one();
+        const nextDeadline = row["next_deadline"];
+        return [
+          {
+            name: "reapTtl",
+            at: typeof nextDeadline === "number" ? nextDeadline : null,
+          },
+        ];
       },
     });
     this.watchHub = new ShardWatchHub(this.ctx);
@@ -857,16 +889,32 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   async applySplitCopy(
     payload: WireSplitCopyPayload,
     table: string,
+    splitId?: string,
+    durabilitySlice?: RightShardSlice,
   ): Promise<{
     readonly applied: boolean;
     readonly matches: boolean;
     readonly versionClock: number;
+    readonly claimedByRight: ClaimedByRight;
   }> {
-    const outcome = this.core.applySplitCopy(fromWireSplitCopyPayload(payload), table);
-    if (outcome.applied) {
-      await this.syncTtlReapAlarm();
+    const decoded = fromWireSplitCopyPayload(payload);
+    const outcome = this.core.applySplitCopy(decoded, table);
+    if (outcome.applied || outcome.matches) {
+      const imported = await this.shard.importRightSlice({
+        splitId: splitId ?? this.ctx.id.toString(),
+        splitPoint: decoded.lo,
+        slice: durabilitySlice ?? {
+          calls: [],
+          memos: [],
+          outbox: [],
+          outboxNextVersion: null,
+          socketEvents: [],
+        },
+      });
+      this.scheduledTtlDeadlineMs = this.core.nextTtlDeadlineMs();
+      return { ...outcome, claimedByRight: imported.claimedByRight };
     }
-    return outcome;
+    return { ...outcome, claimedByRight: EMPTY_CLAIMED_BY_RIGHT };
   }
 
   // Step 2b (native snapshot path): schedule restore on next session and abort.
@@ -884,22 +932,37 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     return true;
   }
 
-  // Step 2c (native snapshot settle): R drops keys < mid, purges cloned Durability rows,
-  // deletes cloned physical alarm, marks itself active, and arms R's TTL alarm if needed.
+  // Step 2c (native snapshot settle): R drops keys < mid, delegates Durability state
+  // partitioning & TTL alarm re-derivation to DurabilityShard, and returns claimedByRight.
   async settleSnapshot(
     table: string,
     expectedLo?: Uint8Array,
-  ): Promise<{ readonly settled: boolean; readonly versionClock: number }> {
-    const result = this.core.settleFromSnapshot(
-      expectedLo !== undefined ? OrderedTerm.parse(expectedLo) : undefined,
-      table,
-    );
+    splitId?: string,
+  ): Promise<{
+    readonly settled: boolean;
+    readonly versionClock: number;
+    readonly claimedByRight: ClaimedByRight;
+  }> {
+    const parsedLo = expectedLo !== undefined ? OrderedTerm.parse(expectedLo) : undefined;
+    const result = this.core.settleFromSnapshot(parsedLo, table, { skipDurabilitySettle: true });
     if (result.settled) {
-      await this.ctx.storage.deleteAlarm();
-      this.scheduledTtlDeadlineMs = null;
-      await this.syncTtlReapAlarm();
+      const splitPoint = result.splitKey ?? parsedLo ?? OrderedTerm.EMPTY;
+      const shardSettled = await this.shard.settleRight({
+        splitId: splitId ?? this.ctx.id.toString(),
+        splitPoint,
+      });
+      this.scheduledTtlDeadlineMs = this.core.nextTtlDeadlineMs();
+      return {
+        settled: true,
+        versionClock: result.versionClock,
+        claimedByRight: shardSettled.claimedByRight,
+      };
     }
-    return result;
+    return {
+      settled: false,
+      versionClock: result.versionClock,
+      claimedByRight: EMPTY_CLAIMED_BY_RIGHT,
+    };
   }
 
   private async ensureTtlReapScheduled(deadlineMs: number): Promise<void> {
@@ -917,16 +980,6 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
     this.scheduledTtlDeadlineMs = deadlineMs;
     await this.alarms.reapTtl(Math.max(Date.now(), deadlineMs));
-  }
-
-  private async syncTtlReapAlarm(): Promise<void> {
-    const nextDeadline = this.core.nextTtlDeadlineMs();
-    if (nextDeadline === null) {
-      this.scheduledTtlDeadlineMs = null;
-      return;
-    }
-    this.scheduledTtlDeadlineMs = nextDeadline;
-    await this.alarms.reapTtl(Math.max(Date.now(), nextDeadline));
   }
 
   async reapExpired(nowMs?: number): Promise<{
@@ -1125,7 +1178,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     if (this.core.isUnsettledSnapshot()) {
       return;
     }
-    await this.scheduler.alarm(info);
+    await this.shard.alarm(info);
   }
 
   async splitNow(explicitMid?: Uint8Array, table?: string): Promise<WireSplitNotice | null> {
@@ -1200,9 +1253,17 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
 
     const rightId = shardNs.idFromString(rightShardId);
-    const copied = await this.copyToRightShard(shardNs, rightId, payload, resolvedTable);
+    this.shard.beginSplit(rightShardId);
+    const copied = await this.copyToRightShard(
+      shardNs,
+      rightId,
+      payload,
+      resolvedTable,
+      rightShardId,
+    );
     if (!copied.ok) {
       this.core.abortSplit(rightShardId);
+      this.shard.abortSplit(rightShardId);
       return { notice: null, copyFailed: true };
     }
 
@@ -1215,7 +1276,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const resumeVersion =
         copied.rightInitVersion ?? notice.splitVersion ?? this.core.versionClock();
       this.watchHub.broadcastSplit(notice.splitKey, notice.rightShardId, resumeVersion);
-      await this.syncTtlReapAlarm();
+      await this.shard.commitLeft({
+        splitId: rightShardId,
+        splitPoint: notice.splitKey,
+        claimedByRight: copied.claimedByRight,
+      });
+      this.scheduledTtlDeadlineMs = this.core.nextTtlDeadlineMs();
       this.load.resetHotKeys();
       const leftStats = this.core.nextStatsReport(
         this.effectiveBytes(),
@@ -1293,7 +1359,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     rightId: DurableObjectId,
     payload: SplitCopyPayload,
     table: string,
-  ): Promise<{ readonly ok: boolean; readonly rightInitVersion: LamportVersion | null }> {
+    splitId: string,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly rightInitVersion: LamportVersion | null;
+    readonly claimedByRight: ClaimedByRight;
+  }> {
     const storage = asSnapshotStorage(this.ctx.storage);
     if (storage.snapshot !== undefined) {
       try {
@@ -1305,9 +1376,13 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           // ctx.abort() closes the restore RPC so R wakes on the restored snapshot.
         }
         const settleStub = shardNs.get(rightId);
-        const settled = await settleStub.settleSnapshot(table, payload.lo.toBytes());
+        const settled = await settleStub.settleSnapshot(table, payload.lo.toBytes(), splitId);
         if (settled.settled) {
-          return { ok: true, rightInitVersion: LamportVersion.parse(settled.versionClock) };
+          return {
+            ok: true,
+            rightInitVersion: LamportVersion.parse(settled.versionClock),
+            claimedByRight: settled.claimedByRight,
+          };
         }
       } catch {
         // Local workerd does not implement snapshots yet; fall back to logical copy.
@@ -1315,17 +1390,24 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
 
     try {
+      const durabilitySlice = this.shard.exportRightSlice({ splitId, splitPoint: payload.lo });
       const stub = shardNs.get(rightId);
-      const outcome = await stub.applySplitCopy(toWireSplitCopyPayload(payload), table);
+      const outcome = await stub.applySplitCopy(
+        toWireSplitCopyPayload(payload),
+        table,
+        splitId,
+        durabilitySlice,
+      );
       if (outcome.applied || outcome.matches) {
         return {
           ok: true,
           rightInitVersion: LamportVersion.parse(outcome.versionClock),
+          claimedByRight: outcome.claimedByRight,
         };
       }
-      return { ok: false, rightInitVersion: null };
+      return { ok: false, rightInitVersion: null, claimedByRight: EMPTY_CLAIMED_BY_RIGHT };
     } catch {
-      return { ok: false, rightInitVersion: null };
+      return { ok: false, rightInitVersion: null, claimedByRight: EMPTY_CLAIMED_BY_RIGHT };
     }
   }
 }

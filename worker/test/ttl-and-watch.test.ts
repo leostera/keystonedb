@@ -225,3 +225,55 @@ test("redteam: post-hibernation longer-TTL put does not push back an earlier arm
     await state.storage.deleteAlarm();
   });
 });
+
+test("DurabilityShard: splitting all TTL keys onto right sibling arms R and cancels stale reapTtl alarm on L", async () => {
+  const table = "durability-shard-ttl-reconcile";
+  using db = env.KEYSTONE!.open(table);
+  const now = Date.now();
+  const ttlDeadline = now + 45_000;
+
+  // Stay below test KEYSTONE_SPLIT_THRESHOLD (4) so root does not auto-split before
+  // our explicit split: permanent keys on the left half, single TTL key on the right half.
+  await db.put(["k", 0], { side: "left" });
+  await db.put(["k", 1], { side: "left" });
+  await db.put(["k", 9], { side: "right" }, { expiresAtMs: ttlDeadline });
+
+  const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(table));
+  await runInDurableObject(rootStub, async (_instance, state) => {
+    const preSplitAlarms = state.storage.sql
+      .exec("SELECT name, scheduled_at FROM durability_alarms WHERE name = 'reapTtl'")
+      .toArray();
+    expect(preSplitAlarms.length).toBe(1);
+    expect(preSplitAlarms[0]?.["scheduled_at"]).toBe(ttlDeadline);
+  });
+
+  const splitBody = await postJson<{ split: boolean; rightShardId: string | null }>(
+    `/keystone/${table}/split`,
+  );
+  expect(splitBody.split).toBe(true);
+  expect(splitBody.rightShardId).not.toBeNull();
+
+  // Left shard has NO remaining TTL keys -> reapTtl row in durability_alarms is dropped!
+  await runInDurableObject(rootStub, async (_instance, state) => {
+    const leftAlarms = state.storage.sql
+      .exec("SELECT name FROM durability_alarms WHERE name = 'reapTtl'")
+      .toArray();
+    expect(leftAlarms.length).toBe(0);
+    await state.storage.deleteAlarm();
+  });
+
+  // Right shard has the TTL key -> reapTtl is armed at ttlDeadline!
+  const rightStub = env.KEYSTONE_SHARD.get(
+    env.KEYSTONE_SHARD.idFromString(splitBody.rightShardId!),
+  );
+  await runInDurableObject(rightStub, async (_instance, state) => {
+    const rightAlarms = state.storage.sql
+      .exec("SELECT name, scheduled_at FROM durability_alarms WHERE name = 'reapTtl'")
+      .toArray();
+    expect(rightAlarms.length).toBe(1);
+    expect(rightAlarms[0]?.["scheduled_at"]).toBe(ttlDeadline);
+    const alarmAt = await state.storage.getAlarm();
+    expect(alarmAt).toBe(ttlDeadline);
+    await state.storage.deleteAlarm();
+  });
+});

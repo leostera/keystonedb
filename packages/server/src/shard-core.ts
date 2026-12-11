@@ -38,6 +38,7 @@ import {
   type WatchLogEntry,
   type WatchOp,
 } from "@keystonedb/shared";
+import { DurabilityShard } from "./durability-shard.js";
 import {
   createKeystoneMigrationStorage,
   KEYSTONE_SHARD_MIGRATIONS_TABLE,
@@ -1620,7 +1621,12 @@ export class KeystoneShardCore {
   settleFromSnapshot(
     expectedLo?: OrderedTerm,
     table?: string,
-  ): { readonly settled: boolean; readonly versionClock: LamportVersion } {
+    opts?: { readonly skipDurabilitySettle?: boolean },
+  ): {
+    readonly settled: boolean;
+    readonly versionClock: LamportVersion;
+    readonly splitKey: OrderedTerm | null;
+  } {
     const outcome = this.tx.transactionSync(
       (): {
         settled: boolean;
@@ -1643,7 +1649,7 @@ export class KeystoneShardCore {
           return {
             settled: matches,
             emitted: false,
-            lo: null,
+            lo: matches ? currentLo : null,
             hi: null,
             versionClock: this.versionClock(),
           };
@@ -1679,22 +1685,14 @@ export class KeystoneShardCore {
           splitMidBytes,
           table ?? null,
         );
-        // Clear any Durability job/memo/alarm rows cloned verbatim from L's SQLite snapshot
-        // so R neither re-runs L's pending jobs nor collides on split_epoch = 0.
-        const durabilityTables = this.sql
-          .exec(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('durability_calls', 'durability_memos', 'durability_alarms')",
-          )
-          .toArray();
-        for (const tbl of durabilityTables) {
-          const name = tbl["name"];
-          if (name === "durability_calls") {
-            this.sql.exec("DELETE FROM durability_calls");
-          } else if (name === "durability_memos") {
-            this.sql.exec("DELETE FROM durability_memos");
-          } else if (name === "durability_alarms") {
-            this.sql.exec("DELETE FROM durability_alarms");
-          }
+        if (opts?.skipDurabilitySettle !== true) {
+          // Delegate cloned Durability table cleanup to DurabilityShard (default drops
+          // all cloned shard-control calls/memos/alarms on R).
+          const shard = new DurabilityShard<OrderedTerm>({
+            selfId: this.shardId,
+            storage: { sql: this.sql, transactionSync: (fn) => this.tx.transactionSync(fn) },
+          });
+          shard.settleRightSync({ splitId: this.shardId, splitPoint: splitMid });
         }
         this.recomputeKvBytes();
         return {
@@ -1715,7 +1713,11 @@ export class KeystoneShardCore {
         hi: outcome.hi !== null ? outcome.hi.toBytes() : null,
       });
     }
-    return { settled: outcome.settled, versionClock: outcome.versionClock };
+    return {
+      settled: outcome.settled,
+      versionClock: outcome.versionClock,
+      splitKey: outcome.lo,
+    };
   }
 
   // Split step 3 (cutover on L): shrink [lo, mid), link right -> R, drop keys >= mid.
