@@ -1,6 +1,6 @@
 {
   "name": "@keystonedb/server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-splitting B-link SQLite Durable Object shards, monotonic router DO, outbox alarm drainer, and Workers RPC entrypoint for KeystoneDB.",
   "license": "MIT",
   "repository": {

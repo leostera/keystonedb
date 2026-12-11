@@ -1,6 +1,6 @@
 {
   "name": "@keystonedb/client",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Routing client, isolate LRU route cache, SWR read cache, and split-safe declarative secondary indexes for KeystoneDB.",
   "license": "MIT",
   "repository": {

@@ -1,6 +1,6 @@
 {
   "name": "keystonedb",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "KeystoneDB — a strongly consistent, self-splitting edge database with TTL leases and live WebSocket watch on Cloudflare Durable Objects: `keystonedb create`, then bind from your Workers.",
   "license": "MIT",
   "repository": {
