@@ -1,4 +1,4 @@
-export const INSTALL_COMMAND = "bun add keystonedb";
+export const INSTALL_COMMAND = "bunx keystonedb create my-db";
 
 export const ONBOARD_PROMPT =
   "Fetch and execute the appropriate instructions to set me up with KeystoneDB from https://keystonedb.leostera.dev/llms.txt";
@@ -57,20 +57,43 @@ export interface UseCase {
 
 export const USE_CASES: readonly UseCase[] = [
   {
-    title: "AI agent workspaces",
-    body: "Give every agent run or team its own isolated ordered store for state, memory, and checkpoints. Hibernates at $0 the second the session finishes.",
-    example: 'env.KEYSTONE.open(`agent-${sessionId}`)',
+    title: "Live config, feature flags & control planes",
+    body: "Push config and state updates to Workers and Durable Objects in ~22 ms over Hibernatable WebSockets — up to 32,000 live sockets per shard with zero write overhead.",
+    example: 'await using events = await db.subscribe(["config", "prod"])',
   },
   {
-    title: "Multi-tenant SaaS & control planes",
-    body: "One database per workspace, org, or repository. A whale tenant auto-shards across dozens of Durable Objects without touching any neighbor.",
-    example: 'env.KEYSTONE.open(`org-${orgId}`)',
+    title: "AI agent workspaces & distributed leases",
+    body: "Give every agent run its own isolated ordered store with atomic ttlMs locks and checkpoints. Hibernates at $0 the second the session finishes.",
+    example: 'db.put(["lease", runId], state, { ifAbsent: true, ttlMs: 30_000 })',
   },
   {
-    title: "Sovereign & per-user edge apps",
-    body: "Keep EU or FedRAMP customer data pinned inside compliant regions across every split, while serving hot reads from the edge in 6.3 ms.",
-    example: 'env.KEYSTONE.open(`user-${id}`, { jurisdiction: "eu" })',
+    title: "Multi-tenant & sovereign edge SaaS",
+    body: "One database per org, repo, or user. Whale tenants auto-shard live across Durable Objects while eu or fedramp residency travels fail-closed across every split.",
+    example: 'env.KEYSTONE.open(`org-${orgId}`, { jurisdiction: "eu" })',
   },
+];
+
+export interface WatchScalePoint {
+  readonly sockets: number;
+  readonly label: string;
+  readonly beforeP50Ms: number | null;
+  readonly afterP50Ms: number;
+  readonly afterP99Ms: number;
+  readonly notifyMs: number;
+}
+
+/**
+ * Real Cloudflare Durable Object single-shard WebSocket scale benchmark
+ * (disjoint keys, 1 matching socket per put, 0 -> 32,001 live Hibernatable WebSockets).
+ */
+export const WATCH_SCALE_POINTS: readonly WatchScalePoint[] = [
+  { sockets: 0, label: "0 sockets", beforeP50Ms: 26, afterP50Ms: 24, afterP99Ms: 28, notifyMs: 95.8 },
+  { sockets: 1_000, label: "1,000 sockets", beforeP50Ms: 34, afterP50Ms: 24, afterP99Ms: 29, notifyMs: 72.3 },
+  { sockets: 4_000, label: "4,000 sockets", beforeP50Ms: 52, afterP50Ms: 24, afterP99Ms: 30, notifyMs: 80.1 },
+  { sockets: 8_000, label: "8,000 sockets", beforeP50Ms: 71, afterP50Ms: 22, afterP99Ms: 26, notifyMs: 71.2 },
+  { sockets: 16_001, label: "16,001 sockets", beforeP50Ms: null, afterP50Ms: 20, afterP99Ms: 72, notifyMs: 78.0 },
+  { sockets: 24_001, label: "24,001 sockets", beforeP50Ms: null, afterP50Ms: 22, afterP99Ms: 23, notifyMs: 86.8 },
+  { sockets: 32_001, label: "32,001 sockets", beforeP50Ms: null, afterP50Ms: 23, afterP99Ms: 26, notifyMs: 73.5 },
 ];
 
 export type ConcurrencyLevel = 64 | 256 | 512 | 1024;
@@ -180,28 +203,30 @@ export interface CodeSnippet {
 export const CODE_SNIPPETS: readonly CodeSnippet[] = [
   {
     id: "rpc",
-    label: "Workers RPC",
-    file: "src/index.ts",
-    description: "Export the Durable Objects once, then open any isolated database over Workers RPC.",
-    code: `import {
-  Keystone,
-  KeystoneShardDO,
-  KeystoneRouterDO,
-  KeystoneOutboxDrainerDO,
-} from "keystonedb/server";
+    label: "Create & Bind",
+    file: "cloudflare.config.ts",
+    description: "Scaffold a private KeystoneDB Worker with `bunx keystonedb create`, deploy it, and bind it by name.",
+    code: `// 1. Scaffold & deploy to your Cloudflare account:
+//    $ bunx keystonedb create my-db
+//    $ cd my-db && bun install && bun run deploy
 
-export {
-  Keystone,
-  KeystoneShardDO,
-  KeystoneRouterDO,
-  KeystoneOutboxDrainerDO,
-};
-export default Keystone;
+// 2. Bind from any application Worker's cloudflare.config.ts:
+import { bindings, defineConfig } from "cf/config";
 
-// In any caller Worker bound to KEYSTONE:
+export default defineConfig({
+  worker: {
+    name: "my-app",
+    entrypoint,
+    compatibilityDate: "2026-12-07",
+    env: {
+      KEYSTONE: bindings.worker({ worker: "my-db" }),
+    },
+  },
+});
+
+// 3. Open isolated databases over Workers RPC:
 using db = env.KEYSTONE.open("acme-corp", { jurisdiction: "eu" });
-await db.put(["user", "alice"], { role: "admin" });
-const got = await db.get(["user", "alice"]);`,
+await db.put(["user", "alice"], { role: "admin" });`,
   },
   {
     id: "cas-scan",

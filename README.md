@@ -1,60 +1,89 @@
 # KeystoneDB
 
-A tiny, strongly consistent, self-splitting **B-link ordered KV database** built natively on **Cloudflare SQLite Durable Objects**.
+A strongly consistent, self-splitting **edge database with TTL leases and live WebSocket subscriptions** built natively on **Cloudflare SQLite Durable Objects**.
 
-KeystoneDB sits in the FoundationDB-core sweet spot: a minimal ordered tuple key-value primitive with compare-and-swap, split-safe forward and reverse range scans, exact prefix counts, jurisdiction-safe auto-sharding, and a split-safe transactional outbox for declarative secondary indexes — with zero external infrastructure.
+KeystoneDB combines the FoundationDB ordered tuple-KV core, etcd-style compare-and-swap leases (`ttlMs` / `expiresAtMs`), and split-safe Hibernatable WebSocket push (`subscribe()` scaling to **32,001 live sockets per shard with 0 ms write overhead**) — deployed in your own Cloudflare account with zero idle compute and zero external infrastructure.
+
+Docs & live benchmarks: **[keystonedb.leostera.dev](https://keystonedb.leostera.dev)**
+
+## Quickstart (`keystonedb create`)
+
+Scaffold a self-contained, private KeystoneDB Worker and deploy it to your Cloudflare account:
+
+```sh
+bunx keystonedb create my-db
+cd my-db
+bun install
+bun run deploy
+```
+
+Bind it by name from any application Worker's `cloudflare.config.ts`:
+
+```ts
+import { bindings, defineConfig } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    name: "my-app",
+    entrypoint,
+    compatibilityDate: "2026-12-07",
+    env: {
+      KEYSTONE: bindings.worker({ worker: "my-db" }),
+    },
+  },
+});
+```
+
+Open isolated databases, acquire TTL leases, and subscribe to live updates over Workers RPC:
+
+```ts
+using db = env.KEYSTONE.open("acme-corp", { jurisdiction: "eu" });
+
+// Atomic conditional lease with automatic expiry + DO alarm reaping
+await db.put(["lease", "deploy-lock"], { holder: "worker-7" }, { ifAbsent: true, ttlMs: 30_000 });
+
+// Split-safe Hibernatable WebSocket subscription (0 missed events across live splits)
+await using stream = await db.subscribe(["config", "prod"], { includeInitial: true });
+for await (const event of stream) {
+  if (event.type === "resync_required") break;
+  console.log(event.type, event.key, event.value, event.version);
+}
+
+// Forward or reverse cursor-paginated prefix scan + exact split-safe count
+const page = await db.scan({ prefix: ["user"], direction: "desc", limit: 50 });
+const { count } = await db.count(["user"]);
+```
+
+For local development inside your app's `cf dev` session, attach `devInstance()` from `keystonedb/cloudflare` in `vite.config.ts`:
+
+```ts
+import { cloudflare } from "@cloudflare/vite-plugin";
+import { devInstance } from "keystonedb/cloudflare";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  plugins: [cloudflare({ auxiliaryWorkers: [devInstance({ name: "my-db" })] })],
+});
+```
 
 ## Highlights
 
-- **Ordered composite tuple keys & canonical JSON values** — FoundationDB-style tuple encoding (`null`, `boolean`, `bigint`, total-ordered `number`, `string`, `Uint8Array`, nested tuples) sorts natively in SQLite `BLOB PRIMARY KEY` order (`["users", orgId, userId]`), paired with canonical sorted-key JSON values for deterministic CAS.
-- **Self-splitting B-link SQLite Durable Object shards** — Starts as a single Durable Object (`1` RPC per read/write). When a shard crosses its row, byte, or RPS threshold, it splits online via Lehman-Yao B-link right-pointers (`MOVED` hints, non-blocking left-half writes, idempotent copy) while preserving Durable Object jurisdiction (`eu`, `fedramp`, `fedramp-high`, `us`).
-- **Strong single-key semantics** — Linearizable `get`, unconditional & CAS `put` (`ifAbsent` / `expected`), unconditional & CAS `rm`, split-safe `asc` and `desc` cursor-paginated `scan`, exact prefix `count`, and 1-RPC monotonic router `stats`.
-- **Optional read caching & declarative secondary indexes** — `KeystoneReadCache` (L1 LRU + `caches.default` L2 + SWR, never caching negative lookups) and `KeystoneIndexedTable` + `KeystoneOutboxDrainerDO` (split-safe per-shard outbox, bounded backpressure, online backfill, trigram search).
-- **Rollback-safe SQLite migrations** — Powered by `durability` (`DurabilityMigrations`) with automatic rollback on safe code downgrades.
-- **Formally verified** — 5 [Spock](https://spock.leostera.dev) formal specs (`spec/*.spock`) with **2,059 unbounded Z3 inductive proof obligations** across 37 models (including 21 deliberate mutation bug models), paired with `vitest-spock` runtime trace conformance tests.
+- **Self-hosted in one command (`bunx keystonedb create`)** — Generates a private Worker (`workersDev: false`, `previewUrls: false`) that your Workers bind directly over RPC, plus `devInstance()` for local dev & tests.
+- **Per-Key TTL & Leases** — `put(k, v, { ttlMs | expiresAtMs })` with client-resolved deadlines, monotonic per-shard clocks, lazy expiry across reads/scans/counts/CAS, and multiplexed `DurabilityAlarms<"reapTtl">` background reaping that emits `"expire"` events to outbox & watch streams and arms right siblings on split.
+- **Split-Safe Live Watch (`subscribe()` + `ShardWatchHub`)** — Hibernatable WebSocket push with `O(depth)` prefix-bucket dispatch, zero hot-path attachment I/O, zero-wake `ping`/`pong`, FIFO split barriers carrying `R`'s `beginSplit` clock, and automatic left-socket pruning. Measured flat at **23 ms DO `put` p50** with **32,001 live sockets on a single shard** (`0 ms` overhead).
+- **Self-splitting B-link SQLite Durable Object shards** — Starts as a single Durable Object (`1` RPC per read/write). When storage or RPS climbs, splits online (`1 → 19 shards`, `0` lost writes) while preserving jurisdiction (`eu`, `fedramp`) fail-closed across every child split.
+- **Ordered tuple keys, CAS, secondary indexes & edge caching** — FoundationDB-style tuple encoding, canonical JSON CAS on `put` and `rm`, forward & reverse binary-cursor `scan`, exact prefix `count`, `KeystoneIndexedTable` (split-safe outbox + trigram search), and `KeystoneReadCache` (edge SWR up to **76k RPS** at **6.3 ms p50**).
+- **Formally verified** — **7 [Spock](https://spock.leostera.dev) formal specs** (`spec/*.spock`) across **48 models** and **2,251 unbounded Z3 inductive proofs** (including 29 deliberate `bug_*` mutation counterexamples), paired with **10 `vitest-spock` runtime conformance traces**.
 
 ## Packages
 
-| Package                                   | Description                                                                                             |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| [`keystonedb`](./packages/keystonedb)     | Umbrella package re-exporting `@keystonedb/shared`, `@keystonedb/client`, and `@keystonedb/server`      |
-| [`@keystonedb/shared`](./packages/shared) | Tuple encoding, canonical JSON, cursors, branded types, wire DTOs, errors (**0 runtime deps**)          |
-| [`@keystonedb/client`](./packages/client) | Routing client, isolate LRU route cache, SWR `KeystoneReadCache`, `KeystoneIndexedTable`                |
-| [`@keystonedb/server`](./packages/server) | `KeystoneShardDO`, `KeystoneRouterDO`, `KeystoneOutboxDrainerDO`, `Keystone` RPC entrypoint, migrations |
-| [`@keystonedb/worker`](./worker)          | Reference deployable Cloudflare Worker (private template with RPC + Hono/Valibot HTTP API)              |
-
-## Quickstart (Workers RPC)
-
-```bash
-bun add keystonedb
-```
-
-```ts
-import { Keystone, KeystoneRouterDO, KeystoneShardDO } from "keystonedb/server";
-
-export { Keystone, KeystoneRouterDO, KeystoneShardDO };
-```
-
-From any Worker with a `KEYSTONE` service binding:
-
-```ts
-using users = env.KEYSTONE.open("users");
-
-// CAS insert (only succeeds if absent)
-await users.put(["user", "org_1", "u_42"], { role: "admin" }, { ifAbsent: true });
-
-// Strong point read
-const row = await users.get(["user", "org_1", "u_42"]);
-
-// Forward or reverse cursor-paginated prefix scan
-const page = await users.scan(["user", "org_1"], { limit: 50, direction: "desc" });
-
-// Exact split-safe prefix count
-const { count } = await users.count(["user", "org_1"]);
-
-// Jurisdiction-pinned table (propagated across all future child shard splits)
-using euUsers = env.KEYSTONE.open("users", { jurisdiction: "eu" });
-```
+| Package                                   | Description                                                                                                              |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| [`keystonedb`](./packages/keystonedb)     | Umbrella package + `keystonedb create` CLI + `keystonedb/cloudflare` (`keystone()`, `devInstance()`)                     |
+| [`@keystonedb/shared`](./packages/shared) | Tuple encoding, canonical JSON, cursors, branded types, wire DTOs, errors (**0 runtime deps**)                           |
+| [`@keystonedb/client`](./packages/client) | Routing client, isolate LRU route cache, `KeystoneWatchStream`, `KeystoneReadCache`, `KeystoneIndexedTable`              |
+| [`@keystonedb/server`](./packages/server) | `KeystoneShardDO`, `KeystoneRouterDO`, `KeystoneOutboxDrainerDO`, `ShardWatchHub`, `Keystone` RPC entrypoint, migrations |
+| [`@keystonedb/worker`](./worker)          | Reference deployable Cloudflare Worker (RPC + Hono/Valibot HTTP API)                                                     |
 
 ## Non-Goals (By Design)
 
@@ -68,9 +97,9 @@ bun install
 bun run build        # Compile all packages via tsc -b
 bun run check        # Build, typecheck, lint, and format check
 bun run guard        # Semguard architectural lint rules
-bun run test         # Unit, property, and Cloudflare workerd tests
-bun run specs        # Spock model checks + 2,059 unbounded Z3 proofs
-bun run traces       # vitest-spock runtime trace conformance tests
+bun run test         # Unit, property, CLI, and Cloudflare workerd tests
+bun run specs        # 48 Spock models + 2,251 unbounded Z3 proofs
+bun run traces       # 10 vitest-spock runtime trace conformance tests
 bun run publish:all --dry-run
 ```
 

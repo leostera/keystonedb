@@ -11,7 +11,9 @@ export {
   KeystoneShardDO,
   KeystoneTable,
   ShardLoadTracker,
+  ShardWatchHub,
   TableRouteCacheRegistry,
+  WATCH_SOCKET_TAG,
   createKeystoneMigrationStorage,
   isKeystoneSchemaCurrent,
   keystoneRouterMigrations,
@@ -35,4 +37,7 @@ export {
   type TableScanResult,
   type TableShardStats,
   type TableStatsResult,
+  type WatchSocketAttachment,
 } from "@keystonedb/server";
+
+export { Keystone as default } from "@keystonedb/server";

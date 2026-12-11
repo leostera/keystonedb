@@ -879,6 +879,7 @@ code {
   color: var(--ink-muted);
 }
 .bar-track {
+  position: relative;
   height: 12px;
   background: #e6dfd3;
   border-radius: 999px;

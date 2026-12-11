@@ -160,9 +160,9 @@ export default function App() {
                 Built on Durable Objects.
               </h1>
               <p className="hero-lead">
-                Spin up an isolated, strongly consistent edge database on the first call. It
-                hibernates at $0 idle compute, and splits itself live across Durable Objects
-                whenever a tenant grows big or hot.
+                Strongly consistent storage, TTL leases, and live WebSocket subscriptions on
+                Cloudflare Durable Objects. Spins up on first call, hibernates at $0 idle compute,
+                and splits live without dropping a write or a watcher.
               </p>
 
               <div className="hero-actions">
@@ -193,7 +193,7 @@ export default function App() {
                 {copy === "prompt"
                   ? "Agent setup prompt copied — paste it into Claude, Codex, OpenCode, or Pi."
                   : copy === "install"
-                    ? "Copied: bun add keystonedb"
+                    ? "Copied: bunx keystonedb create my-db"
                     : copy === "snippet"
                       ? "Code snippet copied."
                       : copy === "failed"
@@ -211,33 +211,33 @@ export default function App() {
                 <pre className="code-slab-body">
                   <code>
                     <span className="tok-cm">
-                      {"// Instant DB · $0 idle compute · splits live\n"}
+                      {"// Instant DB · $0 idle · TTL leases · live push\n"}
                     </span>
                     <span className="tok-kw">using</span> db = env.KEYSTONE.
                     <span className="tok-fn">open</span>(<span className="tok-str">"acme-corp"</span>
-                    , {"{\n  jurisdiction: "}
+                    , {"{ jurisdiction: "}
                     <span className="tok-str">"eu"</span>
-                    {",\n});\n\n"}
+                    {" });\n\n"}
                     <span className="tok-kw">await</span> db.<span className="tok-fn">put</span>(
                     {"\n  ["}
-                    <span className="tok-str">"user"</span>, <span className="tok-str">"alice"</span>
-                    {"],\n  { role: "}
-                    <span className="tok-str">"admin"</span>
+                    <span className="tok-str">"lease"</span>, <span className="tok-str">"leader"</span>
+                    {"],\n  { node: "}
+                    <span className="tok-str">"eu-1"</span>
                     {" },\n  { ifAbsent: "}
                     <span className="tok-kw">true</span>
-                    {" },\n);\n\n"}
-                    <span className="tok-kw">const</span> page ={" "}
-                    <span className="tok-kw">await</span> db.<span className="tok-fn">scan</span>(
-                    {"{\n  prefix: ["}
-                    <span className="tok-str">"user"</span>
-                    {"],\n  direction: "}
-                    <span className="tok-str">"desc"</span>
-                    {",\n  limit: 25,\n});"}
+                    {", ttlMs: 30_000 },\n);\n\n"}
+                    <span className="tok-kw">await using</span> events ={" "}
+                    <span className="tok-kw">await</span> db.<span className="tok-fn">subscribe</span>(
+                    {"["}
+                    <span className="tok-str">"config"</span>
+                    {"]);\n"}
+                    <span className="tok-kw">for await</span> (<span className="tok-kw">const</span>{" "}
+                    ev <span className="tok-kw">of</span> events) {"{ ... }"}
                   </code>
                 </pre>
                 <div className="code-slab-foot">
                   <span>Auto-disposes via using</span>
-                  <span>Ordered tuples · CAS · Secondary indexes</span>
+                  <span>CAS · TTL alarms · 32k WS / shard</span>
                 </div>
               </div>
             </div>
@@ -372,14 +372,14 @@ export default function App() {
         </section>
 
         {/* 6. Measured Edge Benchmarks */}
-        <section id="benchmarks" className="band-light bench-band" aria-labelledby="bench-title">
+        <section id="benchmarks" className="band-light bench-band" aria-labelledby="benchmarks-title">
           <div className="container">
-            <h2 id="bench-title" className="section-title">
-              Linearizable by default. Edge-fast when you cache.
+            <h2 id="benchmarks-title" className="section-title">
+              76k RPS reads. 32,000 live watchers per shard.
             </h2>
             <p className="section-lead">
-              Hit the owning Durable Object directly for strict linearizability, CAS, and deletion
-              fences — or layer edge SWR caching for hot reads up to 76k RPS at 6.3 ms p50.
+              Hit the owning Durable Object directly for strict linearizability, TTL leases, and
+              0 ms-overhead WebSocket fan-out — or layer edge SWR caching for hot reads in 6.3 ms.
             </p>
             <BenchPanel concurrency={concurrency} onSelectConcurrency={setConcurrency} />
             <p className="section-more">
@@ -397,8 +397,8 @@ export default function App() {
               From zero to a database per entity in under a minute.
             </h2>
             <p className="section-lead">
-              Install one package, export the Durable Objects, and call{" "}
-              <code>env.KEYSTONE.open(name)</code> from any Worker.
+              Run <code>bunx keystonedb create my-db</code>, deploy once to your Cloudflare account,
+              and bind it from any Worker over RPC.
             </p>
             <CodePanel
               snippetId={snippetId}

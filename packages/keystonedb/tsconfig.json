@@ -3,7 +3,7 @@
   "compilerOptions": {
     "rootDir": "./src",
     "outDir": "./dist",
-    "types": ["@cloudflare/workers-types"]
+    "types": ["@cloudflare/workers-types", "bun"]
   },
   "include": ["src/**/*.ts"],
   "references": [{ "path": "../shared" }, { "path": "../client" }, { "path": "../server" }]
