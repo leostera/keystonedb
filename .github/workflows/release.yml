@@ -59,10 +59,26 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "GitHub Release $GITHUB_REF_NAME already exists"
           else
+            version="${GITHUB_REF_NAME#v}"
+            node -e '
+              const fs = require("node:fs");
+              const version = process.argv[1];
+              const md = fs.readFileSync("CHANGELOG.md", "utf8");
+              const header = `## [${version}]`;
+              const lines = md.split(/\r?\n/);
+              const start = lines.findIndex((l) => l.startsWith(header));
+              if (start === -1) process.exit(1);
+              let end = lines.length;
+              for (let i = start + 1; i < lines.length; i++) {
+                if (lines[i].startsWith("## [")) { end = i; break; }
+              }
+              const body = lines.slice(start, end).join("\n").replace(/\n---\s*$/, "").trim();
+              fs.writeFileSync("/tmp/release-notes.md", body + "\n");
+            ' "$version"
             gh release create "$GITHUB_REF_NAME" \
               --verify-tag \
               --title "$GITHUB_REF_NAME" \
-              --generate-notes
+              --notes-file /tmp/release-notes.md
           fi
 
   npm:

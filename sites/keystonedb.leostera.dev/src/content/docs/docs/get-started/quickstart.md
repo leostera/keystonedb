@@ -170,3 +170,4 @@ while (true) {
 - Dive into the live splitting protocol in [B-link Splits & Routing](/docs/design/splits-and-routing/).
 - Learn how keys sort and encode in [Data Model & Tuple Encoding](/docs/design/data-model/).
 - Add secondary indexes in [Secondary Indexes & Outbox](/docs/design/secondary-indexes/).
+- Check release notes and upgrade steps on every version bump in [Changelog & Upgrades](/docs/operations/changelog/) (or via `bunx keystonedb changelog`).

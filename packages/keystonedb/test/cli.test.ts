@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInstance, main, workerNameFor } from "../src/cli.js";
+import { createInstance, extractChangelogSection, main, workerNameFor } from "../src/cli.js";
 import { devInstance, keystone } from "../src/cloudflare.js";
 
 describe("keystonedb/cloudflare helpers", () => {
@@ -102,8 +102,19 @@ describe("keystonedb create CLI", () => {
       expect(main(["unknown"])).toBe(2);
       expect(main(["--help"])).toBe(0);
       expect(main(["--version"])).toBe(0);
+      expect(main(["changelog", "0.2.0"])).toBe(0);
+      expect(main(["changelog", "99.99.99"])).toBe(1);
     } finally {
       rmSync(parent, { recursive: true, force: true });
     }
+  });
+
+  test("extractChangelogSection returns exact version notes including upgrade instructions", () => {
+    const sample = `# Changelog\n\n## [0.2.0] - 2026-12-11\n\n### Upgrade Instructions\n\nStep 1.\n\n---\n\n## [0.1.0] - 2026-12-10\n\nInitial.\n`;
+    const v02 = extractChangelogSection(sample, "v0.2.0");
+    expect(v02).toContain("## [0.2.0]");
+    expect(v02).toContain("### Upgrade Instructions");
+    expect(v02).not.toContain("## [0.1.0]");
+    expect(extractChangelogSection(sample, "0.9.9")).toBeNull();
   });
 });

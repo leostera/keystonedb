@@ -46,6 +46,7 @@ const nimbusConfig = defineNimbusConfig({
           'docs/operations/configuration',
           'docs/operations/errors',
           'docs/operations/benchmarks',
+          'docs/operations/changelog',
         ],
       },
     ],

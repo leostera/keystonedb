@@ -14,7 +14,7 @@
  *                     so npm 11.5.1+ OIDC trusted publishing works with zero secrets.
  */
 
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -110,6 +110,29 @@ if (expectedVersion !== null) {
   }
   console.log(`[keystonedb] verified all ${manifests.length} packages are at v${expectedVersion}`);
 }
+
+// 1b. Guard: require a CHANGELOG.md entry with Upgrade Instructions for the release version,
+// and sync root CHANGELOG.md into packages/keystonedb/CHANGELOG.md so `keystonedb changelog` works.
+const releaseVersion = expectedVersion ?? manifests[0]?.version ?? "";
+const rootChangelogPath = join(REPO_ROOT, "CHANGELOG.md");
+const rootChangelog = await readFile(rootChangelogPath, "utf8");
+const headerPattern = `## [${releaseVersion}]`;
+const sectionStart = rootChangelog.indexOf(headerPattern);
+if (sectionStart === -1) {
+  throw new Error(`CHANGELOG.md is missing a "${headerPattern}" release entry`);
+}
+const nextSection = rootChangelog.indexOf("\n## [", sectionStart + headerPattern.length);
+const releaseSection =
+  nextSection === -1
+    ? rootChangelog.slice(sectionStart)
+    : rootChangelog.slice(sectionStart, nextSection);
+if (!releaseSection.includes("### Upgrade Instructions")) {
+  throw new Error(
+    `CHANGELOG.md entry "${headerPattern}" must include a "### Upgrade Instructions" section`,
+  );
+}
+await copyFile(rootChangelogPath, join(REPO_ROOT, "packages", "keystonedb", "CHANGELOG.md"));
+console.log(`[keystonedb] verified CHANGELOG.md + Upgrade Instructions for v${releaseVersion}`);
 
 // 2. Compile all publishable packages cleanly via `tsc -b`.
 console.log(`[keystonedb] compiling ${manifests.length} packages via tsc -b...`);

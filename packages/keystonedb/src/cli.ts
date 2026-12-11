@@ -195,12 +195,49 @@ export default defineConfig({
 
 \`\`\`sh
 bun add keystonedb@latest
+bunx keystonedb changelog
 bun run deploy
 \`\`\`
+
+Every release includes step-by-step upgrade instructions in \`bunx keystonedb changelog\` and at [keystonedb.leostera.dev/docs/operations/changelog](https://keystonedb.leostera.dev/docs/operations/changelog/).
 
 > Never change the Worker name (\`${name}\`) once there is data — it owns the Durable Objects for every table.
 `,
   };
+}
+
+export function extractChangelogSection(changelog: string, version: string): string | null {
+  const normalized = version.replace(/^v/i, "");
+  const header = `## [${normalized}]`;
+  const lines = changelog.split(/\r?\n/);
+  const startIdx = lines.findIndex((line) => line.startsWith(header));
+  if (startIdx === -1) return null;
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line !== undefined && line.startsWith("## [")) {
+      endIdx = i;
+      break;
+    }
+  }
+  return lines
+    .slice(startIdx, endIdx)
+    .join("\n")
+    .replace(/\n---\s*$/, "")
+    .trim();
+}
+
+function readBundledChangelog(): string {
+  const candidates = [
+    new URL("../CHANGELOG.md", import.meta.url),
+    new URL("../../../CHANGELOG.md", import.meta.url),
+  ];
+  for (const url of candidates) {
+    if (existsSync(url)) {
+      return readFileSync(url, "utf8");
+    }
+  }
+  throw new Error("CHANGELOG.md not found in package");
 }
 
 export function createInstance(options: CreateInstanceOptions): CreatedInstance {
@@ -225,11 +262,15 @@ export function createInstance(options: CreateInstanceOptions): CreatedInstance 
   return { directory, name, files: Object.keys(files) };
 }
 
-const USAGE = `Usage: keystonedb create <directory> [--name <worker-name>]
+const USAGE = `Usage:
+  keystonedb create <directory> [--name <worker-name>]
+  keystonedb changelog [<version> | --all]
 
-Creates a self-contained KeystoneDB Worker project you deploy to your own Cloudflare
-account and bind directly from your Workers. The Worker's name defaults to the
-directory name in lowercase letters, digits, and hyphens.`;
+Commands:
+  create     Scaffolds a self-contained KeystoneDB Worker project you deploy to your
+             Cloudflare account and bind directly from your Workers.
+  changelog  Prints release notes and upgrade instructions for the installed version
+             (or a specific version / --all).`;
 
 function detectPackageManager(userAgent: string): { install: string; run: string } {
   if (userAgent.startsWith("pnpm/")) return { install: "pnpm install", run: "pnpm run" };
@@ -250,6 +291,28 @@ export function main(
   if (command === "-v" || command === "--version") {
     process.stdout.write(`${packageVersion()}\n`);
     return 0;
+  }
+  if (command === "changelog" || command === "upgrade") {
+    try {
+      const full = readBundledChangelog();
+      const target = rest[0];
+      if (target === "--all") {
+        process.stdout.write(`${full.trim()}\n`);
+        return 0;
+      }
+      const ver = target ?? packageVersion();
+      const section = extractChangelogSection(full, ver);
+      if (section === null) {
+        process.stderr.write(`No changelog entry found for version ${ver}.\n`);
+        return 1;
+      }
+      process.stdout.write(`${section}\n`);
+      return 0;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`Error: ${message}\n`);
+      return 1;
+    }
   }
   if (command !== "create") {
     process.stderr.write(`Unknown command ${JSON.stringify(command)}.\n\n${USAGE}\n`);

@@ -49,6 +49,9 @@
     "/docs/operations/benchmarks",
     "/docs/operations/benchmarks/index.md",
     "/docs/operations/benchmarks/index.mdx",
+    "/docs/operations/changelog",
+    "/docs/operations/changelog/index.md",
+    "/docs/operations/changelog/index.mdx",
     "/docs/operations/configuration",
     "/docs/operations/configuration/index.md",
     "/docs/operations/configuration/index.mdx",
@@ -76,6 +79,7 @@
     "/og/docs/get-started/introduction.png",
     "/og/docs/get-started/quickstart.png",
     "/og/docs/operations/benchmarks.png",
+    "/og/docs/operations/changelog.png",
     "/og/docs/operations/configuration.png",
     "/og/docs/operations/errors.png",
     "/robots.txt"
@@ -87,5 +91,5 @@
     "docs": ""
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-11T17:21:23.692Z"
+  "builtAt": "2026-12-11T17:24:51.813Z"
 }
