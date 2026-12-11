@@ -17,7 +17,7 @@ import {
   type JsonValue,
   type TupleKey,
 } from "@keystonedb/shared";
-import type { GetResult, PutCondition, PutResult, RmResult } from "./client.js";
+import type { GetResult, PutOptions, PutResult, RmOptions, RmResult } from "./client.js";
 
 export const DEFAULT_READ_CACHE_TTL_MS = 5_000;
 export const DEFAULT_L1_MAX_ENTRIES = 1_024;
@@ -266,9 +266,9 @@ export interface KeystoneTableHandle<
   TScanArgs extends readonly unknown[] = readonly never[],
   TScanResult = unknown,
 > {
-  put(key: TupleKey, value: JsonValue, condition?: PutCondition): Promise<PutResult>;
+  put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult>;
   get(key: TupleKey): Promise<GetResult>;
-  rm(key: TupleKey): Promise<RmResult>;
+  rm(key: TupleKey, options?: RmOptions): Promise<RmResult>;
   scan(...args: TScanArgs): Promise<TScanResult>;
 }
 
@@ -540,12 +540,12 @@ export class KeystoneReadCache<
   async put(
     key: TupleKey | OrderedTerm,
     value: JsonValue,
-    condition?: PutCondition,
+    options?: PutOptions,
   ): Promise<PutResult> {
     const { term, tuple } = normalizeKey(key);
     const cacheKey = this.buildCacheKey(term);
     this.bumpGeneration(cacheKey);
-    const result = await this.table.put(tuple, value, condition);
+    const result = await this.table.put(tuple, value, options);
     if (result.swapped) {
       this.bumpGeneration(cacheKey);
       await this.evictKey(cacheKey);
@@ -559,11 +559,11 @@ export class KeystoneReadCache<
     return result;
   }
 
-  async rm(key: TupleKey | OrderedTerm): Promise<RmResult> {
+  async rm(key: TupleKey | OrderedTerm, options?: RmOptions): Promise<RmResult> {
     const { term, tuple } = normalizeKey(key);
     const cacheKey = this.buildCacheKey(term);
     this.bumpGeneration(cacheKey);
-    const result = await this.table.rm(tuple);
+    const result = await this.table.rm(tuple, options);
     this.bumpGeneration(cacheKey);
     await this.evictKey(cacheKey);
     if (result.deleted) {

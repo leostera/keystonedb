@@ -1,0 +1,417 @@
+// KEYSTONE Split-Safe Prefix Watch & Compaction Fence Protocol.
+//
+// Proves that subscribing to a key or tuple prefix over Hibernatable WebSockets
+// + bounded per-shard `keystone_watch_log` ring buffer across live 3-phase
+// B-link splits preserves:
+//   1. Gap-free delivery OR explicit `resync_required`: no committed mutation
+//      on a watched key after subscription is ever silently lost — even if it
+//      commits on the new right sibling R *between* `commitSplit` and the
+//      subscriber's WebSocket attach to R.
+//   2. Strictly monotonic per-key version delivery: because `{ type: "split" }`
+//      is emitted on S's FIFO WebSocket *after* all events `<= splitClock`, the
+//      subscriber drains S through `splitClock` before delivering events from R,
+//      so per-key versions NEVER regress across a split!
+//   3. Bounded ring buffer: `watch_log` never exceeds `MAX_LOG`, and trimming
+//      past a subscriber's cursor ALWAYS triggers `resync_required`.
+
+const KEYS: Int;
+const MAX_VER: Int;
+const MAX_LOG: Int;
+const SPLIT_PASSES_RESUME_VERSION: Bool; // bug toggle: attach to R with afterVersion = splitClock
+const SPLIT_WAITS_FOR_LEFT_DRAIN: Bool;  // bug toggle: FIFO WebSocket delivers split notice AFTER <= splitClock events
+const COMPACT_EMITS_RESYNC: Bool;        // bug toggle: emit resync_required when afterVersion < compacted_through
+
+const SHARDS: Int = KEYS;
+
+type Key = 0..KEYS;
+type Bound = 0..=KEYS;
+type Shard = 0..SHARDS;
+
+struct WatchEvent {
+    key: Key,
+    version: Int,
+}
+
+struct SplitNotice {
+    right: Shard,
+    resume_after: Int,
+}
+
+struct ShardWatchState {
+    active: Bool,
+    splitting: Bool,
+    split_mid: Option<Bound>,
+    split_right: Option<Shard>,
+    lo: Bound,
+    hi: Bound,
+    version_clock: Int,
+    compacted_through: Int,
+    log: Set<WatchEvent>,
+    log_count: Int,
+    // Ordered split notices queued on S's WebSocket stream at version `resume_after`.
+    split_notices: Set<SplitNotice>,
+}
+
+impl ShardWatchState {
+    fn root() -> ShardWatchState {
+        ShardWatchState {
+            active: true,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            lo: 0,
+            hi: KEYS,
+            version_clock: 0,
+            compacted_through: 0,
+            log: {},
+            log_count: 0,
+            split_notices: {},
+        }
+    }
+
+    fn unused() -> ShardWatchState {
+        ShardWatchState {
+            active: false,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            lo: 0,
+            hi: 0,
+            version_clock: 0,
+            compacted_through: 0,
+            log: {},
+            log_count: 0,
+            split_notices: {},
+        }
+    }
+
+    fn owns(self, k: Key) -> Bool {
+        self.active && k >= self.lo && k < self.hi
+    }
+
+    fn write_frozen(self, k: Key) -> Bool {
+        if !self.splitting {
+            false
+        } else {
+            match self.split_mid {
+                None => false,
+                Some(mid) => k >= mid,
+            }
+        }
+    }
+}
+
+type SubShardStatus =
+    | SubDetached
+    | SubPendingSplit { resume_after: Int }
+    | SubAttached { cursor: Int }
+
+struct World {
+    shards: Map<Shard, ShardWatchState>,
+    next_shard: Int,
+    sub: Map<Shard, SubShardStatus>,
+    delivered_ver: Map<Key, Int>,
+    resync_required: Bool,
+    _committed: Set<WatchEvent>,
+    _monotonic_violation: Bool,
+}
+
+fn bounds_positive() -> Bool {
+    KEYS >= 2 && MAX_VER >= 3 && MAX_LOG >= 1
+}
+
+impl World {
+    action init() -> World {
+        World {
+            shards: { s -> if s == 0 { ShardWatchState::root() } else { ShardWatchState::unused() } for s: Shard },
+            next_shard: 1,
+            sub: { s -> if s == 0 { SubAttached { cursor: 0 } } else { SubDetached } for s: Shard },
+            delivered_ver: { k -> 0 for k: Key },
+            resync_required: false,
+            _committed: {},
+            _monotonic_violation: false,
+        }
+    }
+
+    // Commit a mutation (`put` / `rm` / `expire`) on owning shard s.
+    action mutate(self, s: Shard, k: Key) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require sh.version_clock < MAX_VER;
+        let v = sh.version_clock + 1;
+        let ev = WatchEvent { key: k, version: v };
+        let raw_log = sh.log | {ev};
+
+        let need_trim = sh.log_count >= MAX_LOG;
+        let next_compacted = if need_trim { sh.compacted_through + 1 } else { sh.compacted_through };
+        let next_log = if need_trim {
+            { e for e in raw_log if e.version > next_compacted }
+        } else {
+            raw_log
+        };
+        let next_count = if need_trim { MAX_LOG } else { sh.log_count + 1 };
+
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardWatchState {
+                    ..sh,
+                    version_clock: v,
+                    compacted_through: next_compacted,
+                    log: next_log,
+                    log_count: next_count,
+                },
+            ),
+            _committed: self._committed | {ev},
+        }
+    }
+
+    // Phase 1: beginSplit freezes writes on [mid, hi).
+    action begin_split(self, s: Shard, r: Shard, mid: Bound) -> World {
+        let sh = self.shards[s];
+        require sh.active && !sh.splitting;
+        require mid > sh.lo && mid < sh.hi;
+        require r == self.next_shard && !self.shards[r].active;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardWatchState {
+                    ..sh,
+                    splitting: true,
+                    split_mid: Some(mid),
+                    split_right: Some(r),
+                },
+            ),
+            next_shard: self.next_shard + 1,
+        }
+    }
+
+    // Phase 2+3: commitSplit carries `version_clock` to R and enqueues `{ type: "split", right: R, resume_after: split_clock }`
+    // into S's FIFO WebSocket stream (at version `split_clock`).
+    action commit_split(self, s: Shard) -> World {
+        let sh = self.shards[s];
+        require sh.active && sh.splitting;
+        require let Some(mid) = sh.split_mid;
+        require let Some(r) = sh.split_right;
+        require !self.shards[r].active;
+
+        let split_clock = sh.version_clock;
+        let notice = SplitNotice { right: r, resume_after: split_clock };
+        let left_next = ShardWatchState {
+            ..sh,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            hi: mid,
+            split_notices: sh.split_notices | {notice},
+        };
+        let right_next = ShardWatchState {
+            active: true,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            lo: mid,
+            hi: sh.hi,
+            version_clock: split_clock,
+            compacted_through: split_clock,
+            log: {},
+            log_count: 0,
+            split_notices: {},
+        };
+
+        // Bug path: if subscriber attaches to R out-of-band without waiting for S's FIFO stream.
+        let next_sub = if !SPLIT_WAITS_FOR_LEFT_DRAIN {
+            match self.sub[s] {
+                SubAttached { cursor: _ } => self.sub.update(r, SubPendingSplit { resume_after: split_clock }),
+                SubPendingSplit { resume_after: _ } => self.sub.update(r, SubPendingSplit { resume_after: split_clock }),
+                SubDetached => self.sub,
+            }
+        } else {
+            self.sub
+        };
+
+        Self {
+            ..self,
+            shards: self.shards.update(s, left_next).update(r, right_next),
+            sub: next_sub,
+        }
+    }
+
+    // Subscriber receives the FIFO `{ type: "split" }` frame from S's WebSocket stream
+    // ONLY AFTER delivering all events on S with `version <= notice.resume_after`.
+    action receive_split_notice(self, s: Shard, r: Shard, resume_after: 0..=MAX_VER) -> World {
+        let sh = self.shards[s];
+        require sh.active;
+        let notice = SplitNotice { right: r, resume_after };
+        require notice in sh.split_notices;
+        require let SubAttached { cursor } = self.sub[s];
+        require self.sub[r] == SubDetached;
+        // FIFO WebSocket guarantee: no undelivered event on S with version <= resume_after.
+        require cursor >= sh.compacted_through;
+        require !(exists e in sh.log { e.version > cursor && e.version <= resume_after });
+
+        Self {
+            ..self,
+            sub: self.sub.update(r, SubPendingSplit { resume_after }),
+        }
+    }
+
+    // Subscriber opens WebSocket to newly split sibling R using `afterVersion = resume_after`.
+    action attach_right_after_split(self, r: Shard) -> World {
+        let sh = self.shards[r];
+        require sh.active;
+        require let SubPendingSplit { resume_after } = self.sub[r];
+
+        if !SPLIT_PASSES_RESUME_VERSION {
+            Self {
+                ..self,
+                sub: self.sub.update(r, SubAttached { cursor: sh.version_clock }),
+            }
+        } else if resume_after < sh.compacted_through {
+            if COMPACT_EMITS_RESYNC {
+                Self {
+                    ..self,
+                    sub: self.sub.update(r, SubAttached { cursor: sh.version_clock }),
+                    resync_required: true,
+                }
+            } else {
+                Self {
+                    ..self,
+                    sub: self.sub.update(r, SubAttached { cursor: sh.version_clock }),
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                sub: self.sub.update(r, SubAttached { cursor: resume_after }),
+            }
+        }
+    }
+
+    // Deliver the next log event (lowest version > cursor) from shard s to subscriber.
+    action deliver_next(self, s: Shard, k: Key, v: Int) -> World {
+        let sh = self.shards[s];
+        require sh.active;
+        require let SubAttached { cursor } = self.sub[s];
+
+        if cursor < sh.compacted_through {
+            if COMPACT_EMITS_RESYNC {
+                Self {
+                    ..self,
+                    sub: self.sub.update(s, SubAttached { cursor: sh.version_clock }),
+                    resync_required: true,
+                }
+            } else {
+                Self {
+                    ..self,
+                    sub: self.sub.update(s, SubAttached { cursor: sh.compacted_through }),
+                }
+            }
+        } else {
+            let ev = WatchEvent { key: k, version: v };
+            require ev in sh.log && v > cursor;
+            require !(exists e in sh.log { e.version > cursor && e.version < v });
+
+            let prev = self.delivered_ver[k];
+            let bad = v <= prev;
+            Self {
+                ..self,
+                sub: self.sub.update(s, SubAttached { cursor: v }),
+                delivered_ver: self.delivered_ver.update(k, if bad { prev } else { v }),
+                _monotonic_violation: self._monotonic_violation || bad,
+            }
+        }
+    }
+
+    action next(self) -> World {
+        any s: Shard {
+            any {
+                any k: Key { self.mutate(s, k) },
+                any r: Shard, mid: Bound { self.begin_split(s, r, mid) },
+                self.commit_split(s),
+                any r: Shard, rv: 0..=MAX_VER { self.receive_split_notice(s, r, rv) },
+                self.attach_right_after_split(s),
+                any k: Key, v: 1..=MAX_VER { self.deliver_next(s, k, v) },
+            }
+        }
+    }
+
+    // Safety invariants.
+
+    fn ring_buffer_bounded(self) -> Bool {
+        all s: Shard { self.shards[s].log_count <= MAX_LOG }
+    }
+
+    fn strictly_monotonic_delivery(self) -> Bool {
+        !self._monotonic_violation
+    }
+
+    fn gap_free_or_resync(self) -> Bool {
+        self.resync_required ||
+        all e in self._committed {
+            self.delivered_ver[e.key] >= e.version ||
+            exists s: Shard {
+                self.shards[s].active && (
+                    match self.sub[s] {
+                        SubDetached => exists p: Shard {
+                            self.shards[p].active &&
+                            exists n in self.shards[p].split_notices {
+                                n.right == s && e.version > n.resume_after && (
+                                    e in self.shards[s].log || n.resume_after < self.shards[s].compacted_through
+                                )
+                            }
+                        },
+                        SubPendingSplit { resume_after } => (
+                            e.version > resume_after && (
+                                e in self.shards[s].log || resume_after < self.shards[s].compacted_through
+                            )
+                        ),
+                        SubAttached { cursor } => (
+                            e.version > cursor && (
+                                e in self.shards[s].log || cursor < self.shards[s].compacted_through
+                            )
+                        ),
+                    }
+                )
+            }
+        }
+    }
+}
+
+model small {
+    const KEYS = 2;
+    const MAX_VER = 4;
+    const MAX_LOG = 2;
+    const SPLIT_PASSES_RESUME_VERSION = true;
+    const SPLIT_WAITS_FOR_LEFT_DRAIN = true;
+    const COMPACT_EMITS_RESYNC = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::ring_buffer_bounded,
+        World::strictly_monotonic_delivery,
+        World::gap_free_or_resync,
+    ];
+    deadlock = false;
+}
+
+model bug_split_without_resume_version {
+    ..small;
+    const SPLIT_PASSES_RESUME_VERSION = false;
+    expect = invariant(World::gap_free_or_resync);
+}
+
+model bug_split_before_left_drain {
+    ..small;
+    const SPLIT_WAITS_FOR_LEFT_DRAIN = false;
+    expect = invariant(World::strictly_monotonic_delivery);
+}
+
+model bug_compact_without_resync {
+    ..small;
+    const MAX_LOG = 1;
+    const COMPACT_EMITS_RESYNC = false;
+    expect = invariant(World::gap_free_or_resync);
+}

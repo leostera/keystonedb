@@ -60,3 +60,11 @@ export {
   IsolateRouteCache,
   TableRouteCacheRegistry,
 } from "./route-cache.js";
+export {
+  KeystoneWatchStream,
+  resolvePrefixBounds,
+  type OpenShardWatchFn,
+  type ShardWatchQuery,
+  type WatchOptions,
+  type WatchStreamInit,
+} from "./watch.js";

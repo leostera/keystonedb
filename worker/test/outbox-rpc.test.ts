@@ -23,11 +23,10 @@ function isJsonObject(value: JsonValue): value is JsonObject {
 
 function adaptKeystoneTable(table: KeystoneRpcTableHandle): KeystoneIndexableTable {
   return {
-    put: (key, value, condition, options) =>
-      table.put(key instanceof OrderedTerm ? key.decode() : key, value, condition, options),
+    put: (key, value, options) =>
+      table.put(key instanceof OrderedTerm ? key.decode() : key, value, options),
     get: (key) => table.get(key instanceof OrderedTerm ? key.decode() : key),
-    rm: (key, condition, options) =>
-      table.rm(key instanceof OrderedTerm ? key.decode() : key, condition, options),
+    rm: (key, options) => table.rm(key instanceof OrderedTerm ? key.decode() : key, options),
     scan: async (target, options) => {
       const wireTarget = target instanceof ScanCursor ? target.toBase64() : target;
       const page = await table.scan(wireTarget, options);

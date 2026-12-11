@@ -14,5 +14,12 @@ export {
   type MigrateOptions,
 } from "./migrations.js";
 export { KeystoneRouterCore } from "./router-core.js";
-export { KeystoneShardCore, type CorePutOptions, type CoreRmOptions } from "./shard-core.js";
+export {
+  KeystoneShardCore,
+  type CorePutOptions,
+  type CoreReapOptions,
+  type CoreReapResult,
+  type CoreRmOptions,
+  type WatchLogReadResult,
+} from "./shard-core.js";
 export { ShardLoadTracker } from "./shard-load.js";

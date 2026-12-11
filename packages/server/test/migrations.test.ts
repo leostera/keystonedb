@@ -89,6 +89,10 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
         "keystone_shard_0003_outbox",
         "keystone_shard_0004_outbox_key_idx",
         "keystone_shard_0005_jurisdiction",
+        "keystone_shard_0006_kv_expires_at",
+        "keystone_shard_0007_kv_expires_idx",
+        "keystone_shard_0008_watch_log",
+        "keystone_shard_0009_watch_compacted",
       ],
       rolledBack: [],
     });
@@ -236,6 +240,10 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
     expect(partial).toEqual({
       applied: [],
       rolledBack: [
+        "keystone_shard_0009_watch_compacted",
+        "keystone_shard_0008_watch_log",
+        "keystone_shard_0007_kv_expires_idx",
+        "keystone_shard_0006_kv_expires_at",
         "keystone_shard_0005_jurisdiction",
         "keystone_shard_0004_outbox_key_idx",
         "keystone_shard_0003_outbox",

@@ -28,7 +28,14 @@ export {
   type TableShardStats,
   type TableStatsResult,
 } from "./service.js";
-export { KeystoneShardCore, type CorePutOptions, type CoreRmOptions } from "./shard-core.js";
+export {
+  KeystoneShardCore,
+  type CorePutOptions,
+  type CoreReapOptions,
+  type CoreReapResult,
+  type CoreRmOptions,
+  type WatchLogReadResult,
+} from "./shard-core.js";
 export {
   KeystoneShardDO,
   type KeystoneOutboxDrainerRpcStub,

@@ -31,6 +31,12 @@ import {
 } from "@keystonedb/shared";
 import { createBackoffDelay, DEFAULT_BACKOFF_CONFIG, type BackoffConfig } from "./backoff-delay.js";
 import { IsolateRouteCache } from "./route-cache.js";
+import {
+  KeystoneWatchStream,
+  resolvePrefixBounds,
+  type ShardWatchQuery,
+  type WatchOptions,
+} from "./watch.js";
 
 const RUNTIME_OVERLOAD_RETRY_AFTER_MS = 1_000;
 
@@ -51,6 +57,7 @@ export interface KeystoneShardClientStub {
     expected?: Uint8Array | null,
     issuedAt?: number,
     recordOutbox?: boolean,
+    expiresAtMs?: number | null,
   ): Promise<WirePutResult>;
   get(key: Uint8Array, issuedAt?: number): Promise<WireGetResult>;
   rm(
@@ -73,6 +80,7 @@ export interface KeystoneShardClientStub {
     issuedAt?: number,
     traceCountId?: number,
   ): Promise<WireCountRangeResult>;
+  openWatch?(query: ShardWatchQuery): Promise<WebSocket>;
 }
 
 export interface KeystoneRouterClientStub {
@@ -84,10 +92,16 @@ export type PutCondition = { readonly ifAbsent: true } | { readonly expected: Js
 export type RmCondition = { readonly ifExists: true } | { readonly expected: JsonValue };
 
 export interface PutOptions {
+  readonly ifAbsent?: true;
+  readonly expected?: JsonValue;
+  readonly ttlMs?: number;
+  readonly expiresAtMs?: number;
   readonly recordOutbox?: boolean;
 }
 
 export interface RmOptions {
+  readonly ifExists?: true;
+  readonly expected?: JsonValue;
   readonly recordOutbox?: boolean;
 }
 
@@ -96,11 +110,13 @@ export interface PutResult {
   readonly value: JsonValue | undefined;
   readonly previous: JsonValue | undefined;
   readonly version?: LamportVersion;
+  readonly expiresAtMs?: number;
 }
 
 export interface GetFoundResult {
   readonly found: true;
   readonly value: JsonValue;
+  readonly expiresAtMs?: number;
 }
 
 export interface GetMissingResult {
@@ -262,18 +278,38 @@ export class KeystoneClient {
   async put(
     key: TupleKey | OrderedTerm,
     value: JsonValue,
-    condition?: PutCondition,
     options?: PutOptions,
   ): Promise<PutResult> {
+    if (options?.ifAbsent === true && options.expected !== undefined) {
+      throw new RangeError("put() options cannot specify both ifAbsent and expected");
+    }
+    if (options?.ttlMs !== undefined && options.expiresAtMs !== undefined) {
+      throw new RangeError("put() options cannot specify both ttlMs and expiresAtMs");
+    }
+    let resolvedExpiresAtMs: number | null = null;
+    if (options?.ttlMs !== undefined) {
+      if (!Number.isFinite(options.ttlMs) || options.ttlMs <= 0) {
+        throw new RangeError(`put() ttlMs must be a positive finite number, got ${options.ttlMs}`);
+      }
+      resolvedExpiresAtMs = Math.ceil(Date.now() + options.ttlMs);
+    } else if (options?.expiresAtMs !== undefined) {
+      if (!Number.isFinite(options.expiresAtMs) || options.expiresAtMs <= 0) {
+        throw new RangeError(
+          `put() expiresAtMs must be a positive finite timestamp, got ${options.expiresAtMs}`,
+        );
+      }
+      resolvedExpiresAtMs = Math.floor(options.expiresAtMs);
+    }
+
     await this.warmFromRouter();
     const term = OrderedTerm.from(key);
     const encodedValue = EncodedValue.encode(value);
     const expectedBytes =
-      condition === undefined
-        ? undefined
-        : "ifAbsent" in condition
-          ? null
-          : EncodedValue.encode(condition.expected).toBytes();
+      options?.ifAbsent === true
+        ? null
+        : options?.expected !== undefined
+          ? EncodedValue.encode(options.expected).toBytes()
+          : undefined;
     const keyBytes = term.toBytes();
     const valueBytes = encodedValue.toBytes();
 
@@ -292,6 +328,7 @@ export class KeystoneClient {
           expectedBytes,
           Date.now(),
           options?.recordOutbox,
+          resolvedExpiresAtMs,
         );
       } catch (err) {
         if (!turnedAwayByRuntime(err)) throw err;
@@ -315,6 +352,7 @@ export class KeystoneClient {
           value: result.value !== null ? result.value.decode() : undefined,
           previous: result.previous !== null ? result.previous.decode() : undefined,
           ...(result.version !== undefined ? { version: result.version } : {}),
+          ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
         };
       }
       if (result.code === "MOVED") {
@@ -376,7 +414,13 @@ export class KeystoneClient {
 
       const result = fromWireGetResult(wireResult);
       if (result.ok) {
-        if (result.found) return { found: true, value: result.value.decode() };
+        if (result.found) {
+          return {
+            found: true,
+            value: result.value.decode(),
+            ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
+          };
+        }
         return { found: false, value: undefined };
       }
       if (result.code === "MOVED") {
@@ -404,18 +448,15 @@ export class KeystoneClient {
     throw new KeystoneMaxHopsExceededError("get", this.maxHops);
   }
 
-  async rm(
-    key: TupleKey | OrderedTerm,
-    condition?: RmCondition,
-    options?: RmOptions,
-  ): Promise<RmResult> {
+  async rm(key: TupleKey | OrderedTerm, options?: RmOptions): Promise<RmResult> {
+    if (options?.ifExists === true && options.expected !== undefined) {
+      throw new RangeError("rm() options cannot specify both ifExists and expected");
+    }
     await this.warmFromRouter();
     const term = OrderedTerm.from(key);
     const keyBytes = term.toBytes();
     const expectedBytes =
-      condition !== undefined && "expected" in condition
-        ? EncodedValue.encode(condition.expected).toBytes()
-        : undefined;
+      options?.expected !== undefined ? EncodedValue.encode(options.expected).toBytes() : undefined;
     let shardId = this.cache.lookup(term).shardId;
     let hops = 0;
     let retries = 0;
@@ -480,6 +521,47 @@ export class KeystoneClient {
     }
 
     throw new KeystoneMaxHopsExceededError("rm", this.maxHops);
+  }
+
+  async subscribe(
+    prefix: TupleKey | OrderedTerm,
+    options: WatchOptions = {},
+  ): Promise<KeystoneWatchStream> {
+    const { prefix: prefixTerm, endBound } = resolvePrefixBounds(prefix);
+    const openShardWatch = async (shardId: ShardId, query: ShardWatchQuery): Promise<WebSocket> => {
+      const stub = this.getShard(shardId);
+      if (stub.openWatch === undefined) {
+        throw new Error("Shard stub does not support watch subscriptions (missing openWatch)");
+      }
+      return stub.openWatch(query);
+    };
+
+    const initialEntries =
+      options.includeInitial === true
+        ? async () => {
+            const collected: Array<{
+              readonly key: OrderedTerm;
+              readonly value: JsonValue;
+            }> = [];
+            let page = await this.scan(prefixTerm);
+            collected.push(...page.entries);
+            while (page.cursor !== null) {
+              page = await this.scan(page.cursor);
+              collected.push(...page.entries);
+            }
+            return collected;
+          }
+        : undefined;
+
+    return KeystoneWatchStream.open({
+      prefix: prefixTerm,
+      endBound,
+      cache: this.cache,
+      openShardWatch,
+      warmRoutes: () => this.warmFromRouter(),
+      ...(initialEntries !== undefined ? { initialEntries } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
   }
 
   async scan(

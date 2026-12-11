@@ -8,8 +8,9 @@ import type {
   StatsEpoch,
   StatsSeq,
 } from "./brands.js";
-import type { EncodedValue } from "./json-value.js";
+import type { EncodedValue, JsonValue } from "./json-value.js";
 import type { Cursor, OrderedTerm } from "./term.js";
+import type { TupleKey } from "./tuple.js";
 
 export type SqlValue = string | number | Uint8Array | ArrayBuffer | null;
 
@@ -29,7 +30,9 @@ export interface KeystoneTransactionHost {
 
 export type ShardStatus = "unused" | "active" | "splitting";
 
-export type OutboxOp = "put" | "rm";
+export type OutboxOp = "put" | "rm" | "expire";
+
+export type WatchOp = "put" | "rm" | "expire";
 
 export type IndexStatus = "building" | "ready";
 
@@ -40,6 +43,74 @@ export interface OutboxEntry {
   readonly version: LamportVersion;
   readonly value: EncodedValue | null;
 }
+
+export interface WatchLogEntry {
+  readonly version: LamportVersion;
+  readonly key: OrderedTerm;
+  readonly op: WatchOp;
+  readonly value: EncodedValue | null;
+  readonly expiresAtMs: number | null;
+}
+
+export type WatchServerFrame =
+  | {
+      readonly type: "ready";
+      readonly shardId: string;
+      readonly loHex: string;
+      readonly hiHex: string | null;
+      readonly currentVersion: number;
+    }
+  | {
+      readonly type: "event";
+      readonly shardId: string;
+      readonly keyHex: string;
+      readonly op: WatchOp;
+      readonly version: number;
+      readonly value: JsonValue | null;
+      readonly expiresAtMs?: number;
+    }
+  | {
+      readonly type: "split";
+      readonly shardId: string;
+      readonly splitKeyHex: string;
+      readonly rightShardId: string;
+      readonly resumeVersion: number;
+    }
+  | {
+      readonly type: "moved";
+      readonly shardId: string;
+      readonly splitKeyHex: string;
+      readonly rightShardId: string;
+    }
+  | {
+      readonly type: "resync_required";
+      readonly shardId: string;
+      readonly currentVersion: number;
+      readonly reason: "compacted" | "range_changed";
+    };
+
+export type WatchEvent =
+  | {
+      readonly type: "put";
+      readonly key: TupleKey;
+      readonly keyTerm: OrderedTerm;
+      readonly value: JsonValue;
+      readonly version: LamportVersion;
+      readonly expiresAtMs?: number;
+    }
+  | {
+      readonly type: "rm" | "expire";
+      readonly key: TupleKey;
+      readonly keyTerm: OrderedTerm;
+      readonly value: undefined;
+      readonly version: LamportVersion;
+    }
+  | {
+      readonly type: "resync_required";
+      readonly shardId: ShardId;
+      readonly currentVersion: LamportVersion;
+      readonly reason: "compacted" | "range_changed";
+    };
 
 export type OverloadReason =
   | "SHARD_SIZE_LIMIT"
@@ -65,6 +136,7 @@ export interface ShardMeta {
 export interface KvEntry {
   readonly key: OrderedTerm;
   readonly value: EncodedValue;
+  readonly expiresAtMs?: number | null;
 }
 
 export interface SplitCopyPayload {
@@ -85,6 +157,7 @@ export type ShardPutResult =
       readonly value: EncodedValue | null;
       readonly previous: EncodedValue | null;
       readonly version?: LamportVersion;
+      readonly expiresAtMs?: number;
     }
   | {
       readonly ok: false;
@@ -122,7 +195,12 @@ export type ShardRmResult =
     };
 
 export type ShardGetResult =
-  | { readonly ok: true; readonly found: true; readonly value: EncodedValue }
+  | {
+      readonly ok: true;
+      readonly found: true;
+      readonly value: EncodedValue;
+      readonly expiresAtMs?: number;
+    }
   | { readonly ok: true; readonly found: false }
   | {
       readonly ok: false;
@@ -224,6 +302,7 @@ export interface RouteEntry {
 export interface SplitNotice {
   readonly splitKey: OrderedTerm;
   readonly rightShardId: ShardId;
+  readonly splitVersion?: LamportVersion;
   readonly leftStats?: ShardStatsReport;
   readonly rightStats?: ShardStatsReport;
 }
@@ -237,6 +316,8 @@ export interface KeystoneShardConfig {
   readonly maxLatenessMs: number;
   readonly rpsWindowSeconds: number;
   readonly maxOutboxRows: number;
+  readonly watchLogMaxRows: number;
+  readonly ttlReapBatchSize: number;
 }
 
 const MEBIBYTE = 1024 * 1024;
@@ -249,6 +330,8 @@ export const DEFAULT_SPLIT_COOLDOWN_MS = 10_000;
 export const DEFAULT_MAX_LATENESS_MS = 2_000;
 export const DEFAULT_RPS_WINDOW_SECONDS = 5;
 export const DEFAULT_MAX_OUTBOX_ROWS = 10_000;
+export const DEFAULT_WATCH_LOG_MAX_ROWS = 1_024;
+export const DEFAULT_TTL_REAP_BATCH_SIZE = 256;
 
 export const DEFAULT_SHARD_CONFIG: KeystoneShardConfig = {
   splitBytes: DEFAULT_SPLIT_BYTES,
@@ -259,4 +342,6 @@ export const DEFAULT_SHARD_CONFIG: KeystoneShardConfig = {
   maxLatenessMs: DEFAULT_MAX_LATENESS_MS,
   rpsWindowSeconds: DEFAULT_RPS_WINDOW_SECONDS,
   maxOutboxRows: DEFAULT_MAX_OUTBOX_ROWS,
+  watchLogMaxRows: DEFAULT_WATCH_LOG_MAX_ROWS,
+  ttlReapBatchSize: DEFAULT_TTL_REAP_BATCH_SIZE,
 };

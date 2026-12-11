@@ -62,6 +62,8 @@ export {
   DEFAULT_SHARD_CONFIG,
   DEFAULT_SPLIT_BYTES,
   DEFAULT_SPLIT_COOLDOWN_MS,
+  DEFAULT_TTL_REAP_BATCH_SIZE,
+  DEFAULT_WATCH_LOG_MAX_ROWS,
   type KeystoneShardConfig,
   type KeystoneSqlStorage,
   type KeystoneTransactionHost,
@@ -86,6 +88,10 @@ export {
   type SplitNotice,
   type SplitTrigger,
   type SqlValue,
+  type WatchEvent,
+  type WatchLogEntry,
+  type WatchOp,
+  type WatchServerFrame,
 } from "./types.js";
 export {
   fromWireCountRangeResult,

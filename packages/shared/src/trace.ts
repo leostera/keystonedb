@@ -5,7 +5,9 @@ export type KeystoneTraceSpec =
   | "keystone-shard"
   | "keystone-router"
   | "keystone-read-cache"
-  | "keystone-index";
+  | "keystone-index"
+  | "keystone-ttl"
+  | "keystone-watch";
 
 export interface KeystoneTraceEvent {
   readonly spec: KeystoneTraceSpec;

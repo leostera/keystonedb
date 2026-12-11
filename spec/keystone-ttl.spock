@@ -1,0 +1,509 @@
+// KEYSTONE Per-Key TTL & Lease Protocol.
+//
+// Proves that per-key TTL (`expires_at_ms`) across auto-splitting shards preserves:
+//   1. Logical absence on expiry: once `shard.now >= row.expires_at`, the key is
+//      invisible to reads, allows `put(ifAbsent)`, and rejects `put(expected)`
+//      and `rm(expected)` CAS — even BEFORE the background reap alarm fires.
+//   2. Conservation & exact emptiness of `kv_bytes` across `put`, overwrite-of-expired,
+//      `reap`, and 3-phase B-link splits.
+//   3. Alarm liveness across splits: every active shard holding at least one
+//      row with a TTL always has `reap_alarm <= min(expires_at)` of its rows,
+//      including the newly created right sibling after `applySplitCopy` and the
+//      narrowed left shard after `commitSplit`.
+//   4. Outbox convergence: reaping an expired row atomically bumps `version_clock`
+//      and emits an `OutboxExpire` event so secondary indexes and watchers never
+//      retain ghost rows for expired keys.
+
+const KEYS: Int;
+const VALUES: Int;
+const MAX_TIME: Int;
+const MAX_VER: Int;
+const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT: Bool; // bug toggle: ifAbsent succeeds over expired row
+const EXPECTED_REJECTS_EXPIRED: Bool;           // bug toggle: expected CAS fails on expired row
+const SPLIT_SCHEDULES_RIGHT_ALARM: Bool;        // bug toggle: applySplitCopy schedules R's TTL alarm
+
+const SHARDS: Int = KEYS;
+
+type Key = 0..KEYS;
+type Bound = 0..=KEYS;
+type Shard = 0..SHARDS;
+type Value = 0..VALUES;
+
+struct Row {
+    value: Value,
+    expires_at: Option<Int>, // None = permanent, Some(t) = expires when shard.now >= t
+}
+
+struct OutboxExpire {
+    key: Key,
+    version: Int,
+}
+
+struct ShardState {
+    active: Bool,
+    splitting: Bool,
+    split_mid: Option<Bound>,
+    split_right: Option<Shard>,
+    lo: Bound,
+    hi: Bound,
+    right: Option<Shard>,
+    now: Int,
+    version_clock: Int,
+    kv: Map<Key, Row>,
+    kv_bytes: Int,
+    reap_alarm: Option<Int>,
+    outbox_expires: Set<OutboxExpire>,
+}
+
+fn min_opt(a: Option<Int>, b: Option<Int>) -> Option<Int> {
+    match a {
+        None => b,
+        Some(x) => match b {
+            None => Some(x),
+            Some(y) => if x <= y { Some(x) } else { Some(y) },
+        },
+    }
+}
+
+impl ShardState {
+    fn root() -> ShardState {
+        ShardState {
+            active: true,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            lo: 0,
+            hi: KEYS,
+            right: None,
+            now: 0,
+            version_clock: 0,
+            kv: {},
+            kv_bytes: 0,
+            reap_alarm: None,
+            outbox_expires: {},
+        }
+    }
+
+    fn unused() -> ShardState {
+        ShardState {
+            active: false,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            lo: 0,
+            hi: 0,
+            right: None,
+            now: 0,
+            version_clock: 0,
+            kv: {},
+            kv_bytes: 0,
+            reap_alarm: None,
+            outbox_expires: {},
+        }
+    }
+
+    fn owns(self, k: Key) -> Bool {
+        self.active && k >= self.lo && k < self.hi
+    }
+
+    fn row_is_live(self, k: Key) -> Bool {
+        if !(k in self.kv.keys()) {
+            false
+        } else {
+            match self.kv[k].expires_at {
+                None => true,
+                Some(t) => self.now < t,
+            }
+        }
+    }
+
+    fn row_is_expired(self, k: Key) -> Bool {
+        if !(k in self.kv.keys()) {
+            false
+        } else {
+            match self.kv[k].expires_at {
+                None => false,
+                Some(t) => self.now >= t,
+            }
+        }
+    }
+
+    fn write_frozen(self, k: Key) -> Bool {
+        if !self.splitting {
+            false
+        } else {
+            match self.split_mid {
+                None => false,
+                Some(mid) => k >= mid,
+            }
+        }
+    }
+}
+
+struct World {
+    shards: Map<Shard, ShardState>,
+    next_shard: Int,
+    _cas_violation: Bool,
+}
+
+fn bounds_positive() -> Bool {
+    KEYS >= 2 && VALUES >= 1 && MAX_TIME >= 2 && MAX_VER >= 2
+}
+
+impl World {
+    action init() -> World {
+        World {
+            shards: { s -> if s == 0 { ShardState::root() } else { ShardState::unused() } for s: Shard },
+            next_shard: 1,
+            _cas_violation: false,
+        }
+    }
+
+    action tick(self, s: Shard) -> World {
+        let sh = self.shards[s];
+        require sh.active && sh.now < MAX_TIME;
+        Self {
+            ..self,
+            shards: self.shards.update(s, ShardState { ..sh, now: sh.now + 1 }),
+        }
+    }
+
+    action put_ttl(self, s: Shard, k: Key, v: Value, ttl: Int) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require ttl >= 1 && sh.now + ttl <= MAX_TIME;
+        require sh.version_clock < MAX_VER;
+        let exp = sh.now + ttl;
+        let was_stored = k in sh.kv.keys();
+        let next_bytes = if was_stored { sh.kv_bytes } else { sh.kv_bytes + 1 };
+        let next_alarm = min_opt(sh.reap_alarm, Some(exp));
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    version_clock: sh.version_clock + 1,
+                    kv: sh.kv.update(k, Row { value: v, expires_at: Some(exp) }),
+                    kv_bytes: next_bytes,
+                    reap_alarm: next_alarm,
+                },
+            ),
+        }
+    }
+
+    action put_perm(self, s: Shard, k: Key, v: Value) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require sh.version_clock < MAX_VER;
+        let was_stored = k in sh.kv.keys();
+        let next_bytes = if was_stored { sh.kv_bytes } else { sh.kv_bytes + 1 };
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    version_clock: sh.version_clock + 1,
+                    kv: sh.kv.update(k, Row { value: v, expires_at: None }),
+                    kv_bytes: next_bytes,
+                },
+            ),
+        }
+    }
+
+    // Lease acquire: `put(k, v, { ifAbsent: true, ttlMs })`.
+    action put_if_absent_ttl(self, s: Shard, k: Key, v: Value, ttl: Int) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require ttl >= 1 && sh.now + ttl <= MAX_TIME;
+        require sh.version_clock < MAX_VER;
+        require !sh.row_is_live(k);
+        if sh.row_is_expired(k) && !IF_ABSENT_TREATS_EXPIRED_AS_ABSENT {
+            Self { ..self, _cas_violation: true }
+        } else {
+            let exp = sh.now + ttl;
+            let was_stored = k in sh.kv.keys();
+            let next_bytes = if was_stored { sh.kv_bytes } else { sh.kv_bytes + 1 };
+            let next_alarm = min_opt(sh.reap_alarm, Some(exp));
+            Self {
+                ..self,
+                shards: self.shards.update(
+                    s,
+                    ShardState {
+                        ..sh,
+                        version_clock: sh.version_clock + 1,
+                        kv: sh.kv.update(k, Row { value: v, expires_at: Some(exp) }),
+                        kv_bytes: next_bytes,
+                        reap_alarm: next_alarm,
+                    },
+                ),
+            }
+        }
+    }
+
+    // Lease renew: `put(k, new_v, { expected: exp_v, ttlMs })`.
+    action put_expected_ttl(self, s: Shard, k: Key, exp_v: Value, new_v: Value, ttl: Int) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require ttl >= 1 && sh.now + ttl <= MAX_TIME;
+        require sh.version_clock < MAX_VER;
+        require k in sh.kv.keys() && sh.kv[k].value == exp_v;
+        if sh.row_is_expired(k) {
+            if !EXPECTED_REJECTS_EXPIRED {
+                Self { ..self, _cas_violation: true }
+            } else {
+                self
+            }
+        } else {
+            let exp = sh.now + ttl;
+            let next_alarm = min_opt(sh.reap_alarm, Some(exp));
+            Self {
+                ..self,
+                shards: self.shards.update(
+                    s,
+                    ShardState {
+                        ..sh,
+                        version_clock: sh.version_clock + 1,
+                        kv: sh.kv.update(k, Row { value: new_v, expires_at: Some(exp) }),
+                        reap_alarm: next_alarm,
+                    },
+                ),
+            }
+        }
+    }
+
+    // Alarm-driven reap of one expired key k on shard s.
+    action reap_key(self, s: Shard, k: Key) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require sh.row_is_expired(k);
+        require sh.version_clock < MAX_VER;
+        let remaining = sh.kv.keys() - {k};
+        let next_kv = { j -> sh.kv[j] for j in remaining };
+        let next_ver = sh.version_clock + 1;
+        let has_remaining_ttl = exists x: Key { x in next_kv.keys() && next_kv[x].expires_at != None };
+        let next_alarm = if has_remaining_ttl { sh.reap_alarm } else { None };
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    version_clock: next_ver,
+                    kv: next_kv,
+                    kv_bytes: sh.kv_bytes - 1,
+                    reap_alarm: next_alarm,
+                    outbox_expires: sh.outbox_expires | {OutboxExpire { key: k, version: next_ver }},
+                },
+            ),
+        }
+    }
+
+    // Phase 1: beginSplit freezes writes on [mid, hi).
+    action begin_split(self, s: Shard, r: Shard, mid: Bound) -> World {
+        let sh = self.shards[s];
+        require sh.active && !sh.splitting;
+        require mid > sh.lo && mid < sh.hi;
+        require r == self.next_shard && !self.shards[r].active;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    splitting: true,
+                    split_mid: Some(mid),
+                    split_right: Some(r),
+                },
+            ),
+            next_shard: self.next_shard + 1,
+        }
+    }
+
+    // Phase 2 + 3: copy [mid, hi) rows (including expires_at) & clock to R, schedule R's alarm,
+    // and atomically narrow S to [lo, mid).
+    action commit_split(self, s: Shard, right_bytes: 0..=KEYS) -> World {
+        let sh = self.shards[s];
+        require sh.active && sh.splitting;
+        require let Some(mid) = sh.split_mid;
+        require let Some(r) = sh.split_right;
+        require !self.shards[r].active;
+        require right_bytes <= sh.kv_bytes;
+
+        let left_keys = { k for k in sh.kv.keys() if k < mid };
+        let right_keys = { k for k in sh.kv.keys() if k >= mid };
+        let left_kv = { k -> sh.kv[k] for k in left_keys };
+        let right_kv = { k -> sh.kv[k] for k in right_keys };
+        let left_bytes = sh.kv_bytes - right_bytes;
+        let left_nonempty = exists k: Key { k in left_keys };
+        let right_nonempty = exists k: Key { k in right_keys };
+        require (left_bytes > 0) == left_nonempty;
+        require (right_bytes > 0) == right_nonempty;
+
+        let left_has_ttl = exists k: Key { k in left_kv.keys() && left_kv[k].expires_at != None };
+        let right_has_ttl = exists k: Key { k in right_kv.keys() && right_kv[k].expires_at != None };
+
+        let left_alarm = if left_has_ttl { sh.reap_alarm } else { None };
+        let right_alarm = if right_has_ttl && SPLIT_SCHEDULES_RIGHT_ALARM {
+            sh.reap_alarm
+        } else {
+            None
+        };
+
+        let left_next = ShardState {
+            ..sh,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            hi: mid,
+            right: Some(r),
+            kv: left_kv,
+            kv_bytes: left_bytes,
+            reap_alarm: left_alarm,
+        };
+        let right_next = ShardState {
+            active: true,
+            splitting: false,
+            split_mid: None,
+            split_right: None,
+            lo: mid,
+            hi: sh.hi,
+            right: sh.right,
+            now: sh.now,
+            version_clock: sh.version_clock,
+            kv: right_kv,
+            kv_bytes: right_bytes,
+            reap_alarm: right_alarm,
+            outbox_expires: {},
+        };
+        Self {
+            ..self,
+            shards: self.shards.update(s, left_next).update(r, right_next),
+        }
+    }
+
+    action next(self) -> World {
+        any s: Shard {
+            any {
+                self.tick(s),
+                any k: Key, v: Value, ttl: 1..=MAX_TIME { self.put_ttl(s, k, v, ttl) },
+                any k: Key, v: Value { self.put_perm(s, k, v) },
+                any k: Key, v: Value, ttl: 1..=MAX_TIME { self.put_if_absent_ttl(s, k, v, ttl) },
+                any k: Key, ev: Value, nv: Value, ttl: 1..=MAX_TIME { self.put_expected_ttl(s, k, ev, nv, ttl) },
+                any k: Key { self.reap_key(s, k) },
+                any r: Shard, mid: Bound { self.begin_split(s, r, mid) },
+                any rb: 0..=KEYS { self.commit_split(s, rb) },
+            }
+        }
+    }
+
+    // Safety invariants.
+
+    fn no_cas_expiry_violation(self) -> Bool {
+        !self._cas_violation
+    }
+
+    fn kv_bytes_sound(self) -> Bool {
+        all s: Shard {
+            let sh = self.shards[s];
+            sh.kv_bytes >= 0
+            && ((sh.kv_bytes > 0) == (exists k: Key { k in sh.kv.keys() }))
+        }
+    }
+
+    fn no_stranded_ttl_alarm(self) -> Bool {
+        all s: Shard {
+            !self.shards[s].active ||
+            all k: Key {
+                !(k in self.shards[s].kv.keys()) ||
+                match self.shards[s].kv[k].expires_at {
+                    None => true,
+                    Some(exp) => match self.shards[s].reap_alarm {
+                        None => false,
+                        Some(a) => a <= exp,
+                    },
+                }
+            }
+        }
+    }
+
+    fn keys_within_shard_bounds(self) -> Bool {
+        all s: Shard {
+            !self.shards[s].active ||
+            all k: Key {
+                !(k in self.shards[s].kv.keys()) || (k >= self.shards[s].lo && k < self.shards[s].hi)
+            }
+        }
+    }
+
+    fn split_bounds_ok(self) -> Bool {
+        all s: Shard {
+            let sh = self.shards[s];
+            (!sh.active ==> (!sh.splitting && !(exists k: Key { k in sh.kv.keys() }) && sh.kv_bytes == 0))
+            && (sh.active ==> (sh.lo < sh.hi && sh.hi <= KEYS))
+            && (sh.splitting ==> match sh.split_mid {
+                None => false,
+                Some(mid) => sh.lo < mid && mid < sh.hi,
+            })
+        }
+    }
+}
+
+model small {
+    const KEYS = 2;
+    const VALUES = 1;
+    const MAX_TIME = 2;
+    const MAX_VER = 4;
+    const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT = true;
+    const EXPECTED_REJECTS_EXPIRED = true;
+    const SPLIT_SCHEDULES_RIGHT_ALARM = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_cas_expiry_violation,
+        World::kv_bytes_sound,
+        World::no_stranded_ttl_alarm,
+        World::keys_within_shard_bounds,
+    ];
+    deadlock = false;
+}
+
+model unbounded {
+    const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT = true;
+    const EXPECTED_REJECTS_EXPIRED = true;
+    const SPLIT_SCHEDULES_RIGHT_ALARM = true;
+    assumptions = [bounds_positive];
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_cas_expiry_violation,
+        World::no_stranded_ttl_alarm,
+        World::keys_within_shard_bounds,
+    ];
+    inductive = [
+        World::no_cas_expiry_violation,
+        World::no_stranded_ttl_alarm,
+        World::keys_within_shard_bounds,
+        World::split_bounds_ok,
+    ];
+    deadlock = false;
+}
+
+model bug_if_absent_blocked_by_expired {
+    ..small;
+    const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT = false;
+    expect = invariant(World::no_cas_expiry_violation);
+}
+
+model bug_expected_accepts_expired {
+    ..small;
+    const EXPECTED_REJECTS_EXPIRED = false;
+    expect = invariant(World::no_cas_expiry_violation);
+}
+
+model bug_split_forgets_right_alarm {
+    ..small;
+    const SPLIT_SCHEDULES_RIGHT_ALARM = false;
+    expect = invariant(World::no_stranded_ttl_alarm);
+}

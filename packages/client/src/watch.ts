@@ -1,0 +1,453 @@
+// Split-safe key/prefix subscription stream (`AsyncIterable<WatchEvent>` + `AsyncDisposable`).
+// Implements the FIFO split handoff and monotonic per-key delivery protocol proved in
+// `spec/keystone-watch.spock`.
+
+import {
+  Cursor,
+  LamportVersion,
+  OrderedTerm,
+  ShardId,
+  decodeTuple,
+  nextBytePrefix,
+  type JsonValue,
+  type TupleKey,
+  type WatchEvent,
+  type WatchOp,
+  type WatchServerFrame,
+} from "@keystonedb/shared";
+import type { IsolateRouteCache } from "./route-cache.js";
+
+export interface ShardWatchQuery {
+  readonly prefixHex: string;
+  readonly endHex: string | null;
+  readonly afterVersion?: LamportVersion;
+}
+
+export type OpenShardWatchFn = (shardId: ShardId, query: ShardWatchQuery) => Promise<WebSocket>;
+
+export interface WatchOptions {
+  readonly includeInitial?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface WatchStreamInit {
+  readonly prefix: OrderedTerm;
+  readonly endBound: Cursor | null;
+  readonly cache: IsolateRouteCache;
+  readonly openShardWatch: OpenShardWatchFn;
+  readonly warmRoutes?: () => Promise<void>;
+  readonly initialEntries?: () => Promise<
+    readonly {
+      readonly key: OrderedTerm;
+      readonly value: JsonValue;
+      readonly expiresAtMs?: number;
+    }[]
+  >;
+  readonly signal?: AbortSignal;
+}
+
+function isJsonValue(value: unknown): value is JsonValue {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string"
+  ) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.every(isJsonValue);
+  }
+  if (typeof value === "object") {
+    return Object.values(value).every(isJsonValue);
+  }
+  return false;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isWatchOp(value: unknown): value is WatchOp {
+  return value === "put" || value === "rm" || value === "expire";
+}
+
+function parseWatchServerFrame(raw: unknown): WatchServerFrame | null {
+  let text: string;
+  if (typeof raw === "string") {
+    text = raw;
+  } else if (raw instanceof ArrayBuffer) {
+    text = new TextDecoder().decode(new Uint8Array(raw));
+  } else {
+    return null;
+  }
+  if (text === "pong") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || typeof parsed["type"] !== "string") return null;
+  const shardId = parsed["shardId"];
+  if (typeof shardId !== "string") return null;
+
+  switch (parsed["type"]) {
+    case "ready": {
+      const loHex = parsed["loHex"];
+      const hiHex = parsed["hiHex"];
+      const currentVersion = parsed["currentVersion"];
+      if (
+        typeof loHex === "string" &&
+        (hiHex === null || typeof hiHex === "string") &&
+        typeof currentVersion === "number"
+      ) {
+        return { type: "ready", shardId, loHex, hiHex, currentVersion };
+      }
+      return null;
+    }
+    case "event": {
+      const keyHex = parsed["keyHex"];
+      const op = parsed["op"];
+      const version = parsed["version"];
+      const expiresAtMs = parsed["expiresAtMs"];
+      if (typeof keyHex === "string" && isWatchOp(op) && typeof version === "number") {
+        const rawValue = "value" in parsed ? parsed["value"] : null;
+        const value: JsonValue | null =
+          rawValue === null ? null : isJsonValue(rawValue) ? rawValue : null;
+        return {
+          type: "event",
+          shardId,
+          keyHex,
+          op,
+          version,
+          value,
+          ...(typeof expiresAtMs === "number" ? { expiresAtMs } : {}),
+        };
+      }
+      return null;
+    }
+    case "split": {
+      const splitKeyHex = parsed["splitKeyHex"];
+      const rightShardId = parsed["rightShardId"];
+      const resumeVersion = parsed["resumeVersion"];
+      if (
+        typeof splitKeyHex === "string" &&
+        typeof rightShardId === "string" &&
+        typeof resumeVersion === "number"
+      ) {
+        return { type: "split", shardId, splitKeyHex, rightShardId, resumeVersion };
+      }
+      return null;
+    }
+    case "moved": {
+      const splitKeyHex = parsed["splitKeyHex"];
+      const rightShardId = parsed["rightShardId"];
+      if (typeof splitKeyHex === "string" && typeof rightShardId === "string") {
+        return { type: "moved", shardId, splitKeyHex, rightShardId };
+      }
+      return null;
+    }
+    case "resync_required": {
+      const currentVersion = parsed["currentVersion"];
+      const reason = parsed["reason"];
+      if (
+        typeof currentVersion === "number" &&
+        (reason === "compacted" || reason === "range_changed")
+      ) {
+        return { type: "resync_required", shardId, currentVersion, reason };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+function decodeKeyTerm(term: OrderedTerm): TupleKey {
+  if (term.isEmpty()) return [];
+  return decodeTuple(term.toBytes());
+}
+
+export function resolvePrefixBounds(prefix: TupleKey | OrderedTerm): {
+  readonly prefix: OrderedTerm;
+  readonly endBound: Cursor | null;
+} {
+  const term = prefix instanceof OrderedTerm ? prefix : OrderedTerm.encode(prefix);
+  if (term.isEmpty()) {
+    return { prefix: term, endBound: null };
+  }
+  const endBytes = nextBytePrefix(term.toBytes());
+  return {
+    prefix: term,
+    endBound: endBytes !== null ? Cursor.fromBytes(endBytes) : null,
+  };
+}
+
+export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisposable {
+  private readonly prefixHex: string;
+  private readonly endBound: Cursor | null;
+  private readonly endHex: string | null;
+  private readonly cache: IsolateRouteCache;
+  private readonly openShardWatch: OpenShardWatchFn;
+  private readonly sockets = new Map<ShardId, WebSocket>();
+  private readonly lastDeliveredVersionByKey = new Map<string, number>();
+  private readonly queue: WatchEvent[] = [];
+  private readonly waiters: Array<(result: IteratorResult<WatchEvent>) => void> = [];
+  private closed = false;
+  private readonly abortCleanup: (() => void) | null = null;
+
+  private constructor(init: WatchStreamInit) {
+    this.prefixHex = init.prefix.toHex();
+    this.endBound = init.endBound;
+    this.endHex = init.endBound !== null ? init.endBound.toHex() : null;
+    this.cache = init.cache;
+    this.openShardWatch = init.openShardWatch;
+
+    if (init.signal !== undefined) {
+      if (init.signal.aborted) {
+        this.closed = true;
+      } else {
+        const onAbort = (): void => {
+          this.close();
+        };
+        init.signal.addEventListener("abort", onAbort, { once: true });
+        this.abortCleanup = () => {
+          init.signal?.removeEventListener("abort", onAbort);
+        };
+      }
+    }
+  }
+
+  static async open(init: WatchStreamInit): Promise<KeystoneWatchStream> {
+    const stream = new KeystoneWatchStream(init);
+    if (stream.closed) {
+      return stream;
+    }
+    if (init.warmRoutes !== undefined) {
+      await init.warmRoutes();
+    }
+
+    const shards = stream.overlappingShardsFromCache(init.prefix);
+    await Promise.all(shards.map((shardId) => stream.attachShard(shardId)));
+
+    if (init.initialEntries !== undefined && !stream.closed) {
+      const initial = await init.initialEntries();
+      for (const entry of initial) {
+        const keyHex = entry.key.toHex();
+        if (stream.lastDeliveredVersionByKey.has(keyHex)) {
+          continue;
+        }
+        stream.lastDeliveredVersionByKey.set(keyHex, 0);
+        stream.enqueue({
+          type: "put",
+          key: decodeKeyTerm(entry.key),
+          keyTerm: entry.key,
+          value: entry.value,
+          version: LamportVersion.ZERO,
+          ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
+        });
+      }
+    }
+
+    return stream;
+  }
+
+  private overlappingShardsFromCache(prefixStart: OrderedTerm): ShardId[] {
+    const routes = this.cache.snapshot();
+    if (routes.length === 0) {
+      return [this.cache.lookup(prefixStart).shardId];
+    }
+    const result: ShardId[] = [];
+    for (let i = 0; i < routes.length; i += 1) {
+      const route = routes[i];
+      if (route === undefined) continue;
+      const next = routes[i + 1];
+      const shardHi = next !== undefined ? next.splitKey : null;
+      if (shardHi !== null && shardHi.lte(prefixStart)) {
+        continue;
+      }
+      if (this.endBound !== null && route.splitKey.gte(this.endBound)) {
+        break;
+      }
+      result.push(route.shardId);
+    }
+    if (result.length === 0) {
+      result.push(this.cache.lookup(prefixStart).shardId);
+    }
+    return result;
+  }
+
+  private enqueue(event: WatchEvent): void {
+    if (this.closed) return;
+    const waiter = this.waiters.shift();
+    if (waiter !== undefined) {
+      waiter({ value: event, done: false });
+      return;
+    }
+    this.queue.push(event);
+  }
+
+  private async attachShard(shardId: ShardId, afterVersion?: LamportVersion): Promise<void> {
+    if (this.closed || this.sockets.has(shardId)) return;
+    const ws = await this.openShardWatch(shardId, {
+      prefixHex: this.prefixHex,
+      endHex: this.endHex,
+      ...(afterVersion !== undefined ? { afterVersion } : {}),
+    });
+    if (this.closed) {
+      try {
+        ws.close(1000, "closed");
+      } catch {
+        // Ignore already-closed sockets.
+      }
+      return;
+    }
+    this.sockets.set(shardId, ws);
+
+    ws.addEventListener("message", (event) => {
+      if (this.closed) return;
+      const frame = parseWatchServerFrame(event.data);
+      if (frame === null) return;
+      this.handleFrame(shardId, frame);
+    });
+
+    ws.addEventListener("close", () => {
+      if (this.sockets.get(shardId) === ws) {
+        this.sockets.delete(shardId);
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      if (this.sockets.get(shardId) === ws) {
+        this.sockets.delete(shardId);
+      }
+    });
+
+    // Cloudflare WebSockets returned by stub.fetch() require accept() before messages flow.
+    if ("accept" in ws && typeof ws.accept === "function") {
+      ws.accept();
+    }
+  }
+
+  private handleFrame(shardId: ShardId, frame: WatchServerFrame): void {
+    switch (frame.type) {
+      case "ready":
+        return;
+      case "event": {
+        const prevVer = this.lastDeliveredVersionByKey.get(frame.keyHex);
+        if (prevVer !== undefined && frame.version <= prevVer) {
+          return;
+        }
+        this.lastDeliveredVersionByKey.set(frame.keyHex, frame.version);
+        const keyTerm = OrderedTerm.fromHex(frame.keyHex);
+        const key = decodeKeyTerm(keyTerm);
+        const version = LamportVersion.parse(frame.version);
+        if (frame.op === "put") {
+          this.enqueue({
+            type: "put",
+            key,
+            keyTerm,
+            value: frame.value,
+            version,
+            ...(frame.expiresAtMs !== undefined ? { expiresAtMs: frame.expiresAtMs } : {}),
+          });
+        } else {
+          this.enqueue({
+            type: frame.op,
+            key,
+            keyTerm,
+            value: undefined,
+            version,
+          });
+        }
+        return;
+      }
+      case "split": {
+        const splitKey = OrderedTerm.fromHex(frame.splitKeyHex);
+        const rightShardId = ShardId.parse(frame.rightShardId);
+        const resumeVersion = LamportVersion.parse(frame.resumeVersion);
+        this.cache.learn(splitKey, rightShardId);
+        if (this.endBound === null || splitKey.lt(this.endBound)) {
+          void this.attachShard(rightShardId, resumeVersion);
+        }
+        return;
+      }
+      case "moved": {
+        const splitKey = OrderedTerm.fromHex(frame.splitKeyHex);
+        const rightShardId = ShardId.parse(frame.rightShardId);
+        this.cache.learn(splitKey, rightShardId);
+        const oldWs = this.sockets.get(shardId);
+        this.sockets.delete(shardId);
+        if (oldWs !== undefined) {
+          try {
+            oldWs.close(1000, "moved");
+          } catch {
+            // Ignore already-closed sockets.
+          }
+        }
+        void this.attachShard(rightShardId);
+        return;
+      }
+      case "resync_required": {
+        this.enqueue({
+          type: "resync_required",
+          shardId: ShardId.parse(frame.shardId),
+          currentVersion: LamportVersion.parse(frame.currentVersion),
+          reason: frame.reason,
+        });
+        return;
+      }
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.abortCleanup?.();
+    for (const ws of this.sockets.values()) {
+      try {
+        ws.close(1000, "unsubscribe");
+      } catch {
+        // Ignore already-closed sockets.
+      }
+    }
+    this.sockets.clear();
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift();
+      waiter?.({ value: undefined, done: true });
+    }
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<WatchEvent> {
+    return {
+      next: (): Promise<IteratorResult<WatchEvent>> => {
+        const queued = this.queue.shift();
+        if (queued !== undefined) {
+          return Promise.resolve({ value: queued, done: false });
+        }
+        if (this.closed) {
+          return Promise.resolve({ value: undefined, done: true });
+        }
+        return new Promise((resolve) => {
+          this.waiters.push(resolve);
+        });
+      },
+      return: (): Promise<IteratorResult<WatchEvent>> => {
+        this.close();
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+  }
+}

@@ -1,0 +1,139 @@
+import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { expect, test } from "vitest";
+import { KeystoneShardDO, KeystoneTable, type KeystoneServiceEnv } from "@keystonedb/server";
+
+async function postJson<T>(path: string, body?: unknown): Promise<T> {
+  const response = await SELF.fetch(`https://keystone.test${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  expect(response.status).toBe(200);
+  return (await response.json()) as T;
+}
+
+test("workerd: Per-Key TTL expires lazily, supports lease CAS re-acquire, and reaps via shard DO", async () => {
+  const table = "ttl-workerd-e2e";
+  const futureExpiry = Date.now() + 60_000;
+
+  const created = await postJson<{ swapped: boolean; expiresAtMs?: number }>(
+    `/keystone/${table}/put`,
+    {
+      key: ["lease", "worker-1"],
+      value: { holder: "a" },
+      options: { ifAbsent: true, expiresAtMs: futureExpiry },
+    },
+  );
+  expect(created.swapped).toBe(true);
+  expect(created.expiresAtMs).toBe(futureExpiry);
+
+  const got = await postJson<{ found: boolean; value?: unknown; expiresAtMs?: number }>(
+    `/keystone/${table}/get`,
+    { key: ["lease", "worker-1"] },
+  );
+  expect(got).toEqual({ found: true, value: { holder: "a" }, expiresAtMs: futureExpiry });
+
+  const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(table));
+  await runInDurableObject(rootStub, async (instance, state) => {
+    const shard = instance as KeystoneShardDO;
+    const reaped = await shard.reapExpired(futureExpiry + 10);
+    expect(reaped.reapedCount).toBe(1);
+    expect(reaped.nextDeadlineMs).toBeNull();
+    await state.storage.deleteAlarm();
+  });
+
+  const missing = await postJson<{ found: boolean }>(`/keystone/${table}/get`, {
+    key: ["lease", "worker-1"],
+  });
+  expect(missing).toEqual({ found: false });
+
+  const reacquired = await postJson<{ swapped: boolean }>(`/keystone/${table}/put`, {
+    key: ["lease", "worker-1"],
+    value: { holder: "b" },
+    options: { ifAbsent: true, ttlMs: 30_000 },
+  });
+  expect(reacquired.swapped).toBe(true);
+
+  await runInDurableObject(rootStub, async (_instance, state) => {
+    await state.storage.deleteAlarm();
+  });
+});
+
+test("workerd: Hibernatable WebSocket subscribe() streams put/rm and hands off cleanly across live split", async () => {
+  const table = "watch-workerd-split";
+  const db = new KeystoneTable(env as unknown as KeystoneServiceEnv, table);
+
+  await db.put(["jobs", "a"], { step: 0 });
+  await db.put(["jobs", "b"], { step: 0 });
+  await db.put(["jobs", "m"], { step: 0 });
+  await db.put(["jobs", "y"], { step: 0 });
+  await db.put(["jobs", "z"], { step: 0 });
+
+  using sub = await db.subscribe(["jobs"]);
+  const iter = sub[Symbol.asyncIterator]();
+
+  // 1. Live put on root shard before split
+  await db.put(["jobs", "a"], { step: 1 });
+  const ev1 = await iter.next();
+  expect(ev1.done).toBe(false);
+  expect(ev1.value).toMatchObject({
+    type: "put",
+    key: ["jobs", "a"],
+    value: { step: 1 },
+  });
+
+  // 2. Trigger a real live split on root shard while subscribed
+  const splitRes = await postJson<{ split: boolean; rightShardId: string | null }>(
+    `/keystone/${table}/split`,
+  );
+  expect(splitRes.split).toBe(true);
+  expect(splitRes.rightShardId).not.toBeNull();
+
+  // 3. Write to a key on the NEW right shard AND delete a key on the left shard
+  await db.put(["jobs", "z"], { step: 2, onRight: true });
+  await db.rm(["jobs", "a"]);
+
+  const seen: Array<{ type: string; key: unknown; value: unknown }> = [];
+  for (let i = 0; i < 2; i += 1) {
+    const next = await iter.next();
+    expect(next.done).toBe(false);
+    if (next.value.type !== "resync_required") {
+      seen.push({ type: next.value.type, key: next.value.key, value: next.value.value });
+    }
+  }
+  expect(seen).toContainEqual({
+    type: "put",
+    key: ["jobs", "z"],
+    value: { step: 2, onRight: true },
+  });
+  expect(seen).toContainEqual({
+    type: "rm",
+    key: ["jobs", "a"],
+    value: undefined,
+  });
+
+  // 4. Verify real workerd HTTP WebSocket upgrade route `/keystone/:table/watch` works
+  const wsRes = await SELF.fetch(
+    `https://keystone.test/keystone/${table}/watch?prefix=${encodeURIComponent(JSON.stringify(["jobs"]))}`,
+    { headers: { Upgrade: "websocket" } },
+  );
+  expect(wsRes.status).toBe(101);
+  expect(wsRes.webSocket).not.toBeNull();
+  wsRes.webSocket?.accept();
+  const readyPromise = new Promise<string>((resolve) => {
+    wsRes.webSocket?.addEventListener("message", (ev) => {
+      if (typeof ev.data === "string") resolve(ev.data);
+    });
+  });
+  const readyMsg = JSON.parse(await readyPromise) as { type: string };
+  expect(readyMsg.type).toBe("ready");
+  wsRes.webSocket?.close(1000, "done");
+
+  const shards = await db.listShards();
+  for (const shardId of shards) {
+    const stub = env.KEYSTONE_SHARD.get(env.KEYSTONE_SHARD.idFromString(shardId));
+    await runInDurableObject(stub, async (_inst, state) => {
+      await state.storage.deleteAlarm();
+    });
+  }
+});

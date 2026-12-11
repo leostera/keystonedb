@@ -1,4 +1,4 @@
-import type { PutCondition, RmCondition } from "@keystonedb/client";
+import type { PutOptions, RmOptions } from "@keystonedb/client";
 import {
   Keystone,
   KeystoneRouterDO,
@@ -52,25 +52,39 @@ const tupleItemSchema: v.GenericSchema<unknown, TupleItem> = v.lazy(() =>
 
 const tupleKeySchema: v.GenericSchema<unknown, TupleKey> = v.array(tupleItemSchema);
 
-const putConditionSchema: v.GenericSchema<unknown, PutCondition> = v.union([
-  v.object({ ifAbsent: v.literal(true) }),
-  v.object({ expected: jsonValueSchema }),
-]);
+const positiveFiniteNumberSchema = v.pipe(v.number(), v.finite(), v.gtValue(0));
 
-const rmConditionSchema: v.GenericSchema<unknown, RmCondition> = v.union([
-  v.object({ ifExists: v.literal(true) }),
-  v.object({ expected: jsonValueSchema }),
-]);
+const putOptionsSchema = v.object({
+  ifAbsent: v.optional(v.literal(true)),
+  expected: v.optional(jsonValueSchema),
+  ttlMs: v.optional(positiveFiniteNumberSchema),
+  expiresAtMs: v.optional(positiveFiniteNumberSchema),
+  recordOutbox: v.optional(v.boolean()),
+});
+
+const rmOptionsSchema = v.object({
+  ifExists: v.optional(v.literal(true)),
+  expected: v.optional(jsonValueSchema),
+  recordOutbox: v.optional(v.boolean()),
+});
 
 const putBodySchema = v.object({
   key: tupleKeySchema,
   value: jsonValueSchema,
-  condition: v.optional(putConditionSchema),
+  options: v.optional(putOptionsSchema),
+  condition: v.optional(
+    v.union([v.object({ ifAbsent: v.literal(true) }), v.object({ expected: jsonValueSchema })]),
+  ),
+  ttlMs: v.optional(positiveFiniteNumberSchema),
+  expiresAtMs: v.optional(positiveFiniteNumberSchema),
 });
 
 const rmBodySchema = v.object({
   key: tupleKeySchema,
-  condition: v.optional(rmConditionSchema),
+  options: v.optional(rmOptionsSchema),
+  condition: v.optional(
+    v.union([v.object({ ifExists: v.literal(true) }), v.object({ expected: jsonValueSchema })]),
+  ),
 });
 
 const keyBodySchema = v.object({
@@ -299,12 +313,23 @@ app.post("/keystone/:table/put", async (c) => {
   const parsed = await parseJsonBody(c, putBodySchema);
   if (!parsed.ok) return parsed.res;
 
+  const opts: PutOptions = {
+    ...(parsed.data.condition !== undefined ? parsed.data.condition : {}),
+    ...(parsed.data.ttlMs !== undefined ? { ttlMs: parsed.data.ttlMs } : {}),
+    ...(parsed.data.expiresAtMs !== undefined ? { expiresAtMs: parsed.data.expiresAtMs } : {}),
+    ...(parsed.data.options !== undefined ? parsed.data.options : {}),
+  };
   const handle = openTableHandle(c, c.req.param("table"), j.jurisdiction);
-  const result = await handle.put(parsed.data.key, parsed.data.value, parsed.data.condition);
+  const result = await handle.put(
+    parsed.data.key,
+    parsed.data.value,
+    Object.keys(opts).length > 0 ? opts : undefined,
+  );
   return c.json({
     swapped: result.swapped,
     ...(result.value !== undefined ? { value: result.value } : {}),
     ...(result.previous !== undefined ? { previous: result.previous } : {}),
+    ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
   });
 });
 
@@ -316,7 +341,15 @@ app.post("/keystone/:table/get", async (c) => {
 
   const handle = openTableHandle(c, c.req.param("table"), j.jurisdiction);
   const result = await handle.get(parsed.data.key);
-  return c.json(result.found ? { found: true, value: result.value } : { found: false });
+  return c.json(
+    result.found
+      ? {
+          found: true,
+          value: result.value,
+          ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
+        }
+      : { found: false },
+  );
 });
 
 app.post("/keystone/:table/rm", async (c) => {
@@ -325,11 +358,54 @@ app.post("/keystone/:table/rm", async (c) => {
   const parsed = await parseJsonBody(c, rmBodySchema);
   if (!parsed.ok) return parsed.res;
 
+  const opts: RmOptions = {
+    ...(parsed.data.condition !== undefined ? parsed.data.condition : {}),
+    ...(parsed.data.options !== undefined ? parsed.data.options : {}),
+  };
   const handle = openTableHandle(c, c.req.param("table"), j.jurisdiction);
-  const result = await handle.rm(parsed.data.key, parsed.data.condition);
+  const result = await handle.rm(parsed.data.key, Object.keys(opts).length > 0 ? opts : undefined);
   return c.json({
     deleted: result.deleted,
     ...(result.previous !== undefined ? { previous: result.previous } : {}),
+  });
+});
+
+app.get("/keystone/:table/watch", async (c) => {
+  const j = parseJurisdictionQuery(c);
+  if (!j.ok) return j.res;
+  const upgrade = c.req.header("Upgrade");
+  if (upgrade === undefined || upgrade.toLowerCase() !== "websocket") {
+    return c.json({ error: "Expected Upgrade: websocket" }, 426);
+  }
+  const rawPrefix = c.req.query("prefix");
+  let prefix: TupleKey = [];
+  if (rawPrefix !== undefined && rawPrefix.length > 0) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawPrefix);
+    } catch {
+      return c.json({ error: "Invalid JSON in prefix query parameter" }, 400);
+    }
+    const validated = v.safeParse(tupleKeySchema, parsedJson);
+    if (!validated.success) {
+      return c.json({ error: "Invalid prefix tuple", issues: validated.issues }, 400);
+    }
+    prefix = validated.output;
+  }
+  const shardId = c.req.query("shardId");
+  const rawAfterVersion = c.req.query("afterVersion");
+  let afterVersion: number | undefined;
+  if (rawAfterVersion !== undefined && rawAfterVersion.length > 0) {
+    const parsedNum = Number.parseInt(rawAfterVersion, 10);
+    if (!Number.isSafeInteger(parsedNum) || parsedNum < 0) {
+      return c.json({ error: "Invalid afterVersion query parameter" }, 400);
+    }
+    afterVersion = parsedNum;
+  }
+  const handle = openTableHandle(c, c.req.param("table"), j.jurisdiction);
+  return handle.watchSocket(prefix, {
+    ...(shardId !== undefined && shardId.length > 0 ? { shardId } : {}),
+    ...(afterVersion !== undefined ? { afterVersion } : {}),
   });
 });
 

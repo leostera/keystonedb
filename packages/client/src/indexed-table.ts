@@ -36,7 +36,6 @@ import type {
   PutCondition,
   PutOptions,
   PutResult,
-  RmCondition,
   RmOptions,
   RmResult,
   ScanOptions,
@@ -53,14 +52,9 @@ const DEFAULT_BACKFILL_BATCH_SIZE = 100;
 const TRIGRAM_LENGTH = 3;
 
 export interface KeystoneIndexableTable {
-  put(
-    key: TupleKey | OrderedTerm,
-    value: JsonValue,
-    condition?: PutCondition,
-    options?: PutOptions,
-  ): Promise<PutResult>;
+  put(key: TupleKey | OrderedTerm, value: JsonValue, options?: PutOptions): Promise<PutResult>;
   get(key: TupleKey | OrderedTerm): Promise<GetResult>;
-  rm(key: TupleKey | OrderedTerm, condition?: RmCondition, options?: RmOptions): Promise<RmResult>;
+  rm(key: TupleKey | OrderedTerm, options?: RmOptions): Promise<RmResult>;
   scan(target: TupleKey | ScanCursor, options?: ScanOptions): Promise<ScanResult>;
   count?(prefix: TupleKey): Promise<CountResult>;
   readonly cache?: { size(): number };
@@ -339,8 +333,8 @@ export class KeystoneIndexedTable<
     await table.put(META_KEY, { status: "ready", backfillCursor: null });
   }
 
-  async put(key: TupleKey, value: JsonValue, condition?: PutCondition): Promise<PutResult> {
-    const result = await this.primary.put(key, value, condition, { recordOutbox: true });
+  async put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult> {
+    const result = await this.primary.put(key, value, { ...options, recordOutbox: true });
     if (result.swapped && result.version !== undefined && this.isSingleShardFastPath()) {
       await this.syncDrainSingleShardOrApply(key, result.version, "put", value);
     }
@@ -351,8 +345,8 @@ export class KeystoneIndexedTable<
     return this.primary.get(key);
   }
 
-  async rm(key: TupleKey, condition?: RmCondition): Promise<RmResult> {
-    const result = await this.primary.rm(key, condition, { recordOutbox: true });
+  async rm(key: TupleKey, options?: RmOptions): Promise<RmResult> {
+    const result = await this.primary.rm(key, { ...options, recordOutbox: true });
     if (result.deleted && result.version !== undefined && this.isSingleShardFastPath()) {
       await this.syncDrainSingleShardOrApply(key, result.version, "rm", null);
     }

@@ -37,6 +37,7 @@ import type {
 export interface WireKvEntry {
   readonly key: Uint8Array;
   readonly value: Uint8Array;
+  readonly expiresAtMs?: number | null;
 }
 
 export interface WireSplitIntent {
@@ -85,6 +86,7 @@ export type WirePutResult =
       readonly value: Uint8Array | null;
       readonly previous: Uint8Array | null;
       readonly version?: number;
+      readonly expiresAtMs?: number;
     }
   | {
       readonly ok: false;
@@ -112,7 +114,12 @@ export type WireRmResult =
   | WireOverloadedResult;
 
 export type WireGetResult =
-  | { readonly ok: true; readonly found: true; readonly value: Uint8Array }
+  | {
+      readonly ok: true;
+      readonly found: true;
+      readonly value: Uint8Array;
+      readonly expiresAtMs?: number;
+    }
   | { readonly ok: true; readonly found: false }
   | {
       readonly ok: false;
@@ -204,13 +211,22 @@ export interface WireSplitNotice {
 }
 
 export function toWireKvEntry(entry: KvEntry): WireKvEntry {
-  return { key: entry.key.toBytes(), value: entry.value.toBytes() };
+  return {
+    key: entry.key.toBytes(),
+    value: entry.value.toBytes(),
+    ...(entry.expiresAtMs !== undefined && entry.expiresAtMs !== null
+      ? { expiresAtMs: entry.expiresAtMs }
+      : {}),
+  };
 }
 
 export function fromWireKvEntry(entry: WireKvEntry): KvEntry {
   return {
     key: OrderedTerm.parse(entry.key),
     value: EncodedValue.parse(entry.value),
+    ...(entry.expiresAtMs !== undefined && entry.expiresAtMs !== null
+      ? { expiresAtMs: entry.expiresAtMs }
+      : {}),
   };
 }
 
@@ -295,6 +311,7 @@ export function toWirePutResult(result: ShardPutResult): WirePutResult {
     value: result.value !== null ? result.value.toBytes() : null,
     previous: result.previous !== null ? result.previous.toBytes() : null,
     ...(result.version !== undefined ? { version: result.version } : {}),
+    ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
   };
 }
 
@@ -316,6 +333,7 @@ export function fromWirePutResult(result: WirePutResult): ShardPutResult {
     value: result.value !== null ? EncodedValue.parse(result.value) : null,
     previous: result.previous !== null ? EncodedValue.parse(result.previous) : null,
     ...(result.version !== undefined ? { version: LamportVersion.parse(result.version) } : {}),
+    ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
   };
 }
 
@@ -372,7 +390,12 @@ export function toWireGetResult(result: ShardGetResult): WireGetResult {
     return result;
   }
   if (!result.found) return result;
-  return { ok: true, found: true, value: result.value.toBytes() };
+  return {
+    ok: true,
+    found: true,
+    value: result.value.toBytes(),
+    ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
+  };
 }
 
 export function fromWireGetResult(result: WireGetResult): ShardGetResult {
@@ -388,7 +411,12 @@ export function fromWireGetResult(result: WireGetResult): ShardGetResult {
     return result;
   }
   if (!result.found) return result;
-  return { ok: true, found: true, value: EncodedValue.parse(result.value) };
+  return {
+    ok: true,
+    found: true,
+    value: EncodedValue.parse(result.value),
+    ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
+  };
 }
 
 export function toWireScanPageResult(result: ShardScanPageResult): WireScanPageResult {

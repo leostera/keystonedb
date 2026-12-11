@@ -3,6 +3,8 @@
 
 import {
   Cursor,
+  DEFAULT_TTL_REAP_BATCH_SIZE,
+  DEFAULT_WATCH_LOG_MAX_ROWS,
   KEYSTONE_TRACE,
   KeystoneInvalidScanLimitError,
   KeystoneInvalidSplitPointError,
@@ -33,6 +35,8 @@ import {
   type ShardStatus,
   type SplitCopyPayload,
   type SplitNotice,
+  type WatchLogEntry,
+  type WatchOp,
 } from "@keystonedb/shared";
 import {
   createKeystoneMigrationStorage,
@@ -53,13 +57,39 @@ export interface CorePutOptions {
   readonly retryAfterMs?: number;
   readonly recordOutbox?: boolean;
   readonly maxOutboxRows?: number;
+  readonly expiresAtMs?: number | null;
+  readonly nowMs?: number;
+  readonly watchLogMaxRows?: number;
 }
 
 export interface CoreRmOptions {
   readonly recordOutbox?: boolean;
   readonly maxOutboxRows?: number;
   readonly retryAfterMs?: number;
+  readonly nowMs?: number;
+  readonly watchLogMaxRows?: number;
 }
+
+export interface CoreReapOptions {
+  readonly watchLogMaxRows?: number;
+}
+
+export interface CoreReapResult {
+  readonly reaped: readonly WatchLogEntry[];
+  readonly nextDeadlineMs: number | null;
+  readonly hasMore: boolean;
+}
+
+export type WatchLogReadResult =
+  | {
+      readonly compacted: true;
+      readonly currentVersion: LamportVersion;
+    }
+  | {
+      readonly compacted: false;
+      readonly currentVersion: LamportVersion;
+      readonly events: readonly WatchLogEntry[];
+    };
 
 function toBytes(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) return new Uint8Array(value);
@@ -98,9 +128,20 @@ function toNumber(value: unknown): number {
   throw new TypeError("Expected INTEGER column from SQLite");
 }
 
+function toNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return value;
+  throw new TypeError("Expected INTEGER or NULL column from SQLite");
+}
+
 function toOutboxOp(value: unknown): OutboxOp {
-  if (value === "put" || value === "rm") return value;
+  if (value === "put" || value === "rm" || value === "expire") return value;
   throw new TypeError(`Invalid outbox op in SQLite: ${String(value)}`);
+}
+
+function toWatchOp(value: unknown): WatchOp {
+  if (value === "put" || value === "rm" || value === "expire") return value;
+  throw new TypeError(`Invalid watch op in SQLite: ${String(value)}`);
 }
 
 export class KeystoneShardCore {
@@ -121,12 +162,21 @@ export class KeystoneShardCore {
   private readonly shardId: ShardId;
   private readonly sql: KeystoneSqlStorage;
   private readonly tx: KeystoneTransactionHost;
+  private lastNowMs = 0;
 
   constructor(shardId: ShardId, sql: KeystoneSqlStorage, tx: KeystoneTransactionHost) {
     this.shardId = shardId;
     this.sql = sql;
     this.tx = tx;
     this.initSchema();
+  }
+
+  private effectiveNowMs(nowMs?: number): number {
+    const candidate = nowMs ?? Date.now();
+    if (candidate > this.lastNowMs) {
+      this.lastNowMs = candidate;
+    }
+    return this.lastNowMs;
   }
 
   private initSchema(): void {
@@ -138,9 +188,9 @@ export class KeystoneShardCore {
         `INSERT INTO keystone_meta (
            id, status, lo, hi, right_shard_id, split_mid, split_right_id,
            split_from_id, split_epoch, kv_bytes, table_name, stats_seq,
-           version_clock, outbox_enabled
+           version_clock, outbox_enabled, watch_compacted_through
          )
-         VALUES (1, 'unused', ?, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, 0, 0, 0)`,
+         VALUES (1, 'unused', ?, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, 0, 0, 0, 0)`,
         OrderedTerm.EMPTY.toBytes(),
       );
     }
@@ -176,6 +226,11 @@ export class KeystoneShardCore {
     }
     if (!columns.has("jurisdiction")) {
       this.sql.exec("ALTER TABLE keystone_meta ADD COLUMN jurisdiction TEXT");
+    }
+    if (!columns.has("watch_compacted_through")) {
+      this.sql.exec(
+        "ALTER TABLE keystone_meta ADD COLUMN watch_compacted_through INTEGER NOT NULL DEFAULT 0",
+      );
     }
   }
 
@@ -224,6 +279,217 @@ export class KeystoneShardCore {
   versionClock(): LamportVersion {
     const row = this.sql.exec("SELECT version_clock FROM keystone_meta WHERE id = 1").one();
     return LamportVersion.parse(toNumber(row["version_clock"]));
+  }
+
+  watchCompactedThrough(): LamportVersion {
+    const row = this.sql
+      .exec("SELECT watch_compacted_through FROM keystone_meta WHERE id = 1")
+      .one();
+    return LamportVersion.parse(toNumber(row["watch_compacted_through"]));
+  }
+
+  // Earliest pending TTL expiration timestamp on this shard, or null if no TTL keys exist.
+  nextTtlDeadlineMs(): number | null {
+    const row = this.sql
+      .exec(
+        "SELECT MIN(expires_at_ms) AS next_exp FROM keystone_kv WHERE expires_at_ms IS NOT NULL",
+      )
+      .one();
+    return toNullableNumber(row["next_exp"]);
+  }
+
+  private appendWatchLog(
+    version: LamportVersion,
+    keyBytes: Uint8Array,
+    op: WatchOp,
+    valueBytes: Uint8Array | null,
+    expiresAtMs: number | null,
+    maxRows: number,
+  ): void {
+    const cap = Math.max(1, maxRows);
+    this.sql.exec(
+      "INSERT INTO keystone_watch_log (version, key, op, value, expires_at_ms) VALUES (?, ?, ?, ?, ?)",
+      version,
+      keyBytes,
+      op,
+      valueBytes,
+      expiresAtMs,
+    );
+    const countRow = this.sql.exec("SELECT COUNT(*) AS cnt FROM keystone_watch_log").one();
+    const count = toNumber(countRow["cnt"]);
+    const excess = count - cap;
+    if (excess > 0) {
+      const oldest = this.sql
+        .exec("SELECT version FROM keystone_watch_log ORDER BY version ASC LIMIT ?", excess)
+        .toArray();
+      const lastTrimmed = oldest.at(-1);
+      if (lastTrimmed !== undefined) {
+        const cutoff = toNumber(lastTrimmed["version"]);
+        this.sql.exec("DELETE FROM keystone_watch_log WHERE version <= ?", cutoff);
+        this.sql.exec(
+          "UPDATE keystone_meta SET watch_compacted_through = MAX(watch_compacted_through, ?) WHERE id = 1",
+          cutoff,
+        );
+      }
+    }
+  }
+
+  // Read retained watch events strictly after `afterVersion` matching [prefixStart, prefixEnd).
+  // Returns `{ compacted: true }` when the ring buffer has trimmed past `afterVersion`.
+  readWatchLogSince(
+    afterVersion: LamportVersion,
+    prefixStart: OrderedTerm,
+    prefixEnd: Cursor | null,
+    limit = DEFAULT_WATCH_LOG_MAX_ROWS,
+  ): WatchLogReadResult {
+    const metaRow = this.sql
+      .exec("SELECT version_clock, watch_compacted_through FROM keystone_meta WHERE id = 1")
+      .one();
+    const currentVersion = LamportVersion.parse(toNumber(metaRow["version_clock"]));
+    const compactedThrough = LamportVersion.parse(toNumber(metaRow["watch_compacted_through"]));
+    if (afterVersion < compactedThrough) {
+      return { compacted: true, currentVersion };
+    }
+    const rows =
+      prefixEnd === null
+        ? this.sql
+            .exec(
+              `SELECT version, key, op, value, expires_at_ms
+               FROM keystone_watch_log
+               WHERE version > ? AND key >= ?
+               ORDER BY version ASC
+               LIMIT ?`,
+              afterVersion,
+              prefixStart.toBytes(),
+              limit,
+            )
+            .toArray()
+        : this.sql
+            .exec(
+              `SELECT version, key, op, value, expires_at_ms
+               FROM keystone_watch_log
+               WHERE version > ? AND key >= ? AND key < ?
+               ORDER BY version ASC
+               LIMIT ?`,
+              afterVersion,
+              prefixStart.toBytes(),
+              prefixEnd.toBytes(),
+              limit,
+            )
+            .toArray();
+    const events: WatchLogEntry[] = rows.map((row) => ({
+      version: LamportVersion.parse(toNumber(row["version"])),
+      key: toTerm(row["key"]),
+      op: toWatchOp(row["op"]),
+      value:
+        row["value"] === null || row["value"] === undefined ? null : toEncodedValue(row["value"]),
+      expiresAtMs: toNullableNumber(row["expires_at_ms"]),
+    }));
+    return { compacted: false, currentVersion, events };
+  }
+
+  // Reap up to `limit` expired keys on this shard, respecting split write freezes.
+  // Atomically updates `kv_bytes`, bumps `version_clock`, and writes `op: "expire"`
+  // to both `keystone_outbox` (when enabled) and `keystone_watch_log`.
+  reapExpired(
+    nowMs?: number,
+    limit = DEFAULT_TTL_REAP_BATCH_SIZE,
+    options?: CoreReapOptions,
+  ): CoreReapResult {
+    if (!Number.isSafeInteger(limit) || limit <= 0) {
+      throw new KeystoneInvalidScanLimitError(limit);
+    }
+    const now = this.effectiveNowMs(nowMs);
+    const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
+    const outcome = this.tx.transactionSync((): CoreReapResult => {
+      const meta = this.meta();
+      if (meta.status === "unused") {
+        return { reaped: [], nextDeadlineMs: null, hasMore: false };
+      }
+
+      const fetchLimit = limit + 1;
+      const rows =
+        meta.status === "splitting" && meta.split !== null
+          ? this.sql
+              .exec(
+                `SELECT key, value FROM keystone_kv
+                 WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ? AND key < ?
+                 ORDER BY expires_at_ms ASC, key ASC
+                 LIMIT ?`,
+                now,
+                meta.split.mid.toBytes(),
+                fetchLimit,
+              )
+              .toArray()
+          : this.sql
+              .exec(
+                `SELECT key, value FROM keystone_kv
+                 WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?
+                 ORDER BY expires_at_ms ASC, key ASC
+                 LIMIT ?`,
+                now,
+                fetchLimit,
+              )
+              .toArray();
+
+      const hasMore = rows.length > limit;
+      const batch = hasMore ? rows.slice(0, limit) : rows;
+      if (batch.length === 0) {
+        return { reaped: [], nextDeadlineMs: this.nextTtlDeadlineMs(), hasMore: false };
+      }
+
+      const clockRow = this.sql
+        .exec("SELECT kv_bytes, version_clock, outbox_enabled FROM keystone_meta WHERE id = 1")
+        .one();
+      let kvBytes = toNumber(clockRow["kv_bytes"]);
+      let version = LamportVersion.parse(toNumber(clockRow["version_clock"]));
+      const shouldOutbox = toNumber(clockRow["outbox_enabled"]) !== 0;
+
+      const reaped: WatchLogEntry[] = [];
+      for (const row of batch) {
+        const keyBytes = toBytes(row["key"]);
+        const valueBytes = toBytes(row["value"]);
+        const keyTerm = OrderedTerm.parse(keyBytes);
+        this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
+        kvBytes = Math.max(0, kvBytes - (keyBytes.byteLength + valueBytes.byteLength));
+        version = LamportVersion.next(version);
+        if (shouldOutbox) {
+          this.sql.exec(
+            "INSERT INTO keystone_outbox (key, op, version, value) VALUES (?, 'expire', ?, NULL)",
+            keyBytes,
+            version,
+          );
+        }
+        this.appendWatchLog(version, keyBytes, "expire", null, null, watchCap);
+        reaped.push({
+          version,
+          key: keyTerm,
+          op: "expire",
+          value: null,
+          expiresAtMs: null,
+        });
+      }
+
+      this.sql.exec(
+        "UPDATE keystone_meta SET kv_bytes = ?, version_clock = ? WHERE id = 1",
+        kvBytes,
+        version,
+      );
+      return {
+        reaped,
+        nextDeadlineMs: this.nextTtlDeadlineMs(),
+        hasMore,
+      };
+    });
+
+    for (const entry of outcome.reaped) {
+      KEYSTONE_TRACE.emit("keystone-ttl", "reap_key", {
+        shardId: this.shardId,
+        key: entry.key.toBytes(),
+        version: entry.version,
+      });
+    }
+    return outcome;
   }
 
   outboxEnabled(): boolean {
@@ -485,6 +751,7 @@ export class KeystoneShardCore {
 
   // Unconditional upsert (`expected === undefined`) or CAS (`expected === null`
   // for insert-if-absent, `expected instanceof EncodedValue` for compare-and-swap).
+  // Expired-but-unreaped rows are treated as logically absent for CAS and `previous`.
   put(
     key: OrderedTerm,
     value: EncodedValue,
@@ -493,6 +760,12 @@ export class KeystoneShardCore {
   ): ShardPutResult {
     const keyBytes = key.toBytes();
     const valueBytes = value.toBytes();
+    const now = this.effectiveNowMs(options?.nowMs);
+    const expiresAtMs =
+      options?.expiresAtMs !== undefined && options.expiresAtMs !== null
+        ? options.expiresAtMs
+        : null;
+    const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
     const result = this.tx.transactionSync((): ShardPutResult => {
       const meta = this.meta();
       if (meta.status === "unused") {
@@ -510,9 +783,13 @@ export class KeystoneShardCore {
       }
 
       const existing = this.sql
-        .exec("SELECT key, value FROM keystone_kv WHERE key = ?", keyBytes)
+        .exec("SELECT key, value, expires_at_ms FROM keystone_kv WHERE key = ?", keyBytes)
         .toArray();
-      const previous = existing[0] !== undefined ? toEncodedValue(existing[0]["value"]) : null;
+      const rawRow = existing[0];
+      const rawPrevious = rawRow !== undefined ? toEncodedValue(rawRow["value"]) : null;
+      const rawExpiresAt = rawRow !== undefined ? toNullableNumber(rawRow["expires_at_ms"]) : null;
+      const isLive = rawPrevious !== null && (rawExpiresAt === null || rawExpiresAt > now);
+      const previous = isLive ? rawPrevious : null;
 
       if (expected !== undefined) {
         const matches =
@@ -523,7 +800,7 @@ export class KeystoneShardCore {
       }
 
       const newRowBytes = keyBytes.byteLength + valueBytes.byteLength;
-      const oldRowBytes = previous !== null ? keyBytes.byteLength + previous.byteLength : 0;
+      const oldRowBytes = rawPrevious !== null ? keyBytes.byteLength + rawPrevious.byteLength : 0;
       const deltaBytes = newRowBytes - oldRowBytes;
       const storedKvBytes = this.kvBytes();
 
@@ -562,9 +839,10 @@ export class KeystoneShardCore {
         };
       }
       this.sql.exec(
-        "INSERT OR REPLACE INTO keystone_kv (key, value) VALUES (?, ?)",
+        "INSERT OR REPLACE INTO keystone_kv (key, value, expires_at_ms) VALUES (?, ?, ?)",
         keyBytes,
         valueBytes,
+        expiresAtMs,
       );
       this.sql.exec(
         "UPDATE keystone_meta SET kv_bytes = ?, version_clock = ?, outbox_enabled = ? WHERE id = 1",
@@ -580,12 +858,14 @@ export class KeystoneShardCore {
           valueBytes,
         );
       }
+      this.appendWatchLog(nextVersion, keyBytes, "put", valueBytes, expiresAtMs, watchCap);
       return {
         ok: true,
         swapped: true,
         value,
         previous,
         ...(shouldOutbox ? { version: nextVersion } : {}),
+        ...(expiresAtMs !== null ? { expiresAtMs } : {}),
       };
     });
 
@@ -610,6 +890,8 @@ export class KeystoneShardCore {
 
   rm(key: OrderedTerm, expected?: EncodedValue, options?: CoreRmOptions): ShardRmResult {
     const keyBytes = key.toBytes();
+    const now = this.effectiveNowMs(options?.nowMs);
+    const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
     const result = this.tx.transactionSync((): ShardRmResult => {
       const meta = this.meta();
       if (meta.status === "unused") {
@@ -627,12 +909,18 @@ export class KeystoneShardCore {
       }
 
       const existing = this.sql
-        .exec("SELECT key, value FROM keystone_kv WHERE key = ?", keyBytes)
+        .exec("SELECT key, value, expires_at_ms FROM keystone_kv WHERE key = ?", keyBytes)
         .toArray();
-      if (existing[0] === undefined) {
+      const rawRow = existing[0];
+      if (rawRow === undefined) {
         return { ok: true, deleted: false, previous: null };
       }
-      const previous = toEncodedValue(existing[0]["value"]);
+      const rawExpiresAt = toNullableNumber(rawRow["expires_at_ms"]);
+      if (rawExpiresAt !== null && rawExpiresAt <= now) {
+        // Logically absent: CAS and unconditional rm both see an expired row as missing.
+        return { ok: true, deleted: false, previous: null };
+      }
+      const previous = toEncodedValue(rawRow["value"]);
       if (expected !== undefined && !previous.equals(expected)) {
         return { ok: true, deleted: false, previous };
       }
@@ -672,6 +960,7 @@ export class KeystoneShardCore {
           nextVersion,
         );
       }
+      this.appendWatchLog(nextVersion, keyBytes, "rm", null, null, watchCap);
       return {
         ok: true,
         deleted: true,
@@ -697,7 +986,7 @@ export class KeystoneShardCore {
     return result;
   }
 
-  get(key: OrderedTerm): ShardGetResult {
+  get(key: OrderedTerm, nowMs?: number): ShardGetResult {
     const meta = this.meta();
     if (meta.status === "unused") {
       throw new KeystoneUninitializedShardError(this.shardId, "get");
@@ -708,13 +997,24 @@ export class KeystoneShardCore {
     const moved = this.movedIfPastHi(key, meta);
     if (moved !== null) return moved;
 
+    const now = this.effectiveNowMs(nowMs);
     const rows = this.sql
-      .exec("SELECT key, value FROM keystone_kv WHERE key = ?", key.toBytes())
+      .exec("SELECT key, value, expires_at_ms FROM keystone_kv WHERE key = ?", key.toBytes())
       .toArray();
-    if (rows[0] === undefined) {
+    const row = rows[0];
+    if (row === undefined) {
       return { ok: true, found: false };
     }
-    return { ok: true, found: true, value: toEncodedValue(rows[0]["value"]) };
+    const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+    if (expiresAtMs !== null && expiresAtMs <= now) {
+      return { ok: true, found: false };
+    }
+    return {
+      ok: true,
+      found: true,
+      value: toEncodedValue(row["value"]),
+      ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+    };
   }
 
   scanPage(
@@ -723,6 +1023,7 @@ export class KeystoneShardCore {
     limit: number,
     direction: ScanDirection = "asc",
     traceScanId?: number,
+    nowMs?: number,
   ): ShardScanPageResult {
     if (!Number.isSafeInteger(limit) || limit <= 0) {
       throw new KeystoneInvalidScanLimitError(limit);
@@ -731,8 +1032,9 @@ export class KeystoneShardCore {
     if (meta.status === "unused") {
       throw new KeystoneUninitializedShardError(this.shardId, "scan");
     }
+    const now = this.effectiveNowMs(nowMs);
     if (direction === "desc") {
-      return this.scanPageDesc(meta, cursor, endBound, limit, traceScanId);
+      return this.scanPageDesc(meta, cursor, endBound, limit, traceScanId, now);
     }
     if (cursor.lt(meta.lo)) {
       throw new KeystoneKeyOutOfRangeError(this.shardId);
@@ -753,24 +1055,34 @@ export class KeystoneShardCore {
       endBound === null
         ? this.sql
             .exec(
-              "SELECT key, value FROM keystone_kv WHERE key >= ? ORDER BY key ASC LIMIT ?",
+              `SELECT key, value, expires_at_ms FROM keystone_kv
+               WHERE key >= ? AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+               ORDER BY key ASC LIMIT ?`,
               cursor.toBytes(),
+              now,
               limit,
             )
             .toArray()
         : this.sql
             .exec(
-              "SELECT key, value FROM keystone_kv WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?",
+              `SELECT key, value, expires_at_ms FROM keystone_kv
+               WHERE key >= ? AND key < ? AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+               ORDER BY key ASC LIMIT ?`,
               cursor.toBytes(),
               endBound.toBytes(),
+              now,
               limit,
             )
             .toArray();
 
-    const entries: KvEntry[] = rows.map((row) => ({
-      key: toTerm(row["key"]),
-      value: toEncodedValue(row["value"]),
-    }));
+    const entries: KvEntry[] = rows.map((row) => {
+      const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+      return {
+        key: toTerm(row["key"]),
+        value: toEncodedValue(row["value"]),
+        ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+      };
+    });
 
     const last = entries.at(-1);
     if (entries.length === limit && last !== undefined) {
@@ -829,7 +1141,9 @@ export class KeystoneShardCore {
     endBound: Cursor | null,
     limit: number,
     traceScanId?: number,
+    nowMs?: number,
   ): ShardScanPageResult {
+    const now = this.effectiveNowMs(nowMs);
     const moved = this.movedIfPastHiDesc(endBound, meta);
     if (moved !== null) {
       if (traceScanId !== undefined) {
@@ -861,24 +1175,34 @@ export class KeystoneShardCore {
       endBound === null
         ? this.sql
             .exec(
-              "SELECT key, value FROM keystone_kv WHERE key >= ? ORDER BY key DESC LIMIT ?",
+              `SELECT key, value, expires_at_ms FROM keystone_kv
+               WHERE key >= ? AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+               ORDER BY key DESC LIMIT ?`,
               startBound.toBytes(),
+              now,
               limit,
             )
             .toArray()
         : this.sql
             .exec(
-              "SELECT key, value FROM keystone_kv WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?",
+              `SELECT key, value, expires_at_ms FROM keystone_kv
+               WHERE key >= ? AND key < ? AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+               ORDER BY key DESC LIMIT ?`,
               startBound.toBytes(),
               endBound.toBytes(),
+              now,
               limit,
             )
             .toArray();
 
-    const entries: KvEntry[] = rows.map((row) => ({
-      key: toTerm(row["key"]),
-      value: toEncodedValue(row["value"]),
-    }));
+    const entries: KvEntry[] = rows.map((row) => {
+      const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+      return {
+        key: toTerm(row["key"]),
+        value: toEncodedValue(row["value"]),
+        ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+      };
+    });
 
     const last = entries.at(-1);
     if (entries.length === limit && last !== undefined) {
@@ -948,11 +1272,13 @@ export class KeystoneShardCore {
     cursor: Cursor,
     endBound: Cursor | null,
     traceCountId?: number,
+    nowMs?: number,
   ): ShardCountRangeResult {
     const meta = this.meta();
     if (meta.status === "unused") {
       throw new KeystoneUninitializedShardError(this.shardId, "count");
     }
+    const now = this.effectiveNowMs(nowMs);
 
     if (meta.hi !== null && cursor.gte(meta.hi)) {
       if (meta.rightShardId === null) {
@@ -986,13 +1312,20 @@ export class KeystoneShardCore {
       effectiveEnd !== null
         ? this.sql
             .exec(
-              "SELECT COUNT(*) AS cnt FROM keystone_kv WHERE key >= ? AND key < ?",
+              `SELECT COUNT(*) AS cnt FROM keystone_kv
+               WHERE key >= ? AND key < ? AND (expires_at_ms IS NULL OR expires_at_ms > ?)`,
               cursor.toBytes(),
               effectiveEnd.toBytes(),
+              now,
             )
             .one()
         : this.sql
-            .exec("SELECT COUNT(*) AS cnt FROM keystone_kv WHERE key >= ?", cursor.toBytes())
+            .exec(
+              `SELECT COUNT(*) AS cnt FROM keystone_kv
+               WHERE key >= ? AND (expires_at_ms IS NULL OR expires_at_ms > ?)`,
+              cursor.toBytes(),
+              now,
+            )
             .one();
     const count = toNumber(row["cnt"]);
 
@@ -1023,6 +1356,24 @@ export class KeystoneShardCore {
       nextShardId: meta.rightShardId,
       shardHi: meta.hi,
     };
+  }
+
+  // Read all physically stored rows with key >= minKey (including expires_at_ms) for split recovery.
+  rawEntriesFrom(minKey: OrderedTerm): readonly KvEntry[] {
+    const rows = this.sql
+      .exec(
+        "SELECT key, value, expires_at_ms FROM keystone_kv WHERE key >= ? ORDER BY key ASC",
+        minKey.toBytes(),
+      )
+      .toArray();
+    return rows.map((row) => {
+      const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+      return {
+        key: toTerm(row["key"]),
+        value: toEncodedValue(row["value"]),
+        ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+      };
+    });
   }
 
   // Pick the row-count median key strictly inside (lo, hi), or null if < 2 keys.
@@ -1123,12 +1474,19 @@ export class KeystoneShardCore {
       );
 
       const rightRows = this.sql
-        .exec("SELECT key, value FROM keystone_kv WHERE key >= ? ORDER BY key ASC", midBytes)
+        .exec(
+          "SELECT key, value, expires_at_ms FROM keystone_kv WHERE key >= ? ORDER BY key ASC",
+          midBytes,
+        )
         .toArray();
-      const entries: KvEntry[] = rightRows.map((row) => ({
-        key: toTerm(row["key"]),
-        value: toEncodedValue(row["value"]),
-      }));
+      const entries: KvEntry[] = rightRows.map((row) => {
+        const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+        return {
+          key: toTerm(row["key"]),
+          value: toEncodedValue(row["value"]),
+          ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+        };
+      });
 
       const rightOutboxRows = this.sql
         .exec(
@@ -1194,11 +1552,14 @@ export class KeystoneShardCore {
       for (const entry of payload.entries) {
         const keyBytes = entry.key.toBytes();
         const valueBytes = entry.value.toBytes();
+        const expiresAtMs =
+          entry.expiresAtMs !== undefined && entry.expiresAtMs !== null ? entry.expiresAtMs : null;
         totalBytes += keyBytes.byteLength + valueBytes.byteLength;
         this.sql.exec(
-          "INSERT OR REPLACE INTO keystone_kv (key, value) VALUES (?, ?)",
+          "INSERT OR REPLACE INTO keystone_kv (key, value, expires_at_ms) VALUES (?, ?, ?)",
           keyBytes,
           valueBytes,
+          expiresAtMs,
         );
       }
 
@@ -1217,13 +1578,14 @@ export class KeystoneShardCore {
       const outboxEnabled =
         payload.outboxEnabled === true ||
         (payload.outbox !== undefined && payload.outbox.length > 0);
+      const splitClock = payload.versionClock ?? 0;
       this.sql.exec(
         `UPDATE keystone_meta
          SET status = 'active', lo = ?, hi = ?, right_shard_id = ?,
              split_mid = NULL, split_right_id = NULL, split_from_id = NULL,
              split_epoch = 0, stats_seq = 0, kv_bytes = ?, table_name = COALESCE(?, table_name),
              jurisdiction = ?,
-             version_clock = ?, outbox_enabled = ?
+             version_clock = ?, outbox_enabled = ?, watch_compacted_through = ?
          WHERE id = 1`,
         payload.lo.toBytes(),
         payload.hi !== null ? payload.hi.toBytes() : null,
@@ -1231,8 +1593,9 @@ export class KeystoneShardCore {
         totalBytes,
         table ?? null,
         incomingJurisdiction,
-        payload.versionClock ?? 0,
+        splitClock,
         outboxEnabled ? 1 : 0,
+        splitClock,
       );
       return { applied: true, matches: true };
     });
@@ -1285,10 +1648,13 @@ export class KeystoneShardCore {
         const splitMidBytes = splitMid.toBytes();
         this.sql.exec("DELETE FROM keystone_kv WHERE key < ?", splitMidBytes);
         this.sql.exec("DELETE FROM keystone_outbox WHERE key < ?", splitMidBytes);
+        this.sql.exec("DELETE FROM keystone_watch_log");
         this.sql.exec(
           `UPDATE keystone_meta
            SET status = 'active', lo = ?, split_mid = NULL, split_right_id = NULL,
-               split_from_id = NULL, split_epoch = 0, stats_seq = 0, table_name = COALESCE(?, table_name)
+               split_from_id = NULL, split_epoch = 0, stats_seq = 0,
+               watch_compacted_through = version_clock,
+               table_name = COALESCE(?, table_name)
            WHERE id = 1`,
           splitMidBytes,
           table ?? null,
@@ -1356,7 +1722,7 @@ export class KeystoneShardCore {
         rightShardId,
       );
       this.recomputeKvBytes();
-      return { splitKey: mid, rightShardId };
+      return { splitKey: mid, rightShardId, splitVersion: this.versionClock() };
     });
 
     if (notice !== null) {

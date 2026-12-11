@@ -92,6 +92,34 @@ export const keystoneShardMigrations: DurableMigrations = [
     up: "ALTER TABLE keystone_meta ADD COLUMN jurisdiction TEXT;",
     down: "ALTER TABLE keystone_meta DROP COLUMN jurisdiction;",
   },
+  {
+    name: "keystone_shard_0006_kv_expires_at",
+    up: "ALTER TABLE keystone_kv ADD COLUMN expires_at_ms INTEGER;",
+    down: "ALTER TABLE keystone_kv DROP COLUMN expires_at_ms;",
+  },
+  {
+    name: "keystone_shard_0007_kv_expires_idx",
+    up: "CREATE INDEX IF NOT EXISTS idx_keystone_kv_expires_at ON keystone_kv (expires_at_ms) WHERE expires_at_ms IS NOT NULL;",
+    down: "DROP INDEX IF EXISTS idx_keystone_kv_expires_at;",
+  },
+  {
+    name: "keystone_shard_0008_watch_log",
+    up: `
+      CREATE TABLE IF NOT EXISTS keystone_watch_log (
+        version INTEGER PRIMARY KEY,
+        key BLOB NOT NULL,
+        op TEXT NOT NULL,
+        value BLOB,
+        expires_at_ms INTEGER
+      ) WITHOUT ROWID;
+    `,
+    down: "DROP TABLE IF EXISTS keystone_watch_log;",
+  },
+  {
+    name: "keystone_shard_0009_watch_compacted",
+    up: "ALTER TABLE keystone_meta ADD COLUMN watch_compacted_through INTEGER NOT NULL DEFAULT 0;",
+    down: "ALTER TABLE keystone_meta DROP COLUMN watch_compacted_through;",
+  },
 ];
 
 // Ordered SQLite migrations for KeystoneRouterDO.

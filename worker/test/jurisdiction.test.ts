@@ -33,7 +33,7 @@ it("persists jurisdiction in workerd SQLite across initRoot and split copy, reje
   const childStub = env.KEYSTONE_SHARD.get(env.KEYSTONE_SHARD.newUniqueId());
   await runInDurableObject(childStub, async (instance) => {
     const child = instance as KeystoneShardDO;
-    const res = child.applySplitCopy(
+    const res = await child.applySplitCopy(
       {
         lo: encodeTuple(["repo", "m"]),
         hi: null,

@@ -189,6 +189,10 @@ export class Cursor {
     return Cursor.fromBytes(base64ToBytes(encoded));
   }
 
+  static fromHex(hex: string): Cursor {
+    return Cursor.fromBytes(hexToBytes(hex));
+  }
+
   get byteLength(): number {
     return this.#bytes.length;
   }
@@ -199,6 +203,10 @@ export class Cursor {
 
   toBytes(): Uint8Array {
     return new Uint8Array(this.#bytes);
+  }
+
+  toHex(): string {
+    return bytesToHex(this.#bytes);
   }
 
   toBase64(): string {

@@ -3,16 +3,18 @@
 import {
   DEFAULT_MAX_ISOLATE_TABLE_CACHES,
   KeystoneClient,
+  KeystoneWatchStream,
+  resolvePrefixBounds,
   TableRouteCacheRegistry,
   type CountResult,
   type KeystoneClientOptions,
   type GetResult,
-  type PutCondition,
   type PutOptions,
   type PutResult,
-  type RmCondition,
   type RmOptions,
   type RmResult,
+  type ShardWatchQuery,
+  type WatchOptions,
 } from "@keystonedb/client";
 import {
   fromWireRouterTableStats,
@@ -133,8 +135,17 @@ export class KeystoneTable extends RpcTarget {
       getShard: (shardId) => {
         const stub = shardNs.get(shardNs.idFromString(shardId));
         return {
-          put: (key, value, expected, issuedAt, recordOutbox) =>
-            stub.put(key, value, expected, tableName, issuedAt, recordOutbox, jurisdiction),
+          put: (key, value, expected, issuedAt, recordOutbox, expiresAtMs) =>
+            stub.put(
+              key,
+              value,
+              expected,
+              tableName,
+              issuedAt,
+              recordOutbox,
+              jurisdiction,
+              expiresAtMs,
+            ),
           get: (key, issuedAt) => stub.get(key, issuedAt, tableName, jurisdiction),
           rm: (key, expected, issuedAt, recordOutbox) =>
             stub.rm(key, tableName, issuedAt, expected, recordOutbox, jurisdiction),
@@ -151,6 +162,29 @@ export class KeystoneTable extends RpcTarget {
             ),
           countRange: (cursor, endBound, issuedAt, traceCountId) =>
             stub.countRange(cursor, endBound, issuedAt, tableName, traceCountId, jurisdiction),
+          openWatch: async (query: ShardWatchQuery): Promise<WebSocket> => {
+            const url = new URL("https://keystone-shard.internal/watch");
+            url.searchParams.set("table", tableName);
+            if (jurisdiction !== null) {
+              url.searchParams.set("jurisdiction", jurisdiction);
+            }
+            if (query.prefixHex.length > 0) {
+              url.searchParams.set("prefixHex", query.prefixHex);
+            }
+            if (query.endHex !== null) {
+              url.searchParams.set("endHex", query.endHex);
+            }
+            if (query.afterVersion !== undefined) {
+              url.searchParams.set("afterVersion", String(query.afterVersion));
+            }
+            const response = await stub.fetch(url.toString(), {
+              headers: { Upgrade: "websocket" },
+            });
+            if (response.webSocket === null) {
+              throw new Error(`Shard ${shardId} did not upgrade watch connection to WebSocket`);
+            }
+            return response.webSocket;
+          },
         };
       },
       ...(routerNs !== undefined
@@ -169,21 +203,53 @@ export class KeystoneTable extends RpcTarget {
     this.table = tableName;
     this.jurisdiction = jurisdiction;
   }
-  put(
-    key: TupleKey,
-    value: JsonValue,
-    condition?: PutCondition,
-    options?: PutOptions,
-  ): Promise<PutResult> {
-    return this.client.put(key, value, condition, options);
+  put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult> {
+    return this.client.put(key, value, options);
   }
 
   get(key: TupleKey): Promise<GetResult> {
     return this.client.get(key);
   }
 
-  rm(key: TupleKey, condition?: RmCondition, options?: RmOptions): Promise<RmResult> {
-    return this.client.rm(key, condition, options);
+  rm(key: TupleKey, options?: RmOptions): Promise<RmResult> {
+    return this.client.rm(key, options);
+  }
+
+  subscribe(prefix: TupleKey, options?: WatchOptions): Promise<KeystoneWatchStream> {
+    return this.client.subscribe(prefix, options);
+  }
+
+  // Upgrade an incoming HTTP WebSocket request directly to the owning shard's hibernatable /watch endpoint.
+  async watchSocket(
+    prefix: TupleKey,
+    options?: {
+      readonly shardId?: ShardId | string;
+      readonly afterVersion?: number;
+    },
+  ): Promise<Response> {
+    await this.client.warmFromRouter();
+    const bounds = resolvePrefixBounds(prefix);
+    const targetShardId =
+      options?.shardId !== undefined
+        ? ShardId.parse(options.shardId)
+        : this.client.cache.lookup(bounds.prefix).shardId;
+    const url = new URL("https://keystone-shard.internal/watch");
+    url.searchParams.set("table", this.table);
+    if (this.jurisdiction !== null) {
+      url.searchParams.set("jurisdiction", this.jurisdiction);
+    }
+    if (!bounds.prefix.isEmpty()) {
+      url.searchParams.set("prefixHex", bounds.prefix.toHex());
+    }
+    if (bounds.endBound !== null) {
+      url.searchParams.set("endHex", bounds.endBound.toHex());
+    }
+    if (options?.afterVersion !== undefined) {
+      url.searchParams.set("afterVersion", String(options.afterVersion));
+    }
+    return this.shardNs
+      .get(this.shardNs.idFromString(targetShardId))
+      .fetch(url.toString(), { headers: { Upgrade: "websocket" } });
   }
 
   // Return all known shard IDs for this table (union of KeystoneRouterDO + isolate cache).
