@@ -903,12 +903,20 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   }
 
   private async ensureTtlReapScheduled(deadlineMs: number): Promise<void> {
-    if (this.scheduledTtlDeadlineMs !== null && this.scheduledTtlDeadlineMs <= deadlineMs) {
+    if (this.scheduledTtlDeadlineMs === null) {
+      // Cold / post-hibernation wake: check SQLite's earliest pending deadline via the
+      // partial expires_at_ms index so a longer-TTL write never pushes back an earlier alarm.
+      const earliest = this.core.nextTtlDeadlineMs();
+      const effectiveDeadline = earliest !== null ? Math.min(earliest, deadlineMs) : deadlineMs;
+      this.scheduledTtlDeadlineMs = effectiveDeadline;
+      await this.alarms.reapTtl(Math.max(Date.now(), effectiveDeadline));
       return;
     }
-    const target = Math.max(Date.now(), deadlineMs);
+    if (this.scheduledTtlDeadlineMs <= deadlineMs) {
+      return;
+    }
     this.scheduledTtlDeadlineMs = deadlineMs;
-    await this.alarms.reapTtl(target);
+    await this.alarms.reapTtl(Math.max(Date.now(), deadlineMs));
   }
 
   private async syncTtlReapAlarm(): Promise<void> {
@@ -981,12 +989,35 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const endHex = endHexParam !== null && endHexParam.length > 0 ? endHexParam : null;
     const afterVersionParam = url.searchParams.get("afterVersion");
 
+    let prefixStart: OrderedTerm;
+    let prefixEnd: Cursor | null;
+    let parsedAfterVersion: LamportVersion | null = null;
+    try {
+      prefixStart = prefixHex.length > 0 ? OrderedTerm.fromHex(prefixHex) : OrderedTerm.EMPTY;
+      prefixEnd = endHex !== null ? Cursor.fromHex(endHex) : null;
+      if (prefixEnd !== null && !prefixStart.lt(prefixEnd)) {
+        return new Response("Invalid watch range: endHex must be greater than prefixHex", {
+          status: 400,
+        });
+      }
+      if (afterVersionParam !== null && afterVersionParam.length > 0) {
+        if (!/^\d+$/.test(afterVersionParam)) {
+          return new Response("Invalid afterVersion", { status: 400 });
+        }
+        const parsedAfter = Number.parseInt(afterVersionParam, 10);
+        if (!Number.isSafeInteger(parsedAfter) || parsedAfter < 0) {
+          return new Response("Invalid afterVersion", { status: 400 });
+        }
+        parsedAfterVersion = LamportVersion.parse(parsedAfter);
+      }
+    } catch {
+      return new Response("Invalid watch hex bounds", { status: 400 });
+    }
+
     this.ensureRootIfUnused(table, jurisdiction);
     if (this.core.isUnsettledSnapshot() || this.core.meta().status === "unused") {
       return new Response("Shard not ready", { status: 503 });
     }
-    const prefixStart = prefixHex.length > 0 ? OrderedTerm.fromHex(prefixHex) : OrderedTerm.EMPTY;
-    const prefixEnd = endHex !== null ? Cursor.fromHex(endHex) : null;
 
     const pair = new WebSocketPair();
     const clientSocket = pair[0];
@@ -1008,61 +1039,58 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
 
     let lastVersion = this.core.versionClock();
-    if (afterVersionParam !== null && afterVersionParam.length > 0) {
-      const parsedAfter = Number.parseInt(afterVersionParam, 10);
-      if (Number.isSafeInteger(parsedAfter) && parsedAfter >= 0) {
-        const replay = this.core.readWatchLogSince(
-          LamportVersion.parse(parsedAfter),
-          prefixStart,
-          prefixEnd,
-          this.config.watchLogMaxRows,
-        );
-        if (replay.compacted) {
-          this.watchHub.register(serverSocket, {
-            prefixHex,
-            endHex,
-            lastVersion: replay.currentVersion,
-          });
-          this.watchHub.sendFrame(serverSocket, {
-            type: "resync_required",
-            shardId,
-            currentVersion: replay.currentVersion,
-            reason: "compacted",
-          });
-          return new Response(null, { status: 101, webSocket: clientSocket });
-        }
-        this.watchHub.sendFrame(serverSocket, {
-          type: "ready",
-          shardId,
-          loHex: meta.lo.toHex(),
-          hiHex: meta.hi !== null ? meta.hi.toHex() : null,
-          rightShardId: meta.rightShardId,
-          currentVersion: replay.currentVersion,
-        });
-        // Clamp lastVersion to replay.currentVersion so a stale/ahead afterVersion can
-        // never cause this shard to drop future live events.
-        lastVersion = LamportVersion.parse(Math.min(parsedAfter, replay.currentVersion));
-        for (const ev of replay.events) {
-          this.watchHub.sendFrame(serverSocket, {
-            type: "event",
-            shardId,
-            keyHex: ev.key.toHex(),
-            op: ev.op,
-            version: ev.version,
-            value: ev.value !== null ? ev.value.decode() : null,
-            ...(ev.expiresAtMs !== null ? { expiresAtMs: ev.expiresAtMs } : {}),
-          });
-          if (ev.version > lastVersion) {
-            lastVersion = ev.version;
-          }
-        }
+    if (parsedAfterVersion !== null) {
+      const replay = this.core.readWatchLogSince(
+        parsedAfterVersion,
+        prefixStart,
+        prefixEnd,
+        this.config.watchLogMaxRows,
+      );
+      if (replay.compacted) {
         this.watchHub.register(serverSocket, {
           prefixHex,
           endHex,
-          lastVersion,
+          lastVersion: replay.currentVersion,
+        });
+        this.watchHub.sendFrame(serverSocket, {
+          type: "resync_required",
+          shardId,
+          currentVersion: replay.currentVersion,
+          reason: "compacted",
         });
         return new Response(null, { status: 101, webSocket: clientSocket });
       }
+      this.watchHub.sendFrame(serverSocket, {
+        type: "ready",
+        shardId,
+        loHex: meta.lo.toHex(),
+        hiHex: meta.hi !== null ? meta.hi.toHex() : null,
+        rightShardId: meta.rightShardId,
+        currentVersion: replay.currentVersion,
+      });
+      // Clamp lastVersion to replay.currentVersion so a stale/ahead afterVersion can
+      // never cause this shard to drop future live events.
+      lastVersion = LamportVersion.parse(Math.min(parsedAfterVersion, replay.currentVersion));
+      for (const ev of replay.events) {
+        this.watchHub.sendFrame(serverSocket, {
+          type: "event",
+          shardId,
+          keyHex: ev.key.toHex(),
+          op: ev.op,
+          version: ev.version,
+          value: ev.value !== null ? ev.value.decode() : null,
+          ...(ev.expiresAtMs !== null ? { expiresAtMs: ev.expiresAtMs } : {}),
+        });
+        if (ev.version > lastVersion) {
+          lastVersion = ev.version;
+        }
+      }
+      this.watchHub.register(serverSocket, {
+        prefixHex,
+        endHex,
+        lastVersion,
+      });
+      return new Response(null, { status: 101, webSocket: clientSocket });
     }
 
     this.watchHub.register(serverSocket, {

@@ -48,7 +48,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -b tsconfig.json",
+    "build": "tsc -b tsconfig.json && node -e \"import('node:fs').then((fs) => fs.chmodSync('dist/bin.js', 0o755))\"",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "bun test"
   },

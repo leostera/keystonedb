@@ -6,6 +6,7 @@ import {
   KeystoneWatchStream,
   resolvePrefixBounds,
   TableRouteCacheRegistry,
+  toRpcWatchEvent,
   type CountResult,
   type KeystoneClientOptions,
   type GetResult,
@@ -13,6 +14,8 @@ import {
   type PutResult,
   type RmOptions,
   type RmResult,
+  type RpcWatchEvent,
+  type RpcWatchNextResult,
   type ShardWatchQuery,
   type WatchOptions,
 } from "@keystonedb/client";
@@ -91,6 +94,59 @@ export { DEFAULT_MAX_ISOLATE_TABLE_CACHES, TableRouteCacheRegistry };
 
 // Per-isolate route cache shared across requests and consumer Workers calling this KEYSTONE service.
 export const ISOLATE_CACHES = new TableRouteCacheRegistry();
+
+export type RpcWatchOptions = Pick<WatchOptions, "includeInitial" | "maxShards">;
+
+// Workers RPC-safe watch subscription handle returned by `env.KEYSTONE.open(table).subscribe(...)`.
+// Extends `RpcTarget` so it crosses Service Bindings cleanly, yields structured-cloneable
+// `RpcWatchEvent` payloads via `next()`, and closes all shard WebSockets on `Symbol.dispose`.
+export class KeystoneWatchHandle
+  extends RpcTarget
+  implements AsyncIterable<RpcWatchEvent>, AsyncDisposable
+{
+  private readonly stream: KeystoneWatchStream;
+
+  constructor(stream: KeystoneWatchStream) {
+    super();
+    this.stream = stream;
+  }
+
+  async next(): Promise<RpcWatchNextResult> {
+    const res = await this.stream.next();
+    if (res.done) {
+      return { done: true, value: undefined };
+    }
+    return { done: false, value: toRpcWatchEvent(res.value) };
+  }
+
+  close(): void {
+    this.stream.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.stream.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.stream.close();
+  }
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<RpcWatchEvent> {
+    return {
+      next: async (): Promise<IteratorResult<RpcWatchEvent>> => {
+        const res = await this.next();
+        return res.done ? { value: undefined, done: true } : { value: res.value, done: false };
+      },
+      return: (): Promise<IteratorResult<RpcWatchEvent>> => {
+        this.close();
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+  }
+}
 
 // Structured-cloneable RPC handle returned by `env.KEYSTONE.open(table)`.
 export class KeystoneTable extends RpcTarget {
@@ -215,8 +271,9 @@ export class KeystoneTable extends RpcTarget {
     return this.client.rm(key, options);
   }
 
-  subscribe(prefix: TupleKey, options?: WatchOptions): Promise<KeystoneWatchStream> {
-    return this.client.subscribe(prefix, options);
+  async subscribe(prefix: TupleKey, options?: RpcWatchOptions): Promise<KeystoneWatchHandle> {
+    const stream = await this.client.subscribe(prefix, options);
+    return new KeystoneWatchHandle(stream);
   }
 
   // Upgrade an incoming HTTP WebSocket request directly to the owning shard's hibernatable /watch endpoint.

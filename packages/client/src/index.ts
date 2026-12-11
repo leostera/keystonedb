@@ -63,8 +63,13 @@ export {
 export {
   DEFAULT_WATCH_MAX_SHARDS,
   KeystoneWatchStream,
+  iterateWatch,
   resolvePrefixBounds,
+  toRpcWatchEvent,
   type OpenShardWatchFn,
+  type RpcWatchEvent,
+  type RpcWatchHandleLike,
+  type RpcWatchNextResult,
   type ShardWatchQuery,
   type WatchOptions,
   type WatchStreamInit,

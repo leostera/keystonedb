@@ -59,7 +59,7 @@ export const USE_CASES: readonly UseCase[] = [
   {
     title: "Live config, feature flags & control planes",
     body: "Push config and state updates to Workers and Durable Objects in ~22 ms over Hibernatable WebSockets — up to 32,000 live sockets per shard with zero write overhead.",
-    example: 'await using events = await db.subscribe(["config", "prod"])',
+    example: 'using sub = await db.subscribe(["config", "prod"])',
   },
   {
     title: "AI agent workspaces & distributed leases",
@@ -252,7 +252,9 @@ const total = await orders.count(["ord"]);`,
     label: "TTL & Live Watch",
     file: "src/watch.ts",
     description: "Per-key leases with alarm reaping and split-safe Hibernatable WebSocket subscriptions.",
-    code: `using db = env.KEYSTONE.open("acme-config");
+    code: `import { iterateWatch } from "keystonedb/client";
+
+using db = env.KEYSTONE.open("acme-config");
 
 // Per-key lease: lazy expiry + Durable Object alarm reaping
 await db.put(
@@ -262,8 +264,8 @@ await db.put(
 );
 
 // Split-safe Hibernatable WebSocket stream (32k sockets/shard, 0 ms overhead)
-await using stream = await db.subscribe(["config", "prod"]);
-for await (const event of stream) {
+using sub = await db.subscribe(["config", "prod"]);
+for await (const event of iterateWatch(sub)) {
   console.log(event.type, event.key, event.value);
 }`,
   },

@@ -50,14 +50,16 @@ Per-key TTL combines two mechanisms so reads never see expired data and disk spa
 
 ## Split-Safe Notifications (`subscribe`)
 
-Call `db.subscribe(prefix, options?)` to receive real-time `put`, `rm`, and `expire` mutations for a single key or any tuple prefix as an `AsyncIterable<WatchEvent>`:
+Call `db.subscribe(prefix, options?)` to receive real-time `put`, `rm`, and `expire` mutations for a single key or any tuple prefix. Over a Workers RPC Service Binding, `subscribe()` returns a `KeystoneWatchHandle` (`RpcTarget`) that you iterate with `iterateWatch(sub)` (direct `KeystoneClient.subscribe()` is also directly `AsyncIterable<WatchEvent>`):
 
 ```ts
-await using stream = await db.subscribe(["config", "prod"], {
+import { iterateWatch } from "keystonedb/client";
+
+using sub = await db.subscribe(["config", "prod"], {
   includeInitial: true,
 });
 
-for await (const event of stream) {
+for await (const event of iterateWatch(sub)) {
   if (event.type === "resync_required") {
     // Bounded watch log compacted while disconnected — re-scan prefix
     break;

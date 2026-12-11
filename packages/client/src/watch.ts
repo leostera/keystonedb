@@ -594,6 +594,19 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
     }
   }
 
+  next(): Promise<IteratorResult<WatchEvent>> {
+    const queued = this.queue.shift();
+    if (queued !== undefined) {
+      return Promise.resolve({ value: queued, done: false });
+    }
+    if (this.closed) {
+      return Promise.resolve({ value: undefined, done: true });
+    }
+    return new Promise((resolve) => {
+      this.waiters.push(resolve);
+    });
+  }
+
   [Symbol.dispose](): void {
     this.close();
   }
@@ -604,18 +617,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
 
   [Symbol.asyncIterator](): AsyncIterableIterator<WatchEvent> {
     return {
-      next: (): Promise<IteratorResult<WatchEvent>> => {
-        const queued = this.queue.shift();
-        if (queued !== undefined) {
-          return Promise.resolve({ value: queued, done: false });
-        }
-        if (this.closed) {
-          return Promise.resolve({ value: undefined, done: true });
-        }
-        return new Promise((resolve) => {
-          this.waiters.push(resolve);
-        });
-      },
+      next: (): Promise<IteratorResult<WatchEvent>> => this.next(),
       return: (): Promise<IteratorResult<WatchEvent>> => {
         this.close();
         return Promise.resolve({ value: undefined, done: true });
@@ -625,4 +627,100 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       },
     };
   }
+}
+
+// Structured-cloneable watch event shape safe to send across Cloudflare Workers RPC boundaries
+// (replaces the `OrderedTerm` class instance with plain `keyHex`).
+export type RpcWatchEvent =
+  | {
+      readonly type: "put";
+      readonly key: TupleKey;
+      readonly keyHex: string;
+      readonly value: JsonValue;
+      readonly version: LamportVersion;
+      readonly expiresAtMs?: number;
+    }
+  | {
+      readonly type: "rm" | "expire";
+      readonly key: TupleKey;
+      readonly keyHex: string;
+      readonly value: undefined;
+      readonly version: LamportVersion;
+    }
+  | {
+      readonly type: "resync_required";
+      readonly shardId: ShardId;
+      readonly currentVersion: LamportVersion;
+      readonly reason: "compacted" | "range_changed";
+    };
+
+export type RpcWatchNextResult =
+  | { readonly done: false; readonly value: RpcWatchEvent }
+  | { readonly done: true; readonly value: undefined };
+
+export interface RpcWatchHandleLike {
+  next(): Promise<RpcWatchNextResult>;
+  close(): void | Promise<void>;
+}
+
+export function toRpcWatchEvent(event: WatchEvent): RpcWatchEvent {
+  if (event.type === "resync_required") {
+    return {
+      type: "resync_required",
+      shardId: event.shardId,
+      currentVersion: event.currentVersion,
+      reason: event.reason,
+    };
+  }
+  if (event.type === "put") {
+    return {
+      type: "put",
+      key: event.key,
+      keyHex: event.keyTerm.toHex(),
+      value: event.value,
+      version: event.version,
+      ...(event.expiresAtMs !== undefined ? { expiresAtMs: event.expiresAtMs } : {}),
+    };
+  }
+  return {
+    type: event.type,
+    key: event.key,
+    keyHex: event.keyTerm.toHex(),
+    value: undefined,
+    version: event.version,
+  };
+}
+
+// Adapts an RPC `KeystoneWatchHandle` returned by `env.KEYSTONE.open(table).subscribe(...)`
+// into a standard `AsyncIterable<RpcWatchEvent> & AsyncDisposable` for `for await` loops.
+export function iterateWatch(
+  handle: RpcWatchHandleLike,
+): AsyncIterableIterator<RpcWatchEvent> & AsyncDisposable {
+  let closed = false;
+  const finish = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await handle.close();
+  };
+  return {
+    async next(): Promise<IteratorResult<RpcWatchEvent>> {
+      if (closed) return { value: undefined, done: true };
+      const res = await handle.next();
+      if (res.done) {
+        closed = true;
+        return { value: undefined, done: true };
+      }
+      return { value: res.value, done: false };
+    },
+    async return(): Promise<IteratorResult<RpcWatchEvent>> {
+      await finish();
+      return { value: undefined, done: true };
+    },
+    async [Symbol.asyncDispose](): Promise<void> {
+      await finish();
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
 }

@@ -22,10 +22,10 @@ bunx keystonedb changelog 0.2.0
   - `put(key, value, { ttlMs | expiresAtMs })` with client-resolved deadlines, monotonic per-shard clocks, lazy expiry across `get`, `scan`, `count`, `rm`, and CAS, plus multiplexed `DurabilityAlarms<"reapTtl">` background reaping.
   - Expirations emit `"expire"` events to `keystone_outbox` and `keystone_watch_log`, and right siblings automatically arm `reapTtl` alarms on shard splits.
 - **Split-Safe Live Watch (`subscribe()`) & `ShardWatchHub`**:
-  - `db.subscribe(prefix, options?)` streams `put`, `rm`, and `expire` mutations over Hibernatable WebSockets as an `AsyncIterable<WatchEvent>` (`await using`).
+  - `db.subscribe(prefix, options?)` streams `put`, `rm`, and `expire` mutations over Hibernatable WebSockets — returning a Workers RPC `KeystoneWatchHandle` (`iterateWatch(sub)` + `using`) over Service Bindings and an `AsyncIterable<WatchEvent>` on `KeystoneClient`.
   - `ShardWatchHub` dispatches in `O(depth)` time with zero hot-path attachment I/O and zero-wake `ping`/`pong` (**23 ms DO `put` p50** at **32,001 live sockets on one shard**).
   - FIFO split handoff carries `R`'s `beginSplit` clock (`rightInitVersion`), auto-prunes left sockets when `prefix >= splitKey`, and enforces a bounded watch-log compaction fence (`resync_required`).
-- **Formal verification expanded**: **48 Spock models**, **2,251 unbounded Z3 proofs**, **29 `bug_*` counterexamples**, **10 `vitest-spock` traces**, **121 tests**.
+- **Formal verification expanded**: **48 Spock models**, **2,251 unbounded Z3 proofs**, **29 `bug_*` counterexamples**, **10 `vitest-spock` traces**, **124 tests**.
 
 ### Breaking changes
 

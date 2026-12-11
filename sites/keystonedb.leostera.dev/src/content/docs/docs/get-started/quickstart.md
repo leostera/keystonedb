@@ -110,11 +110,13 @@ export default {
 Stream `put`, `rm`, and `expire` mutations for any key or tuple prefix over split-safe Hibernatable WebSockets — zero polling, zero dropped events across live shard splits:
 
 ```ts
-await using stream = await db.subscribe(["config", "prod"], {
+import { iterateWatch } from "keystonedb/client";
+
+using sub = await db.subscribe(["config", "prod"], {
   includeInitial: true,
 });
 
-for await (const event of stream) {
+for await (const event of iterateWatch(sub)) {
   if (event.type === "resync_required") {
     // Bounded watch log compacted while disconnected — re-scan prefix
     break;

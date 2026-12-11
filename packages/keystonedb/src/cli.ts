@@ -158,6 +158,8 @@ export default defineConfig({
 Then open isolated databases, acquire TTL leases, and subscribe to live updates:
 
 \`\`\`ts
+import { iterateWatch } from "keystonedb/client";
+
 using db = env.KEYSTONE.open("acme-corp", { jurisdiction: "eu" });
 
 await db.put(
@@ -166,8 +168,8 @@ await db.put(
   { ifAbsent: true, ttlMs: 30_000 },
 );
 
-await using stream = await db.subscribe(["config", "prod"]);
-for await (const event of stream) {
+using sub = await db.subscribe(["config", "prod"]);
+for await (const event of iterateWatch(sub)) {
   console.log(event.type, event.key, event.value);
 }
 \`\`\`

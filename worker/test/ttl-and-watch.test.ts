@@ -1,5 +1,6 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { expect, test } from "vitest";
+import { iterateWatch } from "@keystonedb/client";
 import { KeystoneShardDO, KeystoneTable, type KeystoneServiceEnv } from "@keystonedb/server";
 
 async function postJson<T>(path: string, body?: unknown): Promise<T> {
@@ -136,4 +137,91 @@ test("workerd: Hibernatable WebSocket subscribe() streams put/rm and hands off c
       await state.storage.deleteAlarm();
     });
   }
+});
+
+test("redteam: Workers RPC Service Binding env.KEYSTONE.open().subscribe() streams across live splits & auto-disposes", async () => {
+  const table = "watch-rpc-service-binding";
+  using db = env.KEYSTONE!.open(table);
+
+  await db.put(["cfg", "a"], { v: 1 });
+  await db.put(["cfg", "m"], { v: 1 });
+  await db.put(["cfg", "z"], { v: 1 });
+
+  using rpcSub = await db.subscribe(["cfg"]);
+  await using events = iterateWatch(rpcSub);
+
+  // Live put over Service Binding RPC before split
+  await db.put(["cfg", "a"], { v: 2 }, { ttlMs: 60_000 });
+  const first = await events.next();
+  expect(first.done).toBe(false);
+  expect(first.value).toMatchObject({
+    type: "put",
+    key: ["cfg", "a"],
+    value: { v: 2 },
+  });
+  if (!first.done && first.value.type === "put") {
+    expect(typeof first.value.expiresAtMs).toBe("number");
+  }
+
+  // Trigger live split while subscribed over Workers RPC
+  const splitRes = await postJson<{ split: boolean; rightShardId: string | null }>(
+    `/keystone/${table}/split`,
+  );
+  expect(splitRes.split).toBe(true);
+
+  await db.put(["cfg", "z"], { v: 99 });
+  const second = await events.next();
+  expect(second.done).toBe(false);
+  expect(second.value).toMatchObject({
+    type: "put",
+    key: ["cfg", "z"],
+    value: { v: 99 },
+  });
+
+  // Malformed /watch query parameters must return 400 (never 500)
+  const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(table));
+  const badHex = await rootStub.fetch("https://keystone-shard.internal/watch?prefixHex=zzzz", {
+    headers: { Upgrade: "websocket" },
+  });
+  expect(badHex.status).toBe(400);
+
+  const badAfter = await rootStub.fetch("https://keystone-shard.internal/watch?afterVersion=-5", {
+    headers: { Upgrade: "websocket" },
+  });
+  expect(badAfter.status).toBe(400);
+
+  const shards = await db.listShards();
+  for (const shardId of shards) {
+    const stub = env.KEYSTONE_SHARD.get(env.KEYSTONE_SHARD.idFromString(shardId));
+    await runInDurableObject(stub, async (_inst, state) => {
+      await state.storage.deleteAlarm();
+    });
+  }
+});
+
+test("redteam: post-hibernation longer-TTL put does not push back an earlier armed reapTtl alarm", async () => {
+  const table = "ttl-hibernation-alarm-order";
+  using db = env.KEYSTONE!.open(table);
+  const now = Date.now();
+  const shortDeadline = now + 30_000;
+  const longDeadline = now + 300_000;
+
+  await db.put(["k", "short"], { v: 1 }, { expiresAtMs: shortDeadline });
+  const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(table));
+
+  // Simulate hibernation reset of in-memory scheduledTtlDeadlineMs, then write a much longer TTL.
+  await runInDurableObject(rootStub, async (instance) => {
+    const shard = instance as unknown as { scheduledTtlDeadlineMs: number | null };
+    shard.scheduledTtlDeadlineMs = null;
+  });
+
+  await db.put(["k", "long"], { v: 2 }, { expiresAtMs: longDeadline });
+
+  await runInDurableObject(rootStub, async (_instance, state) => {
+    const alarmAt = await state.storage.getAlarm();
+    expect(alarmAt).not.toBeNull();
+    // Alarm must remain at or before shortDeadline (+ small clock jitter), NOT pushed out to longDeadline!
+    expect(alarmAt!).toBeLessThanOrEqual(shortDeadline + 500);
+    await state.storage.deleteAlarm();
+  });
 });

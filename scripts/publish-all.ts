@@ -14,7 +14,7 @@
  *                     so npm 11.5.1+ OIDC trusted publishing works with zero secrets.
  */
 
-import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -145,6 +145,7 @@ if (buildRes.exitCode !== 0) {
   console.error(buildRes.stderr);
   throw new Error(`tsc -b failed with exit code ${buildRes.exitCode}`);
 }
+await chmod(join(REPO_ROOT, "packages", "keystonedb", "dist", "bin.js"), 0o755);
 
 // 3. Publish in topological order.
 const packTempDir = await mkdtemp(join(tmpdir(), "keystonedb-pack-"));

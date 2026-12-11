@@ -37,14 +37,16 @@ export default defineConfig({
 Open isolated databases, acquire TTL leases, and subscribe to live updates over Workers RPC:
 
 ```ts
+import { iterateWatch } from "keystonedb/client";
+
 using db = env.KEYSTONE.open("acme-corp", { jurisdiction: "eu" });
 
 // Atomic conditional lease with automatic expiry + DO alarm reaping
 await db.put(["lease", "deploy-lock"], { holder: "worker-7" }, { ifAbsent: true, ttlMs: 30_000 });
 
 // Split-safe Hibernatable WebSocket subscription (0 missed events across live splits)
-await using stream = await db.subscribe(["config", "prod"], { includeInitial: true });
-for await (const event of stream) {
+using sub = await db.subscribe(["config", "prod"], { includeInitial: true });
+for await (const event of iterateWatch(sub)) {
   if (event.type === "resync_required") break;
   console.log(event.type, event.key, event.value, event.version);
 }

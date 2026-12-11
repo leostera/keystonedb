@@ -19,12 +19,12 @@ Before `1.0.0`, minor releases (`0.x.0`) may include breaking API cleanups; patc
   - Expired rows emit `"expire"` events to both `keystone_outbox` (removing expired secondary index rows) and `keystone_watch_log`, and right siblings automatically arm `reapTtl` alarms on shard splits.
   - `get(key)` now includes optional `expiresAtMs` when a TTL is set.
 - **Split-Safe Live Watch (`subscribe()`) & `ShardWatchHub`**:
-  - Added `db.subscribe(prefix, { includeInitial?, maxShards?, signal? })` returning an `AsyncIterable<WatchEvent>` (`AsyncDisposable` via `await using`) over Cloudflare Hibernatable WebSockets.
+  - Added `db.subscribe(prefix, { includeInitial?, maxShards? })` returning a Workers RPC `KeystoneWatchHandle` (`RpcTarget`, iterable via `iterateWatch(sub)` and auto-disposed with `using`) over Cloudflare Hibernatable WebSockets; direct `KeystoneClient.subscribe()` also implements `AsyncIterable<WatchEvent>` (`await using`).
   - Added `ShardWatchHub` (`packages/server/src/watch-hub.ts`) with `O(depth)` in-memory prefix-bucket dispatch, one-time attachment serialization on upgrade (zero hot-path attachment I/O), lazy single `JSON.stringify()`, and zero-wake `setWebSocketAutoResponse("ping", "pong")`. Verified flat at **23 ms DO `put` p50** with **32,001 live sockets on a single shard** (`0 ms` write overhead).
   - FIFO split handoff broadcasts `R`'s exact `beginSplit` `versionClock` as `resumeVersion`, auto-prunes left sockets when `prefix >= splitKey`, and enforces a bounded watch-log compaction fence (`resync_required`).
 - **Formal Verification**:
   - Added `spec/keystone-ttl.spock` (192 unbounded Z3 proofs + 3 `bug_*` models) and `spec/keystone-watch.spock` (6 models including 5 `bug_*` counterexamples).
-  - Total suite: **48 Spock models**, **2,251 unbounded Z3 proofs**, **29 `bug_*` counterexamples**, **10 `vitest-spock` traces**, **121 tests**.
+  - Total suite: **48 Spock models**, **2,251 unbounded Z3 proofs**, **29 `bug_*` counterexamples**, **10 `vitest-spock` traces**, **124 tests**.
 
 ### Breaking Changes
 
