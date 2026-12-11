@@ -61,6 +61,7 @@ export {
   TableRouteCacheRegistry,
 } from "./route-cache.js";
 export {
+  DEFAULT_WATCH_MAX_SHARDS,
   KeystoneWatchStream,
   resolvePrefixBounds,
   type OpenShardWatchFn,

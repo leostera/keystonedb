@@ -527,6 +527,7 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
               shardId: s1,
               loHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
               hiHex: null,
+              rightShardId: null,
               currentVersion: 3,
             });
             sock.emitFrame({
@@ -615,5 +616,67 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
     await stream[Symbol.asyncDispose]();
     expect(sock0.closed).toBe(true);
     expect(sockets.get(s1)?.closed).toBe(true);
+  });
+
+  test("KeystoneWatchStream prunes left socket when watched prefix moves wholly right and chases ready.rightShardId on cold cache", async () => {
+    const s0 = ShardId.parse("shard-0");
+    const s1 = ShardId.parse("shard-1");
+
+    // Case 1: Watching ["jobs", "z"] when shard-0 splits at ["jobs", "m"] -> shard-0 socket closes immediately!
+    const cache1 = new IsolateRouteCache(s0);
+    const sockets1 = new Map<ShardId, InMemoryWatchSocket>();
+    const stream1 = await KeystoneWatchStream.open({
+      prefix: OrderedTerm.encode(["jobs", "z"]),
+      endBound: resolvePrefixBounds(["jobs", "z"]).endBound,
+      cache: cache1,
+      openShardWatch: async (shardId) => {
+        const sock = new InMemoryWatchSocket();
+        sockets1.set(shardId, sock);
+        return sock as unknown as WebSocket;
+      },
+    });
+    sockets1.get(s0)!.emitFrame({
+      type: "split",
+      shardId: s0,
+      splitKeyHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
+      rightShardId: s1,
+      resumeVersion: 5,
+    });
+    await Promise.resolve();
+    expect(sockets1.get(s0)?.closed).toBe(true);
+    expect(sockets1.has(s1)).toBe(true);
+    expect(sockets1.get(s1)?.closed).toBe(false);
+    stream1.close();
+
+    // Case 2: Cold cache (only knows shard-0) subscribing to ["jobs"] chases ready.rightShardId -> attaches shard-1!
+    const cache2 = new IsolateRouteCache(s0);
+    const sockets2 = new Map<ShardId, InMemoryWatchSocket>();
+    const stream2 = await KeystoneWatchStream.open({
+      prefix: OrderedTerm.encode(["jobs"]),
+      endBound: resolvePrefixBounds(["jobs"]).endBound,
+      cache: cache2,
+      openShardWatch: async (shardId) => {
+        const sock = new InMemoryWatchSocket(() => {
+          if (shardId === s0) {
+            sock.emitFrame({
+              type: "ready",
+              shardId: s0,
+              loHex: "",
+              hiHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
+              rightShardId: s1,
+              currentVersion: 10,
+            });
+          }
+        });
+        sockets2.set(shardId, sock);
+        return sock as unknown as WebSocket;
+      },
+    });
+    await Promise.resolve();
+    expect(sockets2.has(s0)).toBe(true);
+    expect(sockets2.has(s1)).toBe(true);
+    expect(sockets2.get(s0)?.closed).toBe(false);
+    expect(sockets2.get(s1)?.closed).toBe(false);
+    stream2.close();
   });
 });

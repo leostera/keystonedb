@@ -25,8 +25,11 @@ export interface ShardWatchQuery {
 
 export type OpenShardWatchFn = (shardId: ShardId, query: ShardWatchQuery) => Promise<WebSocket>;
 
+export const DEFAULT_WATCH_MAX_SHARDS = 64;
+
 export interface WatchOptions {
   readonly includeInitial?: boolean;
+  readonly maxShards?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -35,6 +38,7 @@ export interface WatchStreamInit {
   readonly endBound: Cursor | null;
   readonly cache: IsolateRouteCache;
   readonly openShardWatch: OpenShardWatchFn;
+  readonly maxShards?: number;
   readonly warmRoutes?: () => Promise<void>;
   readonly initialEntries?: () => Promise<
     readonly {
@@ -96,13 +100,15 @@ function parseWatchServerFrame(raw: unknown): WatchServerFrame | null {
     case "ready": {
       const loHex = parsed["loHex"];
       const hiHex = parsed["hiHex"];
+      const rightShardId = "rightShardId" in parsed ? parsed["rightShardId"] : null;
       const currentVersion = parsed["currentVersion"];
       if (
         typeof loHex === "string" &&
         (hiHex === null || typeof hiHex === "string") &&
+        (rightShardId === null || typeof rightShardId === "string") &&
         typeof currentVersion === "number"
       ) {
-        return { type: "ready", shardId, loHex, hiHex, currentVersion };
+        return { type: "ready", shardId, loHex, hiHex, rightShardId, currentVersion };
       }
       return null;
     }
@@ -185,11 +191,13 @@ export function resolvePrefixBounds(prefix: TupleKey | OrderedTerm): {
 }
 
 export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisposable {
+  private readonly prefix: OrderedTerm;
   private readonly prefixHex: string;
   private readonly endBound: Cursor | null;
   private readonly endHex: string | null;
   private readonly cache: IsolateRouteCache;
   private readonly openShardWatch: OpenShardWatchFn;
+  private readonly maxShards: number;
   private readonly sockets = new Map<ShardId, WebSocket>();
   private readonly lastDeliveredVersionByKey = new Map<string, number>();
   private readonly queue: WatchEvent[] = [];
@@ -198,11 +206,17 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
   private readonly abortCleanup: (() => void) | null = null;
 
   private constructor(init: WatchStreamInit) {
+    this.prefix = init.prefix;
     this.prefixHex = init.prefix.toHex();
     this.endBound = init.endBound;
     this.endHex = init.endBound !== null ? init.endBound.toHex() : null;
     this.cache = init.cache;
     this.openShardWatch = init.openShardWatch;
+    const cap = init.maxShards ?? DEFAULT_WATCH_MAX_SHARDS;
+    if (!Number.isSafeInteger(cap) || cap <= 0) {
+      throw new RangeError(`subscribe() maxShards must be a positive integer, got ${cap}`);
+    }
+    this.maxShards = cap;
 
     if (init.signal !== undefined) {
       if (init.signal.aborted) {
@@ -290,6 +304,15 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
 
   private async attachShard(shardId: ShardId, afterVersion?: LamportVersion): Promise<void> {
     if (this.closed || this.sockets.has(shardId)) return;
+    if (this.sockets.size >= this.maxShards) {
+      this.enqueue({
+        type: "resync_required",
+        shardId,
+        currentVersion: afterVersion ?? LamportVersion.ZERO,
+        reason: "range_changed",
+      });
+      return;
+    }
     const ws = await this.openShardWatch(shardId, {
       prefixHex: this.prefixHex,
       endHex: this.endHex,
@@ -330,10 +353,36 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
     }
   }
 
+  private detachShard(shardId: ShardId, reason: string): void {
+    const oldWs = this.sockets.get(shardId);
+    this.sockets.delete(shardId);
+    if (oldWs !== undefined) {
+      try {
+        oldWs.close(1000, reason);
+      } catch {
+        // Ignore already-closed sockets.
+      }
+    }
+  }
+
   private handleFrame(shardId: ShardId, frame: WatchServerFrame): void {
     switch (frame.type) {
-      case "ready":
+      case "ready": {
+        // B-link sibling chase for cold-cache multi-shard attach: if this shard already
+        // has a right sibling overlapping our prefix, attach to it automatically.
+        if (frame.hiHex !== null && frame.rightShardId !== null) {
+          const hi = OrderedTerm.fromHex(frame.hiHex);
+          const rightShardId = ShardId.parse(frame.rightShardId);
+          this.cache.learn(hi, rightShardId);
+          if (this.endBound === null || hi.lt(this.endBound)) {
+            void this.attachShard(rightShardId);
+          }
+          if (this.prefix.gte(hi)) {
+            this.detachShard(shardId, "moved");
+          }
+        }
         return;
+      }
       case "event": {
         const prevVer = this.lastDeliveredVersionByKey.get(frame.keyHex);
         if (prevVer !== undefined && frame.version <= prevVer) {
@@ -371,21 +420,17 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         if (this.endBound === null || splitKey.lt(this.endBound)) {
           void this.attachShard(rightShardId, resumeVersion);
         }
+        // If our watched prefix moved entirely to the right half, prune the left socket immediately.
+        if (this.prefix.gte(splitKey)) {
+          this.detachShard(shardId, "split-pruned");
+        }
         return;
       }
       case "moved": {
         const splitKey = OrderedTerm.fromHex(frame.splitKeyHex);
         const rightShardId = ShardId.parse(frame.rightShardId);
         this.cache.learn(splitKey, rightShardId);
-        const oldWs = this.sockets.get(shardId);
-        this.sockets.delete(shardId);
-        if (oldWs !== undefined) {
-          try {
-            oldWs.close(1000, "moved");
-          } catch {
-            // Ignore already-closed sockets.
-          }
-        }
+        this.detachShard(shardId, "moved");
         void this.attachShard(rightShardId);
         return;
       }

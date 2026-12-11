@@ -58,6 +58,7 @@ export type WatchServerFrame =
       readonly shardId: string;
       readonly loHex: string;
       readonly hiHex: string | null;
+      readonly rightShardId: string | null;
       readonly currentVersion: number;
     }
   | {

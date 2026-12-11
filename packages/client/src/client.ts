@@ -559,6 +559,7 @@ export class KeystoneClient {
       cache: this.cache,
       openShardWatch,
       warmRoutes: () => this.warmFromRouter(),
+      ...(options.maxShards !== undefined ? { maxShards: options.maxShards } : {}),
       ...(initialEntries !== undefined ? { initialEntries } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });

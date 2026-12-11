@@ -4,6 +4,7 @@ export {
   DEFAULT_L1_MAX_ENTRIES,
   DEFAULT_MAX_ISOLATE_TABLE_CACHES,
   DEFAULT_READ_CACHE_TTL_MS,
+  DEFAULT_WATCH_MAX_SHARDS,
   IsolateRouteCache,
   KeystoneClient,
   KeystoneIndexedTable,

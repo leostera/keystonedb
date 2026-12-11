@@ -1129,6 +1129,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           shardId,
           loHex: meta.lo.toHex(),
           hiHex: meta.hi !== null ? meta.hi.toHex() : null,
+          rightShardId: meta.rightShardId,
           currentVersion: replay.currentVersion,
         });
         lastVersion = LamportVersion.parse(parsedAfter);
@@ -1163,6 +1164,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       shardId,
       loHex: meta.lo.toHex(),
       hiHex: meta.hi !== null ? meta.hi.toHex() : null,
+      rightShardId: meta.rightShardId,
       currentVersion: lastVersion,
     });
     return new Response(null, { status: 101, webSocket: clientSocket });
