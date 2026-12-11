@@ -1078,6 +1078,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const afterVersionParam = url.searchParams.get("afterVersion");
 
     this.ensureRootIfUnused(table, jurisdiction);
+    if (this.core.isUnsettledSnapshot() || this.core.meta().status === "unused") {
+      return new Response("Shard not ready", { status: 503 });
+    }
     const prefixStart = prefixHex.length > 0 ? OrderedTerm.fromHex(prefixHex) : OrderedTerm.EMPTY;
     const prefixEnd = endHex !== null ? Cursor.fromHex(endHex) : null;
 

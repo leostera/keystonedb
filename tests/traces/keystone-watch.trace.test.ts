@@ -17,9 +17,13 @@ describe("spec/keystone-watch.spock runtime trace conformance", () => {
 
     const trace = createTrace({
       next_shard: 1,
+      sub_ready: false,
       resync_required: false,
       _monotonic_violation: false,
     });
+
+    // 0. Open subscription and await full ready handshake on shard 0
+    trace.step("open_subscribe", [], {});
 
     // 1. Mutate k1 on shard 0 -> version 1
     s0.put(k1, EncodedValue.encode("v1"), undefined, { nowMs: 100, watchLogMaxRows: 2 });
@@ -69,6 +73,7 @@ describe("spec/keystone-watch.spock runtime trace conformance", () => {
     await expect(trace).toConformTo("spec/keystone-watch.spock", {
       model: "small",
       requireActions: [
+        "open_subscribe",
         "mutate",
         "begin_split",
         "commit_split",

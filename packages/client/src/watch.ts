@@ -26,6 +26,10 @@ export interface ShardWatchQuery {
 export type OpenShardWatchFn = (shardId: ShardId, query: ShardWatchQuery) => Promise<WebSocket>;
 
 export const DEFAULT_WATCH_MAX_SHARDS = 64;
+const WATCH_ATTACH_MAX_ATTEMPTS = 5;
+const WATCH_ATTACH_BASE_DELAY_MS = 15;
+const WATCH_ATTACH_MAX_DELAY_MS = 250;
+const WATCH_READY_TIMEOUT_MS = 5_000;
 
 export interface WatchOptions {
   readonly includeInitial?: boolean;
@@ -199,6 +203,8 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
   private readonly openShardWatch: OpenShardWatchFn;
   private readonly maxShards: number;
   private readonly sockets = new Map<ShardId, WebSocket>();
+  private readonly attaching = new Map<ShardId, Promise<void>>();
+  private readonly lastVersionByShard = new Map<ShardId, LamportVersion>();
   private readonly lastDeliveredVersionByKey = new Map<string, number>();
   private readonly queue: WatchEvent[] = [];
   private readonly waiters: Array<(result: IteratorResult<WatchEvent>) => void> = [];
@@ -302,17 +308,64 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
     this.queue.push(event);
   }
 
-  private async attachShard(shardId: ShardId, afterVersion?: LamportVersion): Promise<void> {
-    if (this.closed || this.sockets.has(shardId)) return;
-    if (this.sockets.size >= this.maxShards) {
+  private attachShard(shardId: ShardId, afterVersion?: LamportVersion): Promise<void> {
+    if (this.closed || this.sockets.has(shardId)) {
+      return Promise.resolve();
+    }
+    const inFlight = this.attaching.get(shardId);
+    if (inFlight !== undefined) {
+      return inFlight;
+    }
+    if (this.sockets.size + this.attaching.size >= this.maxShards) {
       this.enqueue({
         type: "resync_required",
         shardId,
         currentVersion: afterVersion ?? LamportVersion.ZERO,
         reason: "range_changed",
       });
-      return;
+      return Promise.resolve();
     }
+
+    const promise = this.attachShardWithRetry(shardId, afterVersion).finally(() => {
+      if (this.attaching.get(shardId) === promise) {
+        this.attaching.delete(shardId);
+      }
+    });
+    this.attaching.set(shardId, promise);
+    return promise;
+  }
+
+  private async attachShardWithRetry(
+    shardId: ShardId,
+    afterVersion?: LamportVersion,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < WATCH_ATTACH_MAX_ATTEMPTS; attempt += 1) {
+      if (this.closed || this.sockets.has(shardId)) return;
+      try {
+        await this.attachShardOnce(shardId, afterVersion);
+        return;
+      } catch {
+        if (this.closed || attempt + 1 >= WATCH_ATTACH_MAX_ATTEMPTS) {
+          if (!this.closed) {
+            this.enqueue({
+              type: "resync_required",
+              shardId,
+              currentVersion: afterVersion ?? LamportVersion.ZERO,
+              reason: "range_changed",
+            });
+          }
+          return;
+        }
+        const delayMs = Math.min(
+          WATCH_ATTACH_MAX_DELAY_MS,
+          WATCH_ATTACH_BASE_DELAY_MS * 2 ** attempt,
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+
+  private async attachShardOnce(shardId: ShardId, afterVersion?: LamportVersion): Promise<void> {
     const ws = await this.openShardWatch(shardId, {
       prefixHex: this.prefixHex,
       endHex: this.endHex,
@@ -326,30 +379,98 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       }
       return;
     }
+
+    let settled = false;
+    let resolveHandshake: ((next?: Promise<void>) => void) | null = null;
+    let rejectHandshake: ((err: Error) => void) | null = null;
+    let readyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const failHandshake = (reason: string): void => {
+      if (settled) return;
+      settled = true;
+      if (readyTimer !== null) {
+        clearTimeout(readyTimer);
+        readyTimer = null;
+      }
+      if (this.sockets.get(shardId) === ws) {
+        this.sockets.delete(shardId);
+      }
+      try {
+        ws.close(1011, reason);
+      } catch {
+        // Ignore already-closed sockets.
+      }
+      rejectHandshake?.(new Error(`Watch shard ${shardId} handshake failed: ${reason}`));
+    };
+
+    const handshakePromise = new Promise<Promise<void> | undefined>((resolve, reject) => {
+      resolveHandshake = resolve;
+      rejectHandshake = reject;
+    });
+
+    readyTimer = setTimeout(() => {
+      failHandshake("ready-timeout");
+    }, WATCH_READY_TIMEOUT_MS);
+
     this.sockets.set(shardId, ws);
 
     ws.addEventListener("message", (event) => {
       if (this.closed) return;
       const frame = parseWatchServerFrame(event.data);
       if (frame === null) return;
-      this.handleFrame(shardId, frame);
+      const isHandshakeFrame =
+        frame.type === "ready" || frame.type === "moved" || frame.type === "resync_required";
+      if (isHandshakeFrame && !settled) {
+        // Mark settled BEFORE handleFrame() so synchronous detachShard()->ws.close()
+        // on MOVED/pruned shards cannot trip failHandshake("closed-before-ready").
+        settled = true;
+        if (readyTimer !== null) {
+          clearTimeout(readyTimer);
+          readyTimer = null;
+        }
+        const chained = this.handleFrame(shardId, frame, afterVersion);
+        resolveHandshake?.(chained);
+        return;
+      }
+      this.handleFrame(shardId, frame, afterVersion);
     });
 
     ws.addEventListener("close", () => {
+      if (!settled) {
+        failHandshake("closed-before-ready");
+        return;
+      }
       if (this.sockets.get(shardId) === ws) {
         this.sockets.delete(shardId);
+        if (!this.closed) {
+          const resumeFrom = this.lastVersionByShard.get(shardId) ?? afterVersion;
+          void this.attachShard(shardId, resumeFrom);
+        }
       }
     });
 
     ws.addEventListener("error", () => {
+      if (!settled) {
+        failHandshake("error-before-ready");
+        return;
+      }
       if (this.sockets.get(shardId) === ws) {
         this.sockets.delete(shardId);
+        if (!this.closed) {
+          const resumeFrom = this.lastVersionByShard.get(shardId) ?? afterVersion;
+          void this.attachShard(shardId, resumeFrom);
+        }
       }
     });
 
     // Cloudflare WebSockets returned by stub.fetch() require accept() before messages flow.
     if ("accept" in ws && typeof ws.accept === "function") {
       ws.accept();
+    }
+
+    const followUp = await handshakePromise;
+    if (followUp !== undefined) {
+      await followUp;
     }
   }
 
@@ -365,33 +486,44 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
     }
   }
 
-  private handleFrame(shardId: ShardId, frame: WatchServerFrame): void {
+  private handleFrame(
+    shardId: ShardId,
+    frame: WatchServerFrame,
+    attachAfterVersion?: LamportVersion,
+  ): Promise<void> | undefined {
     switch (frame.type) {
       case "ready": {
+        this.lastVersionByShard.set(shardId, LamportVersion.parse(frame.currentVersion));
         // B-link sibling chase for cold-cache multi-shard attach: if this shard already
-        // has a right sibling overlapping our prefix, attach to it automatically.
+        // has a right sibling overlapping our prefix, attach to it before handshake completes.
         if (frame.hiHex !== null && frame.rightShardId !== null) {
           const hi = OrderedTerm.fromHex(frame.hiHex);
           const rightShardId = ShardId.parse(frame.rightShardId);
           this.cache.learn(hi, rightShardId);
+          let nextAttach: Promise<void> | undefined;
           if (this.endBound === null || hi.lt(this.endBound)) {
-            void this.attachShard(rightShardId);
+            nextAttach = this.attachShard(rightShardId, attachAfterVersion);
           }
           if (this.prefix.gte(hi)) {
             this.detachShard(shardId, "moved");
           }
+          return nextAttach;
         }
-        return;
+        return undefined;
       }
       case "event": {
+        const version = LamportVersion.parse(frame.version);
+        const prevShardVer = this.lastVersionByShard.get(shardId);
+        if (prevShardVer === undefined || version > prevShardVer) {
+          this.lastVersionByShard.set(shardId, version);
+        }
         const prevVer = this.lastDeliveredVersionByKey.get(frame.keyHex);
         if (prevVer !== undefined && frame.version <= prevVer) {
-          return;
+          return undefined;
         }
         this.lastDeliveredVersionByKey.set(frame.keyHex, frame.version);
         const keyTerm = OrderedTerm.fromHex(frame.keyHex);
         const key = decodeKeyTerm(keyTerm);
-        const version = LamportVersion.parse(frame.version);
         if (frame.op === "put") {
           this.enqueue({
             type: "put",
@@ -410,7 +542,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
             version,
           });
         }
-        return;
+        return undefined;
       }
       case "split": {
         const splitKey = OrderedTerm.fromHex(frame.splitKeyHex);
@@ -424,15 +556,14 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         if (this.prefix.gte(splitKey)) {
           this.detachShard(shardId, "split-pruned");
         }
-        return;
+        return undefined;
       }
       case "moved": {
         const splitKey = OrderedTerm.fromHex(frame.splitKeyHex);
         const rightShardId = ShardId.parse(frame.rightShardId);
         this.cache.learn(splitKey, rightShardId);
         this.detachShard(shardId, "moved");
-        void this.attachShard(rightShardId);
-        return;
+        return this.attachShard(rightShardId, attachAfterVersion);
       }
       case "resync_required": {
         this.enqueue({
@@ -441,7 +572,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
           currentVersion: LamportVersion.parse(frame.currentVersion),
           reason: frame.reason,
         });
-        return;
+        return undefined;
       }
     }
   }

@@ -20,6 +20,7 @@ const MAX_LOG: Int;
 const SPLIT_PASSES_RESUME_VERSION: Bool; // bug toggle: attach to R with afterVersion = splitClock
 const SPLIT_WAITS_FOR_LEFT_DRAIN: Bool;  // bug toggle: FIFO WebSocket delivers split notice AFTER <= splitClock events
 const COMPACT_EMITS_RESYNC: Bool;        // bug toggle: emit resync_required when afterVersion < compacted_through
+const SUBSCRIBE_AWAITS_READY: Bool;      // bug toggle: open() awaits full ready/moved handshake before resolving
 
 const SHARDS: Int = KEYS;
 
@@ -110,6 +111,7 @@ struct World {
     shards: Map<Shard, ShardWatchState>,
     next_shard: Int,
     sub: Map<Shard, SubShardStatus>,
+    sub_ready: Bool,
     delivered_ver: Map<Key, Int>,
     resync_required: Bool,
     _committed: Set<WatchEvent>,
@@ -125,11 +127,30 @@ impl World {
         World {
             shards: { s -> if s == 0 { ShardWatchState::root() } else { ShardWatchState::unused() } for s: Shard },
             next_shard: 1,
-            sub: { s -> if s == 0 { SubAttached { cursor: 0 } } else { SubDetached } for s: Shard },
+            sub: { s -> SubDetached for s: Shard },
+            sub_ready: false,
             delivered_ver: { k -> 0 for k: Key },
             resync_required: false,
             _committed: {},
             _monotonic_violation: false,
+        }
+    }
+
+    // Initial subscribe(): opens sockets to all currently active shards and awaits `ready`/`moved`
+    // before resolving (`sub_ready = true`).
+    // Bug path (`!SUBSCRIBE_AWAITS_READY`): resolves `sub_ready = true` while only shard 0 is
+    // attached and right sibling R has not settled its `moved` / `ready.rightShardId` handshake yet!
+    action open_subscribe(self) -> World {
+        require !self.sub_ready;
+        let next_sub = if SUBSCRIBE_AWAITS_READY {
+            { s -> if self.shards[s].active { SubAttached { cursor: self.shards[s].version_clock } } else { SubDetached } for s: Shard }
+        } else {
+            { s -> if s == 0 { SubAttached { cursor: self.shards[0].version_clock } } else { SubDetached } for s: Shard }
+        };
+        Self {
+            ..self,
+            sub: next_sub,
+            sub_ready: true,
         }
     }
 
@@ -163,7 +184,8 @@ impl World {
                     log_count: next_count,
                 },
             ),
-            _committed: self._committed | {ev},
+            // Gap-free guarantee applies to every mutation committed after `subscribe()` resolves.
+            _committed: if self.sub_ready { self._committed | {ev} } else { self._committed },
         }
     }
 
@@ -199,13 +221,20 @@ impl World {
 
         let split_clock = sh.version_clock;
         let notice = SplitNotice { right: r, resume_after: split_clock };
+        // Only subscribers already attached to `s` when `commit_split` runs receive the
+        // live FIFO `{ type: "split" }` frame on `s`'s WebSocket stream!
+        let next_notices = match self.sub[s] {
+            SubDetached => sh.split_notices,
+            SubPendingSplit { resume_after: _ } => sh.split_notices | {notice},
+            SubAttached { cursor: _ } => sh.split_notices | {notice},
+        };
         let left_next = ShardWatchState {
             ..sh,
             splitting: false,
             split_mid: None,
             split_right: None,
             hi: mid,
-            split_notices: sh.split_notices | {notice},
+            split_notices: next_notices,
         };
         let right_next = ShardWatchState {
             active: true,
@@ -326,15 +355,18 @@ impl World {
     }
 
     action next(self) -> World {
-        any s: Shard {
-            any {
-                any k: Key { self.mutate(s, k) },
-                any r: Shard, mid: Bound { self.begin_split(s, r, mid) },
-                self.commit_split(s),
-                any r: Shard, rv: 0..=MAX_VER { self.receive_split_notice(s, r, rv) },
-                self.attach_right_after_split(s),
-                any k: Key, v: 1..=MAX_VER { self.deliver_next(s, k, v) },
-            }
+        any {
+            self.open_subscribe(),
+            any s: Shard {
+                any {
+                    any k: Key { self.mutate(s, k) },
+                    any r: Shard, mid: Bound { self.begin_split(s, r, mid) },
+                    self.commit_split(s),
+                    any r: Shard, rv: 0..=MAX_VER { self.receive_split_notice(s, r, rv) },
+                    self.attach_right_after_split(s),
+                    any k: Key, v: 1..=MAX_VER { self.deliver_next(s, k, v) },
+                }
+            },
         }
     }
 
@@ -387,6 +419,7 @@ model small {
     const SPLIT_PASSES_RESUME_VERSION = true;
     const SPLIT_WAITS_FOR_LEFT_DRAIN = true;
     const COMPACT_EMITS_RESYNC = true;
+    const SUBSCRIBE_AWAITS_READY = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -413,5 +446,11 @@ model bug_compact_without_resync {
     ..small;
     const MAX_LOG = 1;
     const COMPACT_EMITS_RESYNC = false;
+    expect = invariant(World::gap_free_or_resync);
+}
+
+model bug_subscribe_returns_before_ready {
+    ..small;
+    const SUBSCRIBE_AWAITS_READY = false;
     expect = invariant(World::gap_free_or_resync);
 }

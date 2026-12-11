@@ -520,16 +520,16 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
       openShardWatch: async (shardId, query) => {
         queries.set(shardId, query);
         const sock = new InMemoryWatchSocket(() => {
+          sock.emitFrame({
+            type: "ready",
+            shardId,
+            loHex: shardId === s1 ? OrderedTerm.encode(["jobs", "m"]).toHex() : "",
+            hiHex: null,
+            rightShardId: null,
+            currentVersion: shardId === s1 ? 3 : 0,
+          });
           // Simulate R replaying an event committed after resumeVersion once accepted
           if (shardId === s1 && query.afterVersion === LamportVersion.parse(2)) {
-            sock.emitFrame({
-              type: "ready",
-              shardId: s1,
-              loHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
-              hiHex: null,
-              rightShardId: null,
-              currentVersion: 3,
-            });
             sock.emitFrame({
               type: "event",
               shardId: s1,
@@ -630,7 +630,16 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
       endBound: resolvePrefixBounds(["jobs", "z"]).endBound,
       cache: cache1,
       openShardWatch: async (shardId) => {
-        const sock = new InMemoryWatchSocket();
+        const sock = new InMemoryWatchSocket(() => {
+          sock.emitFrame({
+            type: "ready",
+            shardId,
+            loHex: shardId === s1 ? OrderedTerm.encode(["jobs", "m"]).toHex() : "",
+            hiHex: null,
+            rightShardId: null,
+            currentVersion: 5,
+          });
+        });
         sockets1.set(shardId, sock);
         return sock as unknown as WebSocket;
       },
@@ -648,7 +657,7 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
     expect(sockets1.get(s1)?.closed).toBe(false);
     stream1.close();
 
-    // Case 2: Cold cache (only knows shard-0) subscribing to ["jobs"] chases ready.rightShardId -> attaches shard-1!
+    // Case 2: Cold cache (only knows shard-0) subscribing to ["jobs"] chases ready.rightShardId -> open() awaits s1 ready!
     const cache2 = new IsolateRouteCache(s0);
     const sockets2 = new Map<ShardId, InMemoryWatchSocket>();
     const stream2 = await KeystoneWatchStream.open({
@@ -666,17 +675,115 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
               rightShardId: s1,
               currentVersion: 10,
             });
+          } else {
+            sock.emitFrame({
+              type: "ready",
+              shardId: s1,
+              loHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
+              hiHex: null,
+              rightShardId: null,
+              currentVersion: 10,
+            });
           }
         });
         sockets2.set(shardId, sock);
         return sock as unknown as WebSocket;
       },
     });
-    await Promise.resolve();
+    // Both shards are ALREADY ready the instant open() resolves — no microtask race!
     expect(sockets2.has(s0)).toBe(true);
     expect(sockets2.has(s1)).toBe(true);
     expect(sockets2.get(s0)?.closed).toBe(false);
     expect(sockets2.get(s1)?.closed).toBe(false);
     stream2.close();
+  });
+
+  test("KeystoneWatchStream.open() awaits async MOVED redirect + transient retry before resolving, and reconnects unexpected drops with afterVersion", async () => {
+    const s0 = ShardId.parse("shard-0");
+    const s1 = ShardId.parse("shard-1");
+    const cache = new IsolateRouteCache(s0);
+    const sockets = new Map<ShardId, InMemoryWatchSocket>();
+    let s1Attempts = 0;
+    const s1Queries: ShardWatchQuery[] = [];
+
+    const stream = await KeystoneWatchStream.open({
+      prefix: OrderedTerm.encode(["jobs", "z"]),
+      endBound: resolvePrefixBounds(["jobs", "z"]).endBound,
+      cache,
+      openShardWatch: async (shardId, query) => {
+        if (shardId === s1) {
+          s1Attempts += 1;
+          s1Queries.push(query);
+          // First attempt transiently fails (simulating 503 Shard not ready mid-split settle)
+          if (s1Attempts === 1) {
+            throw new Error("Shard not ready");
+          }
+        }
+        const sock = new InMemoryWatchSocket(() => {
+          setTimeout(() => {
+            if (shardId === s0) {
+              sock.emitFrame({
+                type: "moved",
+                shardId: s0,
+                splitKeyHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
+                rightShardId: s1,
+              });
+            } else {
+              sock.emitFrame({
+                type: "ready",
+                shardId: s1,
+                loHex: OrderedTerm.encode(["jobs", "m"]).toHex(),
+                hiHex: null,
+                rightShardId: null,
+                currentVersion: 10,
+              });
+              if (query.afterVersion === LamportVersion.parse(11)) {
+                sock.emitFrame({
+                  type: "event",
+                  shardId: s1,
+                  keyHex: OrderedTerm.encode(["jobs", "z"]).toHex(),
+                  op: "put",
+                  version: 12,
+                  value: { phase: "replayed-after-drop" },
+                });
+              }
+            }
+          }, 5);
+        });
+        sockets.set(shardId, sock);
+        return sock as unknown as WebSocket;
+      },
+    });
+
+    // open() MUST have waited through async MOVED + retry until s1 was ready!
+    expect(s1Attempts).toBe(2);
+    expect(sockets.get(s0)?.closed).toBe(true);
+    expect(sockets.get(s1)?.closed).toBe(false);
+
+    // Deliver v=11 on s1, then simulate unexpected socket drop -> must auto-reconnect with afterVersion=11!
+    const iter = stream[Symbol.asyncIterator]();
+    const s1FirstSock = sockets.get(s1)!;
+    s1FirstSock.emitFrame({
+      type: "event",
+      shardId: s1,
+      keyHex: OrderedTerm.encode(["jobs", "z"]).toHex(),
+      op: "put",
+      version: 11,
+      value: { phase: "before-drop" },
+    });
+    const ev1 = await iter.next();
+    expect(ev1.value).toMatchObject({ type: "put", value: { phase: "before-drop" }, version: 11 });
+
+    // Unexpected close triggers automatic reconnect with afterVersion = 11 -> replays v=12!
+    s1FirstSock.close();
+    const ev2 = await iter.next();
+    expect(ev2.value).toMatchObject({
+      type: "put",
+      value: { phase: "replayed-after-drop" },
+      version: 12,
+    });
+    expect(s1Queries.at(-1)?.afterVersion).toBe(LamportVersion.parse(11));
+
+    stream.close();
   });
 });
