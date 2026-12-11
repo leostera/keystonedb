@@ -31,6 +31,7 @@ const nimbusConfig = defineNimbusConfig({
         items: [
           'docs/design/overview',
           'docs/design/splits-and-routing',
+          'docs/design/ttl-and-watch',
           'docs/design/secondary-indexes',
           'docs/design/consistency-and-scans',
           'docs/design/data-model',

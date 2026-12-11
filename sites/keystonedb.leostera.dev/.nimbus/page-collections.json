@@ -8,6 +8,7 @@
     "src/content/docs/docs/design/overview.mdx",
     "src/content/docs/docs/design/secondary-indexes.mdx",
     "src/content/docs/docs/design/splits-and-routing.mdx",
+    "src/content/docs/docs/design/ttl-and-watch.mdx",
     "src/content/partials/architecture-help.mdx"
   ]
 }

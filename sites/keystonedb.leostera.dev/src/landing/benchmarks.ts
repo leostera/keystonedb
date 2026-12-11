@@ -35,10 +35,10 @@ export const ENGINE_PILLARS: readonly EnginePillar[] = [
   },
   {
     id: "primitives",
-    title: "Ordered keys, atomic writes, secondary indexes",
-    body: "Lexicographic tuple keys, compare-and-swap on put and rm, forward and reverse paginated scans, exact prefix counts, and split-safe secondary indexes.",
-    docHref: "/docs/design/data-model/",
-    docLabel: "Data model & indexes →",
+    title: "Ordered keys, TTL leases, live watch & indexes",
+    body: "Lexicographic tuple keys, CAS on put and rm, per-key TTL alarms, split-safe Hibernatable WebSocket subscriptions (32k sockets/shard at 0 ms write overhead), reverse scans, and secondary indexes.",
+    docHref: "/docs/design/ttl-and-watch/",
+    docLabel: "TTL, live watch & data model →",
   },
   {
     id: "sovereign",
@@ -167,7 +167,7 @@ export function formatMs(ms: number): string {
   return `${(ms / 1_000).toFixed(2)} s`;
 }
 
-export type SnippetId = "rpc" | "cas-scan" | "indexes" | "read-cache";
+export type SnippetId = "rpc" | "cas-scan" | "ttl-watch" | "indexes" | "read-cache";
 
 export interface CodeSnippet {
   readonly id: SnippetId;
@@ -221,6 +221,26 @@ const page = await orders.scan({
   limit: 25,
 });
 const total = await orders.count(["ord"]);`,
+  },
+  {
+    id: "ttl-watch",
+    label: "TTL & Live Watch",
+    file: "src/watch.ts",
+    description: "Per-key leases with alarm reaping and split-safe Hibernatable WebSocket subscriptions.",
+    code: `using db = env.KEYSTONE.open("acme-config");
+
+// Per-key lease: lazy expiry + Durable Object alarm reaping
+await db.put(
+  ["lease", "leader"],
+  { node: "eu-1" },
+  { ifAbsent: true, ttlMs: 30_000 },
+);
+
+// Split-safe Hibernatable WebSocket stream (32k sockets/shard, 0 ms overhead)
+await using stream = await db.subscribe(["config", "prod"]);
+for await (const event of stream) {
+  console.log(event.type, event.key, event.value);
+}`,
   },
   {
     id: "indexes",

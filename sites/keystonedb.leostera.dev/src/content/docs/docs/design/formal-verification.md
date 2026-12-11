@@ -7,7 +7,7 @@ Distributed splitting bugs rarely show up in happy-path unit tests — they appe
 
 Every core distributed protocol in KeystoneDB is verified across **three concentric layers**:
 
-1. **Bounded model checking + Unbounded Z3 proofs** ([Spock](https://github.com/leostera/spock) `0.14.0` + Z3 `5.4.1`)
+1. **Bounded model checking + Unbounded Z3 proofs** ([Spock](https://github.com/leostera/spock) `0.16.0` + Z3)
 2. **Deliberate mutation counterexamples** (`bug_*` models proving every invariant actually catches real protocol flaws)
 3. **Runtime trace conformance** (`vitest-spock` replaying real TypeScript + SQLite execution traces directly against the Spock state machines)
 
@@ -22,23 +22,25 @@ All specs live in [`spec/`](https://github.com/leostera/keystonedb/tree/main/spe
 | `spec/keystone-index.spock` | Split-safe `keystone_outbox` partitioning, Lamport `version_clock` monotonicity across splits, out-of-order index replay convergence, apply-before-ack safety, bounded outbox backpressure, and online `building → ready` backfill fencing. |
 | `spec/keystone-read-cache.spock` | Multi-colo L1/L2 SWR read cache: zero negative caching, immediate same-colo RYW/RYD eviction, and epoch-fenced SWR refresh preventing stale resurrection. |
 | `spec/keystone-dekker-fence.spock` | Lock-free Dekker + generation fencing for cross-table namespace deletion without 2PC — guaranteeing no orphaned live child survives a completed namespace delete. |
+| `spec/keystone-ttl.spock` | Per-key TTL & lease semantics: monotonic shard clocks, lazy expiry across reads/scans/counts/CAS, batched alarm reaping, exact `kvBytes` accounting, and split-safe right-shard alarm arming. |
+| `spec/keystone-watch.spock` | Split-safe Hibernatable WebSocket notifications: full handshake readiness, FIFO split barriers carrying `R`'s `beginSplit` clock (`rightInitVersion`), per-key monotonic delivery, and bounded watch-log compaction fencing (`resync_required`). |
 
 ## Verification Totals
 
-- **37 Spock models** checked exhaustively (up to 500,000 distinct states per model)
-- **2,059 unbounded Z3 inductive proofs** verified with Z3 `5.4.1`
-- **21 `bug_*` mutation models** deliberately breaking protocol guards and confirmed rejected with counterexamples
-- **8 `vitest-spock` runtime conformance traces** driving the real `KeystoneShardCore`, `KeystoneRouterCore`, `KeystoneClient`, `KeystoneIndexedTable`, and `KeystoneReadCache` over real SQLite
+- **48 Spock models** checked exhaustively (up to 500,000 distinct states per model)
+- **2,251 unbounded Z3 inductive proofs** verified automatically
+- **29 `bug_*` mutation models** deliberately breaking protocol guards and confirmed rejected with counterexamples
+- **10 `vitest-spock` runtime conformance traces** driving the real `KeystoneShardCore`, `KeystoneRouterCore`, `KeystoneClient`, `KeystoneIndexedTable`, `KeystoneReadCache`, TTL reaper, and `KeystoneWatchStream` over real SQLite
 
 ## Running Verification Locally
 
 ```sh
-# 1. Check all 37 Spock models + 2,059 unbounded Z3 proofs
+# 1. Check all 48 Spock models + 2,251 unbounded Z3 proofs
 bun run specs
 
-# 2. Run all 8 vitest-spock runtime trace conformance tests
+# 2. Run all 10 vitest-spock runtime trace conformance tests
 bun run traces
 
-# 3. Run all 103 unit, property-based (fast-check), and workerd tests
+# 3. Run all 115 unit, property-based (fast-check), and workerd tests
 bun run test
 ```

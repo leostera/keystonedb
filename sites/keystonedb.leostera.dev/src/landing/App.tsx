@@ -384,7 +384,7 @@ export default function App() {
             <BenchPanel concurrency={concurrency} onSelectConcurrency={setConcurrency} />
             <p className="section-more">
               <a href="/docs/operations/benchmarks/">
-                Full benchmark methodology, staleness probes &amp; 1 → 19 shard results →
+                Full benchmarks: 76k RPS reads, 32k-socket watch scale &amp; 1 → 19 live splits →
               </a>
             </p>
           </div>
@@ -424,16 +424,16 @@ export default function App() {
             <div className="proof-actions">
               <div className="proof-facts">
                 <div>
-                  <strong>37</strong>
+                  <strong>48</strong>
                   <span>Spock formal models</span>
                 </div>
                 <div>
-                  <strong>2,059</strong>
+                  <strong>2,251</strong>
                   <span>unbounded Z3 proofs</span>
                 </div>
                 <div>
-                  <strong>1 → 19</strong>
-                  <span>live shards · 0 lost writes</span>
+                  <strong>32,001</strong>
+                  <span>live WS / shard · 0 ms overhead</span>
                 </div>
               </div>
               <div className="proof-buttons">

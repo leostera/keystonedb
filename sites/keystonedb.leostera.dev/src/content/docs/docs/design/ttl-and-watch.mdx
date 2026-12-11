@@ -1,0 +1,108 @@
+---
+title: Per-Key TTL & Live Watch
+description: How KeystoneDB expires keys lazily and via Durable Object alarms, and delivers split-safe key/prefix notifications across up to 32,000 Hibernatable WebSockets per shard.
+---
+
+import ArchitectureWalkthrough from '../../../../components/architecture/ArchitectureWalkthrough.astro';
+
+Many edge workloads need two primitives on top of strongly consistent storage: **expiring leases** (sessions, locks, rate windows, ephemeral tokens) and **live push notifications** (config push, presence, collaborative state, reactive caches).
+
+KeystoneDB implements both inside the owning shard's SQLite transaction so expiry and notifications obey the exact same B-link split, monotonicity, and hibernation guarantees as `put` and `rm`.
+
+## Per-Key TTL & Leases
+
+Pass `ttlMs` (relative duration) or `expiresAtMs` (absolute epoch millisecond timestamp) in the options object of `put()`. The two options are mutually exclusive.
+
+```ts
+using db = env.KEYSTONE.open("acme-sessions");
+
+// Relative lease — resolved once client-side before any MOVED/split retries
+await db.put(
+  ["lease", "deploy-lock"],
+  { holder: "worker-7" },
+  { ifAbsent: true, ttlMs: 30_000 },
+);
+
+// Absolute deadline
+await db.put(
+  ["token", "tok_9f2a"],
+  { scope: "read" },
+  { expiresAtMs: Date.now() + 60_000 },
+);
+
+// get() returns expiresAtMs when present
+const got = await db.get(["lease", "deploy-lock"]);
+// { found: true, value: { holder: "worker-7" }, expiresAtMs: 1797009123456 }
+```
+
+### Why `ttlMs` resolves on the client
+
+If a write hits a splitting shard and retries after `MOVED` or `SPLIT_IN_PROGRESS`, re-applying a relative `ttlMs` on the server would silently extend the lease. `KeystoneClient` converts `ttlMs` once into `Math.ceil(Date.now() + ttlMs)` before the first attempt; SQLite and shard RPCs only store and compare absolute `expires_at_ms`.
+
+### Lazy expiry + alarm reaping
+
+Per-key TTL combines two mechanisms so reads never see expired data and disk space is reclaimed automatically:
+
+- **Monotonic per-shard clock (`effectiveNowMs`)** — each shard tracks `max(lastNowMs, Date.now())` so clock jitter never resurrects an expired row.
+- **Lazy expiry on every read and write** — `get`, `scan`, `count`, `rm`, and CAS predicates (`ifAbsent`, `expected`) treat any row with `expires_at_ms <= nowMs` as logically absent immediately, even before background cleanup runs. An expired lock can be re-acquired with `{ ifAbsent: true }` the exact millisecond it lapses.
+- **Multiplexed background reaping (`DurabilityAlarms<"reapTtl">`)** — a partial index over non-null `expires_at_ms` lets the shard schedule its next wake-up for the earliest pending deadline, reap expired rows in bounded batches, decrement exact `kvBytes`, and emit `"expire"` events to both `keystone_outbox` (so secondary indexes remove expired rows) and `keystone_watch_log` (so live subscribers observe expirations).
+- **Split-safe alarm propagation** — when a shard splits, any rows with `expires_at_ms` copied onto the right sibling `R` automatically arm `R`'s `reapTtl` alarm during `applySplitCopy` / `settleSnapshot`, leaving zero stranded deadlines.
+
+## Split-Safe Notifications (`subscribe`)
+
+Call `db.subscribe(prefix, options?)` to receive real-time `put`, `rm`, and `expire` mutations for a single key or any tuple prefix as an `AsyncIterable<WatchEvent>`:
+
+```ts
+await using stream = await db.subscribe(["config", "prod"], {
+  includeInitial: true,
+});
+
+for await (const event of stream) {
+  if (event.type === "resync_required") {
+    // Bounded watch log compacted while disconnected — re-scan prefix
+    break;
+  }
+  console.log(event.type, event.key, event.value, event.version);
+}
+```
+
+### Interactive Walkthrough: Dispatch & Split Handoff
+
+<ArchitectureWalkthrough example="watch" />
+
+### How `ShardWatchHub` stays flat to 32,000 sockets per shard
+
+Naive Durable Object WebSocket broadcasts loop over `ctx.getWebSockets()` on every write, deserialize every socket's attachment, and re-serialize attachments on match. That turns every `put()` into an `O(N)` scan that slows down linearly as idle watchers accumulate.
+
+`ShardWatchHub` (`packages/server/src/watch-hub.ts`) separates **durable hibernation metadata** from **in-memory hot-path routing**:
+
+1. **One-time attachment write** — `register()` calls `ws.serializeAttachment()` once on WebSocket upgrade with the immutable subscription filter (`prefixHex`, `endHex`, initial `lastVersion`). Hot-path writes perform **zero** attachment reads or writes.
+2. **Zero-wake keep-alives** — `setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))` answers heartbeat pings at the Cloudflare edge without waking hibernated Durable Objects.
+3. **Lazy one-time hydration** — when a hibernated shard wakes for a write, `ensureHydrated()` scans `ctx.getWebSockets("keystone:watch")` once to rebuild the in-memory `byPrefixHex` map, `depthCounts` set, and `bySocket` close index.
+4. **`O(depth)` prefix lookup + lazy stringify** — `broadcastEvent()` checks root `[]`, exact `keyHex`, and only intermediate tuple depths that actually have subscribers in `depthCounts`. `JSON.stringify()` runs at most once, and is skipped completely when zero sockets match.
+
+In live Cloudflare edge benchmarks, `ShardWatchHub` holds **32,001 live WebSockets on a single shard** with **0.0 ms added write latency** (`23 ms` DO `put` p50 vs `24 ms` with 0 sockets).
+
+### FIFO split handoff & clock-skew safety
+
+When shard `L` splits into `L` (`[lo, mid)`) and `R` (`[mid, hi)`), live subscribers transition without dropping or reordering events:
+
+- **`beginSplit` clock handoff** — while `copyToRightShard()` copies `[mid, hi)` onto `R`, concurrent left-half writes on `L` may advance `L.version_clock` ahead of `R`'s initial clock. `applySplitCopy()` returns `R`'s exact `rightInitVersion`, and `commitSplit` broadcasts `resumeVersion = rightInitVersion` (never `L`'s later commit clock).
+- **FIFO barrier + replay** — because WebSocket frames are FIFO, every pre-split event on `L` arrives before the `split` frame. `KeystoneWatchStream` attaches to `R` with `afterVersion = resumeVersion`, replays any writes committed on `R` during handoff from `R`'s `keystone_watch_log`, and deduplicates by per-key monotonic version.
+- **Automatic left pruning & fan-out guard** — if `prefix >= splitKey`, the stream closes its socket to `L` immediately. Broad prefixes are capped at `DEFAULT_WATCH_MAX_SHARDS = 64` (configurable via `maxShards`) to prevent unbounded fan-out across huge tables.
+- **Compaction fence** — each shard retains a bounded `keystone_watch_log` (default 1,024 entries). If a reconnecting client falls behind the compacted watermark, the shard emits `{ type: "resync_required" }` instead of silently delivering a gap.
+
+### Operational envelope
+
+| Workload Pattern | Measured Behavior (Cloudflare `weur`) | Guidance |
+| --- | --- | --- |
+| **Disjoint keys / per-entity watches** (up to 32,001 sockets on 1 shard) | **23 ms** DO `put` p50 (`0 ms` overhead vs 0 sockets) | Scales flat per shard; ideal for per-user, per-session, or per-app subscriptions. |
+| **Spread across shards** (24 shards, 8k+ sockets) | **18 ms** DO `put` p50, **68 ms** end-to-end notify | Auto-sharding distributes socket load naturally across Durable Objects. |
+| **Single hot-key fan-out** (all sockets watching 1 key on 1 shard) | **~42 µs/socket** runtime `ws.send()` cost (`62 ms` @ 1k, `359 ms` @ 8k) | Keep single-key fan-out under ~1k–4k receivers per shard, or shard/fan out via edge cache or pub/sub when broadcasting one key to tens of thousands of receivers simultaneously. |
+
+## Formal Verification
+
+Both protocols are formally specified in Spock and verified with unbounded Z3 proofs, deliberate `bug_*` counterexamples, runtime `vitest-spock` traces, and Norns fault simulation:
+
+- `spec/keystone-ttl.spock` — 192/192 unbounded Z3 proofs + 3 `bug_*` models (`bug_if_absent_blocked_by_expired`, `bug_expected_accepts_expired`, `bug_split_forgets_right_alarm`).
+- `spec/keystone-watch.spock` — 6 models including 5 `bug_*` counterexamples (`bug_split_without_resume_version`, `bug_split_before_left_drain`, `bug_subscribe_returns_before_ready`, `bug_split_uses_commit_clock`, `bug_compact_without_resync`).

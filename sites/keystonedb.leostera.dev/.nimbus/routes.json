@@ -32,6 +32,9 @@
     "/docs/design/splits-and-routing",
     "/docs/design/splits-and-routing/index.md",
     "/docs/design/splits-and-routing/index.mdx",
+    "/docs/design/ttl-and-watch",
+    "/docs/design/ttl-and-watch/index.md",
+    "/docs/design/ttl-and-watch/index.mdx",
     "/docs/get-started/faq",
     "/docs/get-started/faq/index.md",
     "/docs/get-started/faq/index.mdx",
@@ -68,6 +71,7 @@
     "/og/docs/design/overview.png",
     "/og/docs/design/secondary-indexes.png",
     "/og/docs/design/splits-and-routing.png",
+    "/og/docs/design/ttl-and-watch.png",
     "/og/docs/get-started/faq.png",
     "/og/docs/get-started/introduction.png",
     "/og/docs/get-started/quickstart.png",
@@ -83,5 +87,5 @@
     "docs": ""
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-10T04:40:52.822Z"
+  "builtAt": "2026-12-11T17:13:34.686Z"
 }

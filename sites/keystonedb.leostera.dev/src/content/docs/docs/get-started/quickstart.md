@@ -149,9 +149,26 @@ while (true) {
 }
 ```
 
-## 6. Next Steps
+## 6. Per-Key TTL & Live Subscriptions
+
+Attach per-key leases (`ttlMs` or `expiresAtMs`) directly to `put()`, and stream live key or prefix mutations over split-safe Hibernatable WebSockets with `subscribe()`:
+
+```ts
+// Acquire a 30-second lease atomically
+await db.put(["lease", "worker-1"], { ok: true }, { ifAbsent: true, ttlMs: 30_000 });
+
+// Stream live put, rm, and expire events across shard splits
+await using stream = await db.subscribe(["user"], { includeInitial: true });
+for await (const event of stream) {
+  if (event.type === "resync_required") break;
+  console.log(event.type, event.key, event.value);
+}
+```
+
+## 7. Next Steps
 
 - Understand the component topology in [Architecture Overview](/docs/design/overview/).
 - Learn how keys sort and encode in [Data Model & Tuple Encoding](/docs/design/data-model/).
 - Dive into the live splitting protocol in [B-link Splits & Routing](/docs/design/splits-and-routing/).
+- Explore leases and 32k-socket live subscriptions in [Per-Key TTL & Live Watch](/docs/design/ttl-and-watch/).
 - Add secondary indexes in [Secondary Indexes & Outbox](/docs/design/secondary-indexes/).

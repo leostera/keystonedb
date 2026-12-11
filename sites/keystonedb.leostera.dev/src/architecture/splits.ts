@@ -162,7 +162,7 @@ export const walkthrough = validateWalkthrough({
           stage: ['right', 'flow:copy'],
           source: sourceFocus(
             applySplitCopy,
-            'return this.core.applySplitCopy(fromWireSplitCopyPayload(payload), table);'
+            'const outcome = this.core.applySplitCopy(fromWireSplitCopyPayload(payload), table);'
           ),
           durable: 's1 holds [mid, hi), outbox partition, and jurisdiction, but no client routes there yet.',
           volatile: 'Copy RPC awaits acknowledgement from s1.',
@@ -211,7 +211,7 @@ export const walkthrough = validateWalkthrough({
           source: sourceFocus(
             runSplitOnce,
             'const copied = await this.copyToRightShard(shardNs, rightId, payload, resolvedTable);',
-            'if (!copied) {'
+            'if (!copied.ok) {'
           ),
           durable: 's0 still owns 100% of [lo, hi) in SQLite; hi and right_shard_id are untouched.',
           volatile: 'copyToRightShard returns false.',

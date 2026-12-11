@@ -25,6 +25,7 @@ KeystoneDB handles that layer for you. Every database begins as a single Durable
 | --- | --- | --- |
 | Store and range-scan ordered records per tenant | `env.KEYSTONE.open(table)` | [Quick Start](/docs/get-started/quickstart/) |
 | Scale past one Durable Object's storage or RPS | Automatic 3-phase B-link splits | [B-link Splits & Routing](/docs/design/splits-and-routing/) |
+| Expire leases automatically and push live key updates | `ttlMs` / `expiresAtMs` & `subscribe()` | [Per-Key TTL & Live Watch](/docs/design/ttl-and-watch/) |
 | Query by email, tag, slug, or substring | `KeystoneIndexedTable` | [Secondary Indexes & Outbox](/docs/design/secondary-indexes/) |
 | Delete an entire tenant safely under concurrent writes | Dekker generation fencing | [Consistency, Scans & Fences](/docs/design/consistency-and-scans/) |
 | Serve 10k–76k RPS on hot keys | `KeystoneReadCache` & edge SWR | [Edge Read Caching](/docs/design/caching/) |

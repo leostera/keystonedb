@@ -45,3 +45,44 @@ Under 256 concurrent mixed clients executing point reads, reverse scans, exact p
 - **Live splits:** `1 → 19 shards` automatically with zero manual intervention
 - **Data integrity:** **0 lost writes**, **0.00% error rate** across all 15 mixed workload cells
 - **1-RPC stats (`db.stats()`):** **20.0 ms** E2E p50 without fanning out across shards
+
+## 4. Per-Key TTL & Split-Safe Watch at Edge Scale (`weur`)
+
+End-to-end distributed edge benchmark across `11` TTL and live-watch scenarios in `weur` (**11/11 cells green**, **0.00% error rate**, **0 missed notifications**):
+
+| Scenario | Concurrency | Throughput | Delivery / Server Latency (p50 / p99) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **TTL lease `put` spread (`ttlMs`)** | 64c | **1,079.3 RPS** | DO 25 / 158 ms | 0.00% errors |
+| **Cold `subscribe` → `put` → notify** | 32c | **300.5 RPS** | Notify **32 / 89 ms** (Δ `<1 / 6 ms`) | Fresh WS attach + immediate write |
+| **Warm `put` → live notify (10 puts/op)** | 8c | 29.4 ops/s (294 puts/s) | Notify **22 / 40 ms** (Δ `<1 / 2 ms`) | 1,900 / 1,900 delivered |
+| **Warm `put` → live notify (10 puts/op)** | 32c | **85.4 ops/s (854 puts/s)** | Notify **25 / 56 ms** (Δ `<1 / 1 ms`) | 5,570 / 5,570 delivered |
+| **Live split during active `subscribe()`** | 4c | 4.0 splits/s | Split 158 / 224 ms · Notify **22 / 40 ms** | **0 missed events** across live splits |
+
+## 5. 32,000-Socket WebSocket Scale (`ShardWatchHub`)
+
+Measured live against a single Durable Object shard and across 24 shards, comparing legacy `O(N)` socket scanning (`getWebSockets()` + `deserializeAttachment()` per `put`) against `ShardWatchHub`'s `O(depth)` in-memory prefix-bucket index:
+
+### Single Shard — Disjoint Keys (1 matching socket per `put`)
+
+| Live Sockets (1 Shard) | Before (`O(N)`) DO `put` p50 / p99 | After (`ShardWatchHub`) DO `put` p50 / p99 | Speedup | End-to-End Notify |
+| ---: | ---: | ---: | ---: | ---: |
+| **0** | 26 / 39 ms | **24 / 28 ms** | baseline | 95.8 ms |
+| **1,000** | 34 / 51 ms | **24 / 29 ms** | 1.4× / 1.8× | 72.3 ms |
+| **4,000** | 52 / 68 ms | **24 / 30 ms** | 2.2× / 2.3× | 80.1 ms |
+| **8,000** | 71 / 110 ms | **22 / 26 ms** | 3.2× / 4.2× | 71.2 ms |
+| **16,001** | — | **20 / 72 ms** | flat | 78.0 ms |
+| **24,001** | — | **22 / 23 ms** | flat | 86.8 ms |
+| **32,001** | — | **23 / 26 ms** | **0 ms overhead** | **73.5 ms (10/10)** |
+
+- **Spread across 24 shards** (8,000 live sockets): DO `put` stays at **18 / 36 ms** p50/p99 with **68.1 ms** end-to-end notify (`10/10` delivered).
+
+### Single Shard — Hot-Key Fan-Out (all sockets watching 1 key)
+
+| Matching Sockets (1 Shard) | Before DO `put` p50 / p99 | After (`ShardWatchHub`) DO `put` p50 / p99 | Speedup | Delivered |
+| ---: | ---: | ---: | ---: | ---: |
+| **100** | 38 / 41 ms | **26 / 33 ms** | 1.46× | 500 / 500 |
+| **1,000** | 89 / 109 ms | **62 / 66 ms** | 1.44× / 1.65× | 5,000 / 5,000 |
+| **4,000** | 250 / 342 ms | **179 / 195 ms** | 1.40× / 1.75× | 18,615 / 18,615 |
+| **8,000** | 569 / 642 ms | **359 / 415 ms** | **1.58× / 1.55×** | **40,000 / 40,000 (100%)** |
+
+The residual fan-out slope is the raw Durable Object runtime `ws.send()` cost: **~42 µs per matching socket** (~42 ms per 1,000 simultaneous receivers on one shard).

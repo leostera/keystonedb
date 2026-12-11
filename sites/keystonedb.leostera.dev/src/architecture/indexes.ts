@@ -15,7 +15,7 @@ const indexedPut = sourceExcerpt(
   indexedFile,
   'indexed-put',
   'KeystoneIndexedTable.put()',
-  '  async put(key: TupleKey, value: JsonValue, condition?: PutCondition): Promise<PutResult> {',
+  '  async put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult> {',
   '    return result;\n  }'
 );
 
@@ -144,7 +144,7 @@ export const walkthrough = validateWalkthrough({
           stage: ['*', 'primary', 'flow:write'],
           source: sourceFocus(
             indexedPut,
-            'const result = await this.primary.put(key, value, condition, { recordOutbox: true });'
+            'const result = await this.primary.put(key, value, { ...options, recordOutbox: true });'
           ),
           durable: 'Primary KV row and outbox(seq, key, value, version) committed atomically.',
           volatile: 'Shard nudges OutboxDrainerDO with a debounced wake.',
