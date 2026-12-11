@@ -26,9 +26,9 @@ export interface ShardWatchQuery {
 export type OpenShardWatchFn = (shardId: ShardId, query: ShardWatchQuery) => Promise<WebSocket>;
 
 export const DEFAULT_WATCH_MAX_SHARDS = 64;
-const WATCH_ATTACH_MAX_ATTEMPTS = 5;
+const WATCH_ATTACH_MAX_ATTEMPTS = 8;
 const WATCH_ATTACH_BASE_DELAY_MS = 15;
-const WATCH_ATTACH_MAX_DELAY_MS = 250;
+const WATCH_ATTACH_MAX_DELAY_MS = 400;
 const WATCH_READY_TIMEOUT_MS = 5_000;
 
 export interface WatchOptions {
@@ -403,8 +403,10 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       rejectHandshake?.(new Error(`Watch shard ${shardId} handshake failed: ${reason}`));
     };
 
-    const handshakePromise = new Promise<Promise<void> | undefined>((resolve, reject) => {
-      resolveHandshake = resolve;
+    const handshakePromise = new Promise<void>((resolve, reject) => {
+      resolveHandshake = (next) => {
+        resolve(next);
+      };
       rejectHandshake = reject;
     });
 
@@ -432,7 +434,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         resolveHandshake?.(chained);
         return;
       }
-      this.handleFrame(shardId, frame, afterVersion);
+      void this.handleFrame(shardId, frame, afterVersion);
     });
 
     ws.addEventListener("close", () => {
@@ -468,10 +470,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       ws.accept();
     }
 
-    const followUp = await handshakePromise;
-    if (followUp !== undefined) {
-      await followUp;
-    }
+    await handshakePromise;
   }
 
   private detachShard(shardId: ShardId, reason: string): void {

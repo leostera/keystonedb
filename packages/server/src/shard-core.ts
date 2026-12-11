@@ -1535,7 +1535,11 @@ export class KeystoneShardCore {
   applySplitCopy(
     payload: SplitCopyPayload,
     table?: string,
-  ): { readonly applied: boolean; readonly matches: boolean } {
+  ): {
+    readonly applied: boolean;
+    readonly matches: boolean;
+    readonly versionClock: LamportVersion;
+  } {
     const outcome = this.tx.transactionSync(() => {
       const meta = this.meta();
       const incomingJurisdiction = payload.jurisdiction ?? null;
@@ -1545,7 +1549,7 @@ export class KeystoneShardCore {
           meta.lo.equals(payload.lo) &&
           !meta.lo.isEmpty() &&
           this.jurisdiction() === incomingJurisdiction;
-        return { applied: false, matches };
+        return { applied: false, matches, versionClock: this.versionClock() };
       }
 
       let totalBytes = 0;
@@ -1597,7 +1601,7 @@ export class KeystoneShardCore {
         outboxEnabled ? 1 : 0,
         splitClock,
       );
-      return { applied: true, matches: true };
+      return { applied: true, matches: true, versionClock: LamportVersion.parse(splitClock) };
     });
 
     KEYSTONE_TRACE.emit("keystone-shard", "split_copy", {
@@ -1613,13 +1617,17 @@ export class KeystoneShardCore {
   // Split step 2 (edge snapshot path): after R restores L's verbatim SQLite
   // snapshot, R sees split_from_id !== this.shardId, drops keys < mid, purges cloned
   // Durability rows, and activates itself.
-  settleFromSnapshot(expectedLo?: OrderedTerm, table?: string): { readonly settled: boolean } {
+  settleFromSnapshot(
+    expectedLo?: OrderedTerm,
+    table?: string,
+  ): { readonly settled: boolean; readonly versionClock: LamportVersion } {
     const outcome = this.tx.transactionSync(
       (): {
         settled: boolean;
         emitted: boolean;
         lo: OrderedTerm | null;
         hi: OrderedTerm | null;
+        versionClock: LamportVersion;
       } => {
         const row = this.sql
           .exec(
@@ -1632,7 +1640,13 @@ export class KeystoneShardCore {
           const currentLo = toTerm(row["lo"]);
           const matches =
             expectedLo !== undefined ? currentLo.equals(expectedLo) : !currentLo.isEmpty();
-          return { settled: matches, emitted: false, lo: null, hi: null };
+          return {
+            settled: matches,
+            emitted: false,
+            lo: null,
+            hi: null,
+            versionClock: this.versionClock(),
+          };
         }
         const splitMid = toNullableTerm(row["split_mid"]);
         if (
@@ -1642,7 +1656,13 @@ export class KeystoneShardCore {
           splitFromId === this.shardId ||
           (expectedLo !== undefined && !splitMid.equals(expectedLo))
         ) {
-          return { settled: false, emitted: false, lo: null, hi: null };
+          return {
+            settled: false,
+            emitted: false,
+            lo: null,
+            hi: null,
+            versionClock: this.versionClock(),
+          };
         }
 
         const splitMidBytes = splitMid.toBytes();
@@ -1677,7 +1697,13 @@ export class KeystoneShardCore {
           }
         }
         this.recomputeKvBytes();
-        return { settled: true, emitted: true, lo: splitMid, hi: toNullableTerm(row["hi"]) };
+        return {
+          settled: true,
+          emitted: true,
+          lo: splitMid,
+          hi: toNullableTerm(row["hi"]),
+          versionClock: this.versionClock(),
+        };
       },
     );
 
@@ -1689,7 +1715,7 @@ export class KeystoneShardCore {
         hi: outcome.hi !== null ? outcome.hi.toBytes() : null,
       });
     }
-    return { settled: outcome.settled };
+    return { settled: outcome.settled, versionClock: outcome.versionClock };
   }
 
   // Split step 3 (cutover on L): shrink [lo, mid), link right -> R, drop keys >= mid.

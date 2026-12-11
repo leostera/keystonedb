@@ -202,7 +202,10 @@ describe("Per-Key TTL & Lease Semantics", () => {
     // Apply split copy on R and commit split on L
     const rightHost = createSqliteHost();
     const right = new KeystoneShardCore(rightId, rightHost.sql, rightHost.tx);
-    expect(right.applySplitCopy(payload!, "sessions")).toEqual({ applied: true, matches: true });
+    expect(right.applySplitCopy(payload!, "sessions")).toMatchObject({
+      applied: true,
+      matches: true,
+    });
     expect(right.nextTtlDeadlineMs()).toBe(500);
     expect(right.watchCompactedThrough()).toBe(payload!.versionClock!);
 
@@ -785,5 +788,54 @@ describe("Split-Safe Watch Log & KeystoneWatchStream", () => {
     expect(s1Queries.at(-1)?.afterVersion).toBe(LamportVersion.parse(11));
 
     stream.close();
+  });
+
+  test("concurrent left-half writes during beginSplit -> copyToRightShard do not advance R's resumeVersion past R's initial versionClock", () => {
+    const leftHost = createSqliteHost();
+    const rightHost = createSqliteHost();
+    const left = new KeystoneShardCore(ShardId.parse("s0"), leftHost.sql, leftHost.tx);
+    const right = new KeystoneShardCore(ShardId.parse("s1"), rightHost.sql, rightHost.tx);
+    left.initRoot(TableName.parse("skew"));
+
+    // Seed 2 keys (v=1, v=2)
+    left.put(OrderedTerm.encode(["k", "a"]), EncodedValue.encode("a0"), undefined, { nowMs: 100 });
+    left.put(OrderedTerm.encode(["k", "z"]), EncodedValue.encode("z0"), undefined, { nowMs: 100 });
+    expect(left.versionClock()).toBe(LamportVersion.parse(2));
+
+    // Phase 1: beginSplit at ["k", "m"] captures versionClock = 2
+    const payload = left.beginSplit(ShardId.parse("s1"), OrderedTerm.encode(["k", "m"]));
+    expect(payload).not.toBeNull();
+    expect(payload?.versionClock).toBe(LamportVersion.parse(2));
+
+    // Concurrent left-half writes during split copy advance left.versionClock to 4!
+    left.put(OrderedTerm.encode(["k", "a"]), EncodedValue.encode("a1"), undefined, { nowMs: 101 });
+    left.put(OrderedTerm.encode(["k", "a"]), EncodedValue.encode("a2"), undefined, { nowMs: 102 });
+    expect(left.versionClock()).toBe(LamportVersion.parse(4));
+
+    // Phase 2: right receives split copy with initial versionClock = 2 (NOT 4!)
+    const copied = right.applySplitCopy(payload!, "skew");
+    expect(copied).toEqual({
+      applied: true,
+      matches: true,
+      versionClock: LamportVersion.parse(2),
+    });
+
+    // Phase 3: commitSplit on left (left.versionClock is 4, but resumeVersion MUST use copied.versionClock = 2!)
+    const notice = left.commitSplit(ShardId.parse("s1"));
+    expect(notice).not.toBeNull();
+
+    // Right receives 2 post-split writes (v=3, v=4): replaying from copied.versionClock = 2 sees BOTH!
+    right.put(OrderedTerm.encode(["k", "z"]), EncodedValue.encode("z1"), undefined, { nowMs: 103 });
+    right.put(OrderedTerm.encode(["k", "z"]), EncodedValue.encode("z2"), undefined, { nowMs: 104 });
+
+    const replay = right.readWatchLogSince(copied.versionClock, OrderedTerm.EMPTY, null);
+    expect(replay.compacted).toBe(false);
+    if (!replay.compacted) {
+      expect(replay.events.map((e) => e.version)).toEqual([
+        LamportVersion.parse(3),
+        LamportVersion.parse(4),
+      ]);
+      expect(replay.events.map((e) => e.value?.decode())).toEqual(["z1", "z2"]);
+    }
   });
 });

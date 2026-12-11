@@ -21,6 +21,7 @@ const SPLIT_PASSES_RESUME_VERSION: Bool; // bug toggle: attach to R with afterVe
 const SPLIT_WAITS_FOR_LEFT_DRAIN: Bool;  // bug toggle: FIFO WebSocket delivers split notice AFTER <= splitClock events
 const COMPACT_EMITS_RESYNC: Bool;        // bug toggle: emit resync_required when afterVersion < compacted_through
 const SUBSCRIBE_AWAITS_READY: Bool;      // bug toggle: open() awaits full ready/moved handshake before resolving
+const SPLIT_USES_BEGIN_CLOCK: Bool;      // bug toggle: resumeVersion uses R's initial (beginSplit) clock, not L's post-write commitSplit clock
 
 const SHARDS: Int = KEYS;
 
@@ -43,6 +44,7 @@ struct ShardWatchState {
     splitting: Bool,
     split_mid: Option<Bound>,
     split_right: Option<Shard>,
+    split_begin_clock: Int,
     lo: Bound,
     hi: Bound,
     version_clock: Int,
@@ -60,6 +62,7 @@ impl ShardWatchState {
             splitting: false,
             split_mid: None,
             split_right: None,
+            split_begin_clock: 0,
             lo: 0,
             hi: KEYS,
             version_clock: 0,
@@ -76,6 +79,7 @@ impl ShardWatchState {
             splitting: false,
             split_mid: None,
             split_right: None,
+            split_begin_clock: 0,
             lo: 0,
             hi: 0,
             version_clock: 0,
@@ -189,7 +193,8 @@ impl World {
         }
     }
 
-    // Phase 1: beginSplit freezes writes on [mid, hi).
+    // Phase 1: beginSplit freezes writes on [mid, hi) and snapshots `split_begin_clock` for R.
+    // Writes on [lo, mid) remain unblocked and MAY advance `sh.version_clock` before commit_split!
     action begin_split(self, s: Shard, r: Shard, mid: Bound) -> World {
         let sh = self.shards[s];
         require sh.active && !sh.splitting;
@@ -204,14 +209,17 @@ impl World {
                     splitting: true,
                     split_mid: Some(mid),
                     split_right: Some(r),
+                    split_begin_clock: sh.version_clock,
                 },
             ),
             next_shard: self.next_shard + 1,
         }
     }
 
-    // Phase 2+3: commitSplit carries `version_clock` to R and enqueues `{ type: "split", right: R, resume_after: split_clock }`
-    // into S's FIFO WebSocket stream (at version `split_clock`).
+    // Phase 2+3: R inherits `split_begin_clock` (the clock when [mid, hi) froze & copied).
+    // Meanwhile L's `sh.version_clock` may have advanced from concurrent left-half writes!
+    // Sending `resume_after = sh.version_clock` instead of `split_begin_clock` causes R to
+    // drop its first `(sh.version_clock - split_begin_clock)` post-split events!
     action commit_split(self, s: Shard) -> World {
         let sh = self.shards[s];
         require sh.active && sh.splitting;
@@ -219,8 +227,9 @@ impl World {
         require let Some(r) = sh.split_right;
         require !self.shards[r].active;
 
-        let split_clock = sh.version_clock;
-        let notice = SplitNotice { right: r, resume_after: split_clock };
+        let r_init_clock = sh.split_begin_clock;
+        let resume_clock = if SPLIT_USES_BEGIN_CLOCK { r_init_clock } else { sh.version_clock };
+        let notice = SplitNotice { right: r, resume_after: resume_clock };
         // Only subscribers already attached to `s` when `commit_split` runs receive the
         // live FIFO `{ type: "split" }` frame on `s`'s WebSocket stream!
         let next_notices = match self.sub[s] {
@@ -233,6 +242,7 @@ impl World {
             splitting: false,
             split_mid: None,
             split_right: None,
+            split_begin_clock: 0,
             hi: mid,
             split_notices: next_notices,
         };
@@ -241,10 +251,11 @@ impl World {
             splitting: false,
             split_mid: None,
             split_right: None,
+            split_begin_clock: 0,
             lo: mid,
             hi: sh.hi,
-            version_clock: split_clock,
-            compacted_through: split_clock,
+            version_clock: r_init_clock,
+            compacted_through: r_init_clock,
             log: {},
             log_count: 0,
             split_notices: {},
@@ -253,8 +264,8 @@ impl World {
         // Bug path: if subscriber attaches to R out-of-band without waiting for S's FIFO stream.
         let next_sub = if !SPLIT_WAITS_FOR_LEFT_DRAIN {
             match self.sub[s] {
-                SubAttached { cursor: _ } => self.sub.update(r, SubPendingSplit { resume_after: split_clock }),
-                SubPendingSplit { resume_after: _ } => self.sub.update(r, SubPendingSplit { resume_after: split_clock }),
+                SubAttached { cursor: _ } => self.sub.update(r, SubPendingSplit { resume_after: resume_clock }),
+                SubPendingSplit { resume_after: _ } => self.sub.update(r, SubPendingSplit { resume_after: resume_clock }),
                 SubDetached => self.sub,
             }
         } else {
@@ -420,6 +431,7 @@ model small {
     const SPLIT_WAITS_FOR_LEFT_DRAIN = true;
     const COMPACT_EMITS_RESYNC = true;
     const SUBSCRIBE_AWAITS_READY = true;
+    const SPLIT_USES_BEGIN_CLOCK = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -452,5 +464,11 @@ model bug_compact_without_resync {
 model bug_subscribe_returns_before_ready {
     ..small;
     const SUBSCRIBE_AWAITS_READY = false;
+    expect = invariant(World::gap_free_or_resync);
+}
+
+model bug_split_uses_commit_clock {
+    ..small;
+    const SPLIT_USES_BEGIN_CLOCK = false;
     expect = invariant(World::gap_free_or_resync);
 }

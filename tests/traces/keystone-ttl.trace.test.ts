@@ -53,7 +53,7 @@ describe("spec/keystone-ttl.spock runtime trace conformance", () => {
     trace.step("begin_split", [0, 1, 1], {});
 
     const applied = s1.applySplitCopy(payload!, "ttl-trace");
-    expect(applied).toEqual({ applied: true, matches: true });
+    expect(applied).toMatchObject({ applied: true, matches: true });
     expect(s1.nextTtlDeadlineMs()).toBe(1);
     const notice = s0.commitSplit(ShardId.parse("shard-1"));
     expect(notice).not.toBeNull();

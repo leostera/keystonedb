@@ -43,7 +43,7 @@ it("persists jurisdiction in workerd SQLite across initRoot and split copy, reje
       },
       table,
     );
-    expect(res).toEqual({ applied: true, matches: true });
+    expect(res).toMatchObject({ applied: true, matches: true });
     expect(child.stats(table).jurisdiction).toBe("eu");
   });
 

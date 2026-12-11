@@ -35,7 +35,10 @@ describe("spec/keystone-watch.spock runtime trace conformance", () => {
     expect(payload).not.toBeNull();
     trace.step("begin_split", [0, 1, 1], {});
 
-    expect(s1.applySplitCopy(payload!, "watch-trace")).toEqual({ applied: true, matches: true });
+    expect(s1.applySplitCopy(payload!, "watch-trace")).toMatchObject({
+      applied: true,
+      matches: true,
+    });
     const notice = s0.commitSplit(ShardId.parse("shard-1"));
     expect(notice?.splitVersion).toBe(LamportVersion.parse(1));
     trace.step("commit_split", [0], {});

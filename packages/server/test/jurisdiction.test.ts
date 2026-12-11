@@ -123,16 +123,19 @@ describe("Jurisdiction-safe child shard splits", () => {
     const rightHost = createSqliteHost();
     const right = new KeystoneShardCore(rightId, rightHost.sql, rightHost.tx);
     const applied = right.applySplitCopy(roundTripped, table);
-    expect(applied).toEqual({ applied: true, matches: true });
+    expect(applied).toMatchObject({ applied: true, matches: true });
     expect(right.jurisdiction()).toBe(eu);
 
     // Duplicate retry with matching jurisdiction reports matches: true; mismatched jurisdiction reports matches: false.
-    expect(right.applySplitCopy(roundTripped, table)).toEqual({ applied: false, matches: true });
-    expect(right.applySplitCopy({ ...roundTripped, jurisdiction: fedramp }, table)).toEqual({
+    expect(right.applySplitCopy(roundTripped, table)).toMatchObject({
+      applied: false,
+      matches: true,
+    });
+    expect(right.applySplitCopy({ ...roundTripped, jurisdiction: fedramp }, table)).toMatchObject({
       applied: false,
       matches: false,
     });
-    expect(right.applySplitCopy({ ...roundTripped, jurisdiction: null }, table)).toEqual({
+    expect(right.applySplitCopy({ ...roundTripped, jurisdiction: null }, table)).toMatchObject({
       applied: false,
       matches: false,
     });
@@ -149,7 +152,7 @@ describe("Jurisdiction-safe child shard splits", () => {
     expect(childPayload!.jurisdiction).toBe(eu);
     const grandChildHost = createSqliteHost();
     const grandChild = new KeystoneShardCore(grandChildId, grandChildHost.sql, grandChildHost.tx);
-    expect(grandChild.applySplitCopy(childPayload!, table)).toEqual({
+    expect(grandChild.applySplitCopy(childPayload!, table)).toMatchObject({
       applied: true,
       matches: true,
     });
@@ -174,7 +177,7 @@ describe("Jurisdiction-safe child shard splits", () => {
     // Clone SQLite verbatim to model native DO snapshot restore.
     const rightHost = cloneDb(leftHost.db);
     const right = new KeystoneShardCore(rightId, rightHost.sql, rightHost.tx);
-    expect(right.settleFromSnapshot(payload!.lo, table)).toEqual({ settled: true });
+    expect(right.settleFromSnapshot(payload!.lo, table)).toMatchObject({ settled: true });
     expect(right.jurisdiction()).toBe(fedramp);
   });
 

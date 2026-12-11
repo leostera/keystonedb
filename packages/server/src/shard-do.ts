@@ -379,6 +379,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         },
       },
     });
+    // Handle keep-alive pings in the runtime without waking a hibernated shard DO.
+    if (typeof this.ctx.setWebSocketAutoResponse === "function") {
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    }
   }
 
   private resolveTableName(explicit?: string): TableName {
@@ -887,7 +891,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   async applySplitCopy(
     payload: WireSplitCopyPayload,
     table: string,
-  ): Promise<{ readonly applied: boolean; readonly matches: boolean }> {
+  ): Promise<{
+    readonly applied: boolean;
+    readonly matches: boolean;
+    readonly versionClock: number;
+  }> {
     const outcome = this.core.applySplitCopy(fromWireSplitCopyPayload(payload), table);
     if (outcome.applied) {
       await this.syncTtlReapAlarm();
@@ -915,7 +923,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   async settleSnapshot(
     table: string,
     expectedLo?: Uint8Array,
-  ): Promise<{ readonly settled: boolean }> {
+  ): Promise<{ readonly settled: boolean; readonly versionClock: number }> {
     const result = this.core.settleFromSnapshot(
       expectedLo !== undefined ? OrderedTerm.parse(expectedLo) : undefined,
       table,
@@ -1135,7 +1143,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           rightShardId: meta.rightShardId,
           currentVersion: replay.currentVersion,
         });
-        lastVersion = LamportVersion.parse(parsedAfter);
+        // Clamp lastVersion to replay.currentVersion so a stale/ahead afterVersion can
+        // never cause this shard to drop future live events.
+        lastVersion = LamportVersion.parse(Math.min(parsedAfter, replay.currentVersion));
         for (const ev of replay.events) {
           this.sendWatchFrame(serverSocket, {
             type: "event",
@@ -1146,7 +1156,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             value: ev.value !== null ? ev.value.decode() : null,
             ...(ev.expiresAtMs !== null ? { expiresAtMs: ev.expiresAtMs } : {}),
           });
-          lastVersion = ev.version;
+          if (ev.version > lastVersion) {
+            lastVersion = ev.version;
+          }
         }
         serverSocket.serializeAttachment({
           prefixHex,
@@ -1279,7 +1291,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
     const rightId = shardNs.idFromString(rightShardId);
     const copied = await this.copyToRightShard(shardNs, rightId, payload, resolvedTable);
-    if (!copied) {
+    if (!copied.ok) {
       this.core.abortSplit(rightShardId);
       return { notice: null, copyFailed: true };
     }
@@ -1287,7 +1299,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const notice = this.core.commitSplit(rightShardId);
     if (notice !== null) {
       const nowMs = Date.now();
-      const resumeVersion = notice.splitVersion ?? this.core.versionClock();
+      // Use R's initial versionClock (the beginSplit clock when [mid, hi) froze) rather than
+      // L's post-write commitSplit clock, because concurrent left-half writes during copyToRightShard
+      // advance L's version_clock ahead of R!
+      const resumeVersion =
+        copied.rightInitVersion ?? notice.splitVersion ?? this.core.versionClock();
       this.broadcastWatchSplit(notice.splitKey, notice.rightShardId, resumeVersion);
       await this.syncTtlReapAlarm();
       this.load.resetHotKeys();
@@ -1367,7 +1383,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     rightId: DurableObjectId,
     payload: SplitCopyPayload,
     table: string,
-  ): Promise<boolean> {
+  ): Promise<{ readonly ok: boolean; readonly rightInitVersion: LamportVersion | null }> {
     const storage = asSnapshotStorage(this.ctx.storage);
     if (storage.snapshot !== undefined) {
       try {
@@ -1380,7 +1396,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         }
         const settleStub = shardNs.get(rightId);
         const settled = await settleStub.settleSnapshot(table, payload.lo.toBytes());
-        if (settled.settled) return true;
+        if (settled.settled) {
+          return { ok: true, rightInitVersion: LamportVersion.parse(settled.versionClock) };
+        }
       } catch {
         // Local workerd does not implement snapshots yet; fall back to logical copy.
       }
@@ -1389,9 +1407,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     try {
       const stub = shardNs.get(rightId);
       const outcome = await stub.applySplitCopy(toWireSplitCopyPayload(payload), table);
-      return outcome.applied || outcome.matches;
+      if (outcome.applied || outcome.matches) {
+        return {
+          ok: true,
+          rightInitVersion: LamportVersion.parse(outcome.versionClock),
+        };
+      }
+      return { ok: false, rightInitVersion: null };
     } catch {
-      return false;
+      return { ok: false, rightInitVersion: null };
     }
   }
 }
