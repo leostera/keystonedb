@@ -6,6 +6,41 @@ Before `1.0.0`, minor releases (`0.x.0`) may include breaking API cleanups; patc
 
 ---
 
+## [0.4.0] - 2026-12-12
+
+### Highlights
+
+- **Round 7 Correctness Hardening (Colocated Splits, ABA Safety & Outbox Backpressure)**:
+  - **Eliminated permanent auto-split lockout on colocated shards**: Added O(1) `hasMultipleColocationGroups()` / `soleColocationGroup()` (2 B-tree seeks) plus a RAM `knownSingleGroup` guard on `KeystoneShardDO` so oversized single-group shards skip no-op `scheduleSplit()` calls completely (0 `durability_calls` writes, 0 `DuplicateDurableCallError` throws), and advance `split_epoch` on any completed no-op durable split so future auto-splits are never locked out once a 2nd group arrives.
+  - **Eliminated Lamport `version` regression / ABA violation on `rm()` + DO eviction**: Enforced `DurableClockInv` across `rm()` and `tx()` so deleting a row flushes `keystone_meta.version_clock` whenever no `watch_log` or `outbox` entry durably recorded the clock, while keeping hot `put()` and `put`-ending `tx()` strictly 1-page (0 `keystone_meta` writes on buffered writes #2..#255).
+  - **Protected uninitialized child shards & unsettled snapshots**: `ensureRootIfUnused()` no longer calls `setColocationDepth()` on non-root `unused` shards or unsettled snapshot clones (returning `RETRY` with 0 SQLite writes).
+  - **Fixed `tx()` Phase 2 `maxOutboxRows` pre-check**: Pre-scans `anyOutboxRequested` across all ops and counts `rm` outbox entries strictly against live rows so `maxOutboxRows` is never bypassed.
+  - **Strict predicate validation & top-level `recordOutbox` on `tx()`**: `KeystoneClient.tx()` rejects ambiguous multi-predicate checks (`RangeError`), supports top-level `recordOutbox?: boolean` on `TxRequest`, and `rm()` rejects ambiguous `ifExists + expectedVersion`. `KeystoneReadCache.tx()` deduplicates mutated keys and evicts on uncertain transport failures.
+- **Performance & SRS Cost-to-Serve Optimizations**:
+  - **~60–67% fewer SQLite reads in `tx()`**: Shared a single per-transaction row cache across Phase 1 (checks), Phase 2 (overload pre-checks), and Phase 3 (apply) so every distinct key is `SELECT`ed from `keystone_kv` at most once.
+  - **Zero-decode `OrderedTerm.prefixOfDepth()`**: Added `sliceTuplePrefixBytes()` walking self-delimiting wire tags directly in bytes with zero tuple decoding or re-encoding (verified against `encodeTuple(decodeTuple(b).slice(0, d))` across 1,000 randomized nested tuples).
+  - **Zero-SQLite warm `KeystoneRouterDO`**: Cached `colocationDepth` in RAM on `KeystoneRouterDO` so warm `lookup()`, `snapshot()`, and `stats()` perform 0 SQLite queries.
+  - Added SRS cost regression test verifying 50 consecutive hot `tx()` commits with 0 watchers perform 0 `keystone_meta` writes and 0 `keystone_watch_log` writes.
+- **Formal Verification**:
+  - Extended `spec/keystone-colocated-tx.spock` with `rm_key`, `evict_shard`, and negative model `bug_rm_eviction_regresses_version` (5/5 models passing).
+  - Extended `lean/KeystoneCoreProofs.lean` with `DurableClockRecovery` proofs (`put_preserves_durable_clock`, `rm_flush_preserves_durable_clock`, `evict_recovery_no_aba`, 0 `sorry`s).
+
+### Upgrade Instructions (`0.3.0` → `0.4.0`)
+
+1. **Bump packages in your KeystoneDB Worker and caller Workers**:
+   ```sh
+   bun add keystonedb@^0.4.0
+   # or if using granular packages:
+   bun add @keystonedb/shared@^0.4.0 @keystonedb/client@^0.4.0 @keystonedb/server@^0.4.0
+   ```
+2. **Deploy your KeystoneDB Worker first, then your caller Workers**:
+   ```sh
+   bun run deploy
+   ```
+   - **Drop-in backwards-compatible upgrade**: Zero new SQLite migrations and zero wire-protocol breaking changes from `0.3.0`.
+
+---
+
 ## [0.3.0] - 2026-12-12
 
 ### Highlights

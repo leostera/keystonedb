@@ -1,6 +1,6 @@
 {
   "name": "@keystonedb/shared",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Ordered tuple encoding, canonical JSON values, cursors, wire DTOs, branded domain types, and errors for KeystoneDB.",
   "license": "MIT",
   "repository": {
