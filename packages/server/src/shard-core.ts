@@ -1985,7 +1985,7 @@ export class KeystoneShardCore {
       let anyWatchRequestedFlush = false;
       let anyMutated = false;
       let anyDeleted = false;
-      let maxDurableVersionInTx = this.persistedVersionClock;
+      let maxLoggedVersionInTx = this.persistedVersionClock;
 
       for (const op of ops) {
         const keyHex = op.key.toHex();
@@ -2013,10 +2013,6 @@ export class KeystoneShardCore {
           );
           this.cachedKvBytes = Math.max(0, this.cachedKvBytes + deltaBytes);
           this.cachedVersionClock = nextVersion;
-          // nextVersion is durably stored in keystone_kv.version (with kv_bytes_dirty=1).
-          if (nextVersion > maxDurableVersionInTx) {
-            maxDurableVersionInTx = nextVersion;
-          }
           if (shouldOutbox) {
             this.cachedOutboxEnabled = true;
             this.sql.exec(
@@ -2036,6 +2032,9 @@ export class KeystoneShardCore {
             recordWatchLog,
           );
           if (watchRequestedFlush) anyWatchRequestedFlush = true;
+          if ((recordWatchLog || shouldOutbox) && nextVersion > maxLoggedVersionInTx) {
+            maxLoggedVersionInTx = nextVersion;
+          }
           this.unflushedMetaWrites += 1;
           this.unflushedMetaBytes += Math.abs(deltaBytes);
           anyMutated = true;
@@ -2098,8 +2097,8 @@ export class KeystoneShardCore {
             recordWatchLog,
           );
           if (watchRequestedFlush) anyWatchRequestedFlush = true;
-          if ((recordWatchLog || shouldOutbox) && nextVersion > maxDurableVersionInTx) {
-            maxDurableVersionInTx = nextVersion;
+          if ((recordWatchLog || shouldOutbox) && nextVersion > maxLoggedVersionInTx) {
+            maxLoggedVersionInTx = nextVersion;
           }
           this.unflushedMetaWrites += 1;
           this.unflushedMetaBytes += removedBytes;
@@ -2118,7 +2117,20 @@ export class KeystoneShardCore {
       }
 
       // Preserve ABA-safe Lamport monotonicity across DO eviction whenever a deletion could
-      // drop the highest durable version below cachedVersionClock.
+      // drop the highest durable version below cachedVersionClock (including put-expired + rm
+      // of the same key within a single tx).
+      let maxDurableVersionInTx = maxLoggedVersionInTx;
+      if (anyDeleted && maxDurableVersionInTx < this.cachedVersionClock) {
+        for (const state of rowCache.values()) {
+          if (
+            state.rawValue !== null &&
+            state.version !== null &&
+            state.version > maxDurableVersionInTx
+          ) {
+            maxDurableVersionInTx = state.version;
+          }
+        }
+      }
       const needsClockFlush = anyDeleted && maxDurableVersionInTx < this.cachedVersionClock;
       if (
         outboxFlipped ||

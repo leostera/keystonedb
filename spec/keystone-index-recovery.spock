@@ -13,9 +13,10 @@
 //   (zero missing entries, zero zombie entries)!
 
 const MAX_VER: Int;
-const RETRY_RESUMES_INCOMPLETE: Bool;   // Mode A fix: fence.ver == v && !completed resumes instead of skipping
-const PERSIST_PENDING_CLEANUP: Bool;    // Mode B fix: fence preserves pending_cleanup across retries & overwrites
-const CLEANUP_ON_SUPERSEDED_RETRY: Bool;// Mode C fix: fence.ver > v runs conditional CAS rm(expected: v) before returning
+const RETRY_RESUMES_INCOMPLETE: Bool;    // Mode A fix: fence.ver == v && !completed resumes instead of skipping
+const PERSIST_PENDING_CLEANUP: Bool;     // Mode B fix: fence preserves pending_cleanup across retries & overwrites
+const CLEANUP_ON_SUPERSEDED_RETRY: Bool; // Mode C fix: fence.ver > v runs conditional CAS rm(expected: v) before returning
+const PERSIST_BACKFILL_PENDING: Bool;    // R9-5 fix: backfillIndex persists META_KEY.pending before apply so crashed backfill replays Mode C even after primary rm
 
 type Ver = 1..=MAX_VER;
 type Slot = 0..2;
@@ -382,6 +383,20 @@ impl World {
         Self { ..self, w1: WIdle }
     }
 
+    // R9-5: Models online backfill (v=1, not backed by outbox) crashing after starting and resuming
+    // after a live delete/update (v>=2) removed the row from primary. Without persisting META_KEY.pending
+    // before apply, resuming backfill never sees the row in primary.scan() and marks v=1 done without
+    // running Mode C cleanup, leaving any v=1 cell written before the crash as a permanent zombie!
+    action abandon_crashed_backfill_v1(self) -> World {
+        require !PERSIST_BACKFILL_PENDING;
+        require self.emitted[1] && !self.acked[1];
+        require self.highest_ver >= 2;
+        require self.fence_ver >= 1;
+        require !World::worker_running_ver(self.w0, 1);
+        require !World::worker_running_ver(self.w1, 1);
+        Self { ..self, acked: self.acked.update(1, true) }
+    }
+
     action next(self) -> World {
         any {
             any t0: Bool, t1: Bool { self.emit_version(t0, t1) },
@@ -403,6 +418,7 @@ impl World {
             self.finish_deletes_w1(),
             self.post_check_w1(),
             self.crash_w1(),
+            self.abandon_crashed_backfill_v1(),
         }
     }
 
@@ -425,6 +441,7 @@ model small {
     const RETRY_RESUMES_INCOMPLETE = true;
     const PERSIST_PENDING_CLEANUP = true;
     const CLEANUP_ON_SUPERSEDED_RETRY = true;
+    const PERSIST_BACKFILL_PENDING = true;
     init = World::init;
     next = World::next;
     invariants = [World::exact_projection_when_drained];
@@ -446,5 +463,11 @@ model bug_mode_b_lost_pending_cleanup {
 model bug_mode_c_superseded_retry_leaks_zombie {
     ..small;
     const CLEANUP_ON_SUPERSEDED_RETRY = false;
+    expect = invariant(World::exact_projection_when_drained);
+}
+
+model bug_r9_backfill_crash_without_pending_journal {
+    ..small;
+    const PERSIST_BACKFILL_PENDING = false;
     expect = invariant(World::exact_projection_when_drained);
 }

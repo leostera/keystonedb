@@ -130,9 +130,15 @@ interface StoredEntryRecord {
   readonly value: JsonValue;
 }
 
+interface PendingBackfillItem {
+  readonly key: TupleKey;
+  readonly value: JsonValue;
+}
+
 interface IndexMetaRecord {
   readonly status: IndexStatus;
   readonly backfillCursor: string | null;
+  readonly pending: readonly PendingBackfillItem[];
 }
 
 // Extract deduplicated lowercase 3-character trigrams for substring search (`LIKE '%term%'`).
@@ -284,9 +290,36 @@ function parseIndexMetaRecord(value: JsonValue | undefined): IndexMetaRecord | n
   if (!isJsonObject(value)) return null;
   const status = value["status"];
   const backfillCursor = value["backfillCursor"];
+  const rawPending = value["pending"];
   if (status !== "building" && status !== "ready") return null;
   if (backfillCursor !== null && typeof backfillCursor !== "string") return null;
-  return { status, backfillCursor };
+  const pending: PendingBackfillItem[] = [];
+  if (rawPending !== undefined) {
+    if (!Array.isArray(rawPending)) return null;
+    for (const item of rawPending) {
+      if (!isJsonObject(item)) return null;
+      const key = parseTupleKeyFromJson(item["k"]);
+      const itemVal = item["v"];
+      if (key === null || itemVal === undefined) return null;
+      pending.push({ key, value: itemVal });
+    }
+  }
+  return { status, backfillCursor, pending };
+}
+
+function serializeIndexMetaRecord(record: IndexMetaRecord): JsonObject {
+  return {
+    status: record.status,
+    backfillCursor: record.backfillCursor,
+    ...(record.pending.length > 0
+      ? {
+          pending: record.pending.map((item) => ({
+            k: tupleKeyToJson(item.key),
+            v: item.value,
+          })),
+        }
+      : {}),
+  };
 }
 
 function fenceKeyFor(primaryKey: TupleKey): TupleKey {
@@ -716,6 +749,9 @@ export class KeystoneIndexedTable<
 
   // Online `building -> ready` backfill: scans primary table with resumable ScanCursor
   // and applies existing rows at version 0 (never overwriting live fenced mutations!).
+  // Persists each in-flight batch in META_KEY.pending BEFORE applying so a crash between
+  // Step 2 (entry upsert) and Step 4 (post-write fence cleanup) always replays Mode C
+  // zombie cleanup on resume even if the primary row was subsequently deleted.
   async backfillIndex(
     indexKey: keyof TIndexes & string,
     options: { readonly batchSize?: number } = {},
@@ -725,7 +761,7 @@ export class KeystoneIndexedTable<
 
     const metaRes = await table.get(META_KEY);
     const existingMeta = metaRes.found ? parseIndexMetaRecord(metaRes.value) : null;
-    if (existingMeta?.status === "ready") {
+    if (existingMeta?.status === "ready" && existingMeta.pending.length === 0) {
       return { status: "ready", scanned: 0, applied: 0 };
     }
 
@@ -736,12 +772,48 @@ export class KeystoneIndexedTable<
     let scanned = 0;
     let applied = 0;
 
-    while (true) {
-      const page = await this.primary.scan(cursor ?? [], { limit: batchSize });
-      for (const item of page.entries) {
+    // Replay any in-flight batch from a prior crashed backfill attempt before scanning forward.
+    if (existingMeta !== null && existingMeta.pending.length > 0) {
+      for (const item of existingMeta.pending) {
         const didApply = await this.applyProjectionEvent(
           indexKey,
-          item.key.decode(),
+          item.key,
+          BACKFILL_VERSION,
+          "put",
+          item.value,
+        );
+        if (didApply) applied += 1;
+      }
+      await table.put(
+        META_KEY,
+        serializeIndexMetaRecord({
+          status: "building",
+          backfillCursor: existingMeta.backfillCursor,
+          pending: [],
+        }),
+      );
+    }
+
+    while (true) {
+      const page = await this.primary.scan(cursor ?? [], { limit: batchSize });
+      const pendingBatch: PendingBackfillItem[] = page.entries.map((item) => ({
+        key: item.key.decode(),
+        value: item.value,
+      }));
+      if (pendingBatch.length > 0) {
+        await table.put(
+          META_KEY,
+          serializeIndexMetaRecord({
+            status: "building",
+            backfillCursor: cursor !== null ? cursor.toBase64() : null,
+            pending: pendingBatch,
+          }),
+        );
+      }
+      for (const item of pendingBatch) {
+        const didApply = await this.applyProjectionEvent(
+          indexKey,
+          item.key,
           BACKFILL_VERSION,
           "put",
           item.value,
@@ -751,10 +823,20 @@ export class KeystoneIndexedTable<
       }
       cursor = page.cursor;
       if (cursor === null) {
-        await table.put(META_KEY, { status: "ready", backfillCursor: null });
+        await table.put(
+          META_KEY,
+          serializeIndexMetaRecord({ status: "ready", backfillCursor: null, pending: [] }),
+        );
         return { status: "ready", scanned, applied };
       }
-      await table.put(META_KEY, { status: "building", backfillCursor: cursor.toBase64() });
+      await table.put(
+        META_KEY,
+        serializeIndexMetaRecord({
+          status: "building",
+          backfillCursor: cursor.toBase64(),
+          pending: [],
+        }),
+      );
     }
   }
 

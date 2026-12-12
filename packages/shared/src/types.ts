@@ -89,6 +89,8 @@ export type WatchServerFrame =
       readonly shardId: string;
       readonly currentVersion: number;
       readonly reason: "compacted" | "range_changed";
+      readonly hiHex?: string | null;
+      readonly rightShardId?: string | null;
     };
 
 export type WatchEvent =

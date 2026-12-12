@@ -157,6 +157,7 @@ const MIN_SPLIT_ROWS = 2;
 const STATS_REPORT_INTERVAL_MS = 5_000;
 const STATS_REPORT_DELTA_OPS = 32;
 const OUTBOX_DRAINER_NOTIFY_INTERVAL_MS = 1_000;
+const SPLIT_RECOVERY_ALARM_MS = 1_000;
 const WATCH_LOG_GRACE_MS = 5 * 60_000;
 const ROOT_NAME_PREFIX = `${DEFAULT_ROOT_NAME}:`;
 
@@ -297,11 +298,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     split: (call: DurableCall<SplitJobPayload>) => Promise<boolean>;
     notifyRouter: (call: DurableCall<NotifyRouterPayload>) => Promise<boolean>;
   }>;
-  private readonly alarms: DurabilityAlarms<"reapTtl">;
+  private readonly alarms: DurabilityAlarms<"reapTtl" | "recoverSplit" | "wakeDrainer">;
   private readonly shard: DurabilityShard<OrderedTerm>;
   private readonly watchHub: ShardWatchHub;
   private scheduledTtlDeadlineMs: number | null = null;
   private ttlReapInFlight = false;
+  private recoverSplitInFlight = false;
   // Keep recording keystone_watch_log while sockets are connected or within WATCH_LOG_GRACE_MS
   // of a connect/disconnect so brief reconnects replay cleanly, while 0-watcher shards skip
   // watch_log writes completely.
@@ -309,6 +311,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   private lastRpsSplitAt = Number.NEGATIVE_INFINITY;
   private lastStatsReportAt = 0;
   private lastDrainerNotifyAt = Number.NEGATIVE_INFINITY;
+  private scheduledDrainerWakeAtMs: number | null = null;
   private dirtyOpsSinceReport = 0;
   // Fast RAM guard for oversized single-group colocated shards: avoids hitting SQLite or
   // durability_calls on repeated writes to the same unsplittable group; cleared as soon as
@@ -393,7 +396,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             KeystoneRouterCore.nameFor(payload.table),
           );
           const splitKey = OrderedTerm.fromHex(payload.splitKeyHex);
-          return router.applyNotice(
+          const applied = await router.applyNotice(
             toWireSplitNotice({
               splitKey,
               rightShardId: ShardId.parse(payload.rightShardId),
@@ -407,6 +410,19 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             payload.table,
             jurisdiction,
           );
+          // Once the router knows about rightShardId, durably wake the outbox drainer so any
+          // outbox rows moved to R during the split are guaranteed to be discovered & drained
+          // even if an earlier best-effort wake ran before notifyRouter succeeded.
+          if (this.core.outboxEnabled() && this.env.KEYSTONE_OUTBOX_DRAINER !== undefined) {
+            const scopedDrainer =
+              jurisdiction !== null
+                ? this.env.KEYSTONE_OUTBOX_DRAINER.jurisdiction(jurisdiction)
+                : this.env.KEYSTONE_OUTBOX_DRAINER;
+            await scopedDrainer
+              .getByName(KeystoneOutboxDrainerDO.nameFor(payload.table))
+              .notifyPending(payload.table, jurisdiction);
+          }
+          return applied;
         },
       },
     });
@@ -415,6 +431,27 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       handlers: {
         reapTtl: async () => {
           await this.runTtlReap();
+        },
+        recoverSplit: async () => {
+          if (this.core.meta().status !== "splitting") return;
+          this.recoverSplitInFlight = true;
+          try {
+            await this.executeSplit(undefined, "size", undefined, true);
+          } finally {
+            this.recoverSplitInFlight = false;
+          }
+        },
+        wakeDrainer: async () => {
+          this.scheduledDrainerWakeAtMs = null;
+          const drainerNs = this.env.KEYSTONE_OUTBOX_DRAINER;
+          if (drainerNs === undefined || !this.core.outboxEnabled()) return;
+          if (this.core.outboxCount() === 0) return;
+          const table = this.core.tableName();
+          const jurisdiction = this.core.jurisdiction();
+          const scopedNs = jurisdiction !== null ? drainerNs.jurisdiction(jurisdiction) : drainerNs;
+          await scopedNs
+            .getByName(KeystoneOutboxDrainerDO.nameFor(table))
+            .notifyPending(table, jurisdiction);
         },
       },
     });
@@ -439,6 +476,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           {
             name: "reapTtl",
             at: typeof nextDeadline === "number" ? nextDeadline : null,
+          },
+          {
+            name: "recoverSplit",
+            at: null,
+          },
+          {
+            name: "wakeDrainer",
+            at: null,
           },
         ];
       },
@@ -731,9 +776,13 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
       });
 
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+        return toWirePutResult(result);
+      }
       if (!result.ok && result.code === "OVERLOADED") {
         if (result.reason === "OUTBOX_BACKPRESSURE") {
-          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+          await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
         } else {
           await this.maybeScheduleSizeSplit(resolvedTable);
         }
@@ -754,7 +803,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           await this.ensureTtlReapScheduled(normalizedExpiresAt);
         }
         if (this.core.outboxEnabled()) {
-          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+          await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
         await this.maybeScheduleSizeSplit(resolvedTable);
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
@@ -855,12 +904,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       let anySwapped = false;
       let anyOutboxBackpressure = false;
       let anySizeOverload = false;
+      let anyRetry = false;
 
       for (let i = 0; i < results.length; i += 1) {
         const res = results[i];
         if (res === undefined) continue;
         if (!res.ok) {
-          if (res.code === "OVERLOADED") {
+          if (res.code === "RETRY") {
+            anyRetry = true;
+          } else if (res.code === "OVERLOADED") {
             if (res.reason === "OUTBOX_BACKPRESSURE") {
               anyOutboxBackpressure = true;
             } else if (res.reason === "SHARD_SIZE_LIMIT") {
@@ -881,13 +933,17 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         }
       }
 
+      if (anyRetry) {
+        this.maybeRecoverStalledSplit(resolvedTable);
+      }
+
       if (minTtlDeadline !== null) {
         await this.ensureTtlReapScheduled(minTtlDeadline);
       }
       if (anyOutboxBackpressure) {
-        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
       } else if (anySwapped && this.core.outboxEnabled()) {
-        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
       }
       if (anySizeOverload || anySwapped) {
         await this.maybeScheduleSizeSplit(resolvedTable);
@@ -961,9 +1017,13 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           : {}),
       });
 
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+        return toWireTxResult(result);
+      }
       if (!result.ok && result.code === "OVERLOADED") {
         if (result.reason === "OUTBOX_BACKPRESSURE") {
-          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+          await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
         } else {
           await this.maybeScheduleSizeSplit(resolvedTable);
         }
@@ -982,7 +1042,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           await this.ensureTtlReapScheduled(minTtlDeadline);
         }
         if (this.core.outboxEnabled()) {
-          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+          await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
         await this.maybeScheduleSizeSplit(resolvedTable);
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
@@ -1032,8 +1092,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         ...(parsedExpectedVersion !== undefined ? { expectedVersion: parsedExpectedVersion } : {}),
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
       });
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+        return toWireRmResult(result);
+      }
       if (!result.ok && result.code === "OVERLOADED" && result.reason === "OUTBOX_BACKPRESSURE") {
-        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
         return toWireRmResult(result);
       }
       if (result.ok && result.deleted) {
@@ -1047,7 +1111,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           });
         }
         if (this.core.outboxEnabled()) {
-          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+          await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
       }
@@ -1077,23 +1141,47 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     return this.core.ackOutbox(seqs.map((s) => OutboxSeq.parse(s)));
   }
 
-  private maybeNotifyOutboxDrainer(nowMs: number, table: TableName, urgent: boolean): void {
+  private async armDrainerWake(targetMs: number, nowMs: number): Promise<void> {
+    if (this.scheduledDrainerWakeAtMs !== null && this.scheduledDrainerWakeAtMs > nowMs) {
+      return;
+    }
+    const at = Math.max(nowMs + 1, targetMs);
+    try {
+      await this.alarms.wakeDrainer(at);
+      this.scheduledDrainerWakeAtMs = at;
+    } catch {
+      this.scheduledDrainerWakeAtMs = null;
+    }
+  }
+
+  private async maybeNotifyOutboxDrainer(
+    nowMs: number,
+    table: TableName,
+    urgent: boolean,
+  ): Promise<void> {
     const drainerNs = this.env.KEYSTONE_OUTBOX_DRAINER;
     if (drainerNs === undefined) return;
     if (!urgent && nowMs - this.lastDrainerNotifyAt < OUTBOX_DRAINER_NOTIFY_INTERVAL_MS) {
+      // Trailing-edge durable wake so writes inside the throttle window are never stranded
+      // if the drainer already finished its previous batch and went idle.
+      await this.armDrainerWake(
+        this.lastDrainerNotifyAt + OUTBOX_DRAINER_NOTIFY_INTERVAL_MS,
+        nowMs,
+      );
       return;
     }
     this.lastDrainerNotifyAt = nowMs;
     const jurisdiction = this.core.jurisdiction();
     const scopedNs = jurisdiction !== null ? drainerNs.jurisdiction(jurisdiction) : drainerNs;
-    this.ctx.waitUntil(
-      scopedNs
+    try {
+      await scopedNs
         .getByName(KeystoneOutboxDrainerDO.nameFor(table))
-        .notifyPending(table, jurisdiction)
-        .catch(() => {
-          // Best-effort wake; drainer retries durably once notified.
-        }),
-    );
+        .notifyPending(table, jurisdiction);
+    } catch {
+      // Transient wake failure: reset throttle and arm durable retry alarm (0 SRS writes on happy path).
+      this.lastDrainerNotifyAt = Number.NEGATIVE_INFINITY;
+      await this.armDrainerWake(nowMs + OUTBOX_DRAINER_NOTIFY_INTERVAL_MS, nowMs);
+    }
   }
 
   private maybeScheduleStatsReport(nowMs: number, table: string): void {
@@ -1456,7 +1544,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       if (outcome.reaped.length > 0) {
         const table = this.core.tableName();
         if (this.core.outboxEnabled()) {
-          this.maybeNotifyOutboxDrainer(effectiveNow, table, false);
+          await this.maybeNotifyOutboxDrainer(effectiveNow, table, false);
         }
         this.maybeScheduleStatsReport(effectiveNow, table);
       }
@@ -1581,6 +1669,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           shardId,
           currentVersion: replay.currentVersion,
           reason: "compacted",
+          hiHex: meta.hi !== null ? meta.hi.toHex() : null,
+          rightShardId: meta.rightShardId,
         });
         return new Response(null, { status: 101, webSocket: clientSocket });
       }
@@ -1654,6 +1744,25 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     await this.shard.alarm(info);
   }
 
+  private maybeRecoverStalledSplit(table: TableName): void {
+    if (this.activeSplit !== null) return;
+    if (this.core.meta().status !== "splitting") return;
+    this.ctx.waitUntil(
+      this.executeSplit(undefined, "size", table, true).catch(() => {
+        // Best-effort eager recovery; the durable `recoverSplit` alarm will retry.
+      }),
+    );
+  }
+
+  private async cancelRecoverSplitAlarm(): Promise<void> {
+    if (this.recoverSplitInFlight) return;
+    try {
+      await this.alarms.recoverSplit.cancel();
+    } catch {
+      // Best-effort; if alarm fires while status !== 'splitting', handler is a 0-write no-op.
+    }
+  }
+
   async splitNow(explicitMid?: Uint8Array, table?: string): Promise<WireSplitNotice | null> {
     const outcome = await this.executeSplit(explicitMid, "manual", table);
     return outcome.notice;
@@ -1697,7 +1806,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     let rightShardId: ShardId;
 
     if (current.status === "splitting" && current.split !== null) {
-      // Crash recovery: rebuild payload from frozen [mid, hi) and finish the split.
+      // Crash recovery: ensure recovery alarm remains armed in case this recovery crashes too,
+      // then rebuild payload from frozen [mid, hi) and finish the split.
+      if (!this.recoverSplitInFlight) {
+        try {
+          await this.alarms.recoverSplit(Date.now() + SPLIT_RECOVERY_ALARM_MS);
+        } catch {
+          // Best-effort; recoverSplit may already be armed from beginSplit.
+        }
+      }
       const splitMid = current.split.mid;
       rightShardId = current.split.rightShardId;
       const rightEntries = this.core.rawEntriesFrom(splitMid);
@@ -1716,6 +1833,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         outbox: rightOutbox,
       };
     } else if (current.status === "active") {
+      if (this.core.rowCount() < MIN_SPLIT_ROWS) {
+        return { notice: null, copyFailed: false };
+      }
       rightShardId = ShardId.fromDoId(shardNs.newUniqueId());
       const colocationDepth = this.core.colocationDepth();
       const chosenMid =
@@ -1724,8 +1844,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           : trigger === "rps"
             ? (this.load.pickHotKeySplitPoint(current.lo, current.hi, colocationDepth) ?? undefined)
             : undefined;
+      // Arm durable crash-recovery alarm BEFORE persisting status='splitting' so a crash/eviction
+      // during splitNow() or exhausted jobs.split can never permanently wedge the shard!
+      await this.alarms.recoverSplit(Date.now() + SPLIT_RECOVERY_ALARM_MS);
       payload = this.core.beginSplit(rightShardId, chosenMid);
-      if (payload === null) return { notice: null, copyFailed: false };
+      if (payload === null) {
+        await this.cancelRecoverSplitAlarm();
+        return { notice: null, copyFailed: false };
+      }
     } else {
       return { notice: null, copyFailed: false };
     }
@@ -1742,6 +1868,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     if (!copied.ok) {
       this.core.abortSplit(rightShardId);
       this.shard.abortSplit(rightShardId);
+      await this.cancelRecoverSplitAlarm();
       // If reapTtl fired during splitting and cleared its alarm because all remaining TTL rows
       // were in the frozen [mid, hi) half, re-arm it now that [mid, hi) is active again.
       this.scheduledTtlDeadlineMs = null;
@@ -1770,6 +1897,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         splitPoint: notice.splitKey,
         claimedByRight: copied.claimedByRight,
       });
+      await this.cancelRecoverSplitAlarm();
       this.scheduledTtlDeadlineMs = null;
       const leftTtl = this.core.nextTtlDeadlineMs();
       if (leftTtl !== null) {
@@ -1804,7 +1932,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       this.dirtyOpsSinceReport = 0;
       this.lastStatsReportAt = nowMs;
       if (this.core.outboxEnabled()) {
-        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
       }
       await this.enqueueRouterNotice(
         notice.splitKey,

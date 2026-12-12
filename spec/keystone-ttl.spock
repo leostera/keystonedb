@@ -23,6 +23,7 @@ const EXPECTED_REJECTS_EXPIRED: Bool;           // bug toggle: expected CAS fail
 const SPLIT_SCHEDULES_RIGHT_ALARM: Bool;        // bug toggle: applySplitCopy schedules R's TTL alarm
 const SCHEDULE_ALARM_BEFORE_WRITE: Bool;        // bug toggle: arm reapTtl before committing keystone_kv
 const REARM_ON_ABORT_SPLIT: Bool;               // bug toggle: abortSplit re-arms reapTtl for [mid, hi) rows
+const ARM_SPLIT_RECOVERY_ALARM: Bool;           // bug toggle: arm recoverSplit alarm before entering status=splitting
 
 const SHARDS: Int = KEYS;
 
@@ -54,6 +55,7 @@ struct ShardState {
     kv: Map<Key, Row>,
     kv_bytes: Int,
     reap_alarm: Option<Int>,
+    recover_split_alarm: Bool,
     outbox_expires: Set<OutboxExpire>,
 }
 
@@ -82,6 +84,7 @@ impl ShardState {
             kv: {},
             kv_bytes: 0,
             reap_alarm: None,
+            recover_split_alarm: false,
             outbox_expires: {},
         }
     }
@@ -100,6 +103,7 @@ impl ShardState {
             kv: {},
             kv_bytes: 0,
             reap_alarm: None,
+            recover_split_alarm: false,
             outbox_expires: {},
         }
     }
@@ -368,12 +372,13 @@ impl World {
                     split_mid: None,
                     split_right: None,
                     reap_alarm: restored_alarm,
+                    recover_split_alarm: false,
                 },
             ),
         }
     }
 
-    // Phase 1: beginSplit freezes writes on [mid, hi).
+    // Phase 1: beginSplit freezes writes on [mid, hi) after arming recoverSplit alarm.
     action begin_split(self, s: Shard, r: Shard, mid: Bound) -> World {
         let sh = self.shards[s];
         require sh.active && !sh.splitting;
@@ -388,6 +393,7 @@ impl World {
                     splitting: true,
                     split_mid: Some(mid),
                     split_right: Some(r),
+                    recover_split_alarm: ARM_SPLIT_RECOVERY_ALARM,
                 },
             ),
             next_shard: self.next_shard + 1,
@@ -434,6 +440,7 @@ impl World {
             kv: left_kv,
             kv_bytes: left_bytes,
             reap_alarm: left_alarm,
+            recover_split_alarm: false,
         };
         let right_next = ShardState {
             active: true,
@@ -448,6 +455,7 @@ impl World {
             kv: right_kv,
             kv_bytes: right_bytes,
             reap_alarm: right_alarm,
+            recover_split_alarm: false,
             outbox_expires: {},
         };
         Self {
@@ -505,6 +513,12 @@ impl World {
         }
     }
 
+    fn no_wedged_split(self) -> Bool {
+        all s: Shard {
+            !self.shards[s].splitting || self.shards[s].recover_split_alarm
+        }
+    }
+
     fn keys_within_shard_bounds(self) -> Bool {
         all s: Shard {
             !self.shards[s].active ||
@@ -543,12 +557,14 @@ model small {
     const SPLIT_SCHEDULES_RIGHT_ALARM = true;
     const SCHEDULE_ALARM_BEFORE_WRITE = true;
     const REARM_ON_ABORT_SPLIT = true;
+    const ARM_SPLIT_RECOVERY_ALARM = true;
     init = World::init;
     next = World::next;
     invariants = [
         World::no_cas_expiry_violation,
         World::kv_bytes_sound,
         World::no_stranded_ttl_alarm,
+        World::no_wedged_split,
         World::keys_within_shard_bounds,
     ];
     deadlock = false;
@@ -560,17 +576,20 @@ model unbounded {
     const SPLIT_SCHEDULES_RIGHT_ALARM = true;
     const SCHEDULE_ALARM_BEFORE_WRITE = true;
     const REARM_ON_ABORT_SPLIT = true;
+    const ARM_SPLIT_RECOVERY_ALARM = true;
     assumptions = [bounds_positive];
     init = World::init;
     next = World::next;
     invariants = [
         World::no_cas_expiry_violation,
         World::no_stranded_ttl_alarm,
+        World::no_wedged_split,
         World::keys_within_shard_bounds,
     ];
     inductive = [
         World::no_cas_expiry_violation,
         World::no_stranded_ttl_alarm,
+        World::no_wedged_split,
         World::keys_within_shard_bounds,
         World::split_bounds_ok,
     ];
@@ -605,4 +624,10 @@ model bug_abort_split_strands_ttl {
     ..small;
     const REARM_ON_ABORT_SPLIT = false;
     expect = invariant(World::no_stranded_ttl_alarm);
+}
+
+model bug_split_without_recovery_alarm {
+    ..small;
+    const ARM_SPLIT_RECOVERY_ALARM = false;
+    expect = invariant(World::no_wedged_split);
 }

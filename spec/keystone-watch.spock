@@ -23,6 +23,7 @@ const COMPACT_EMITS_RESYNC: Bool;        // bug toggle: emit resync_required whe
 const SUBSCRIBE_AWAITS_READY: Bool;      // bug toggle: open() awaits full ready/moved handshake before resolving
 const SPLIT_USES_BEGIN_CLOCK: Bool;      // bug toggle: resumeVersion uses R's initial (beginSplit) clock, not L's post-write commitSplit clock
 const RECONNECT_RESETS_NEW_SIBLING_CLOCK: Bool; // bug toggle: reconnect discovering new sibling R never forwards L's post-split clock
+const RESYNC_CHASES_RIGHT: Bool;         // bug toggle: resync_required on compacted reconnect still chases right sibling R
 
 const SHARDS: Int = KEYS;
 
@@ -388,6 +389,38 @@ impl World {
         }
     }
 
+    // Reconnect on shard s when s's watch log compacted while disconnected AND s already split
+    // into r: L emits `resync_required` and (when RESYNC_CHASES_RIGHT is true) includes r so the
+    // subscriber attaches to r too. When the client completes a full resync scan and clears
+    // `resync_required`, any missed sibling attachment leaves future mutations on r permanently blind!
+    action reconnect_compacted_resync_complete(self, s: Shard, r: Shard) -> World {
+        let sh = self.shards[s];
+        let rh = self.shards[r];
+        require sh.active && rh.active && s != r;
+        require let SubAttached { cursor } = self.sub[s];
+        require cursor < sh.compacted_through;
+        require self.sub[r] == SubDetached;
+        require exists n in sh.split_notices { n.right == r };
+        // Client handles resync_required by scanning current state (advancing committed baseline)
+        // and resuming live streaming from both s (and r if RESYNC_CHASES_RIGHT).
+        let sub_after_s = self.sub.update(s, SubAttached { cursor: sh.version_clock });
+        let next_sub = if RESYNC_CHASES_RIGHT {
+            sub_after_s.update(r, SubAttached { cursor: rh.version_clock })
+        } else {
+            sub_after_s
+        };
+        // After full resync scan, previously committed events are reconciled; clear split_notices
+        // already superseded by the resync scan so future mutations on r MUST be covered by sub[r].
+        let next_sh = ShardWatchState { ..sh, split_notices: {} };
+        Self {
+            ..self,
+            shards: self.shards.update(s, next_sh),
+            sub: next_sub,
+            resync_required: false,
+            _committed: {},
+        }
+    }
+
     action next(self) -> World {
         any {
             self.open_subscribe(),
@@ -399,6 +432,7 @@ impl World {
                     any r: Shard, rv: 0..=MAX_VER { self.receive_split_notice(s, r, rv) },
                     self.attach_right_after_split(s),
                     any r: Shard { self.reconnect_discover_sibling(s, r) },
+                    any r: Shard { self.reconnect_compacted_resync_complete(s, r) },
                     any k: Key, v: 1..=MAX_VER { self.deliver_next(s, k, v) },
                 }
             },
@@ -457,6 +491,7 @@ model small {
     const SUBSCRIBE_AWAITS_READY = true;
     const SPLIT_USES_BEGIN_CLOCK = true;
     const RECONNECT_RESETS_NEW_SIBLING_CLOCK = true;
+    const RESYNC_CHASES_RIGHT = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -501,5 +536,12 @@ model bug_split_uses_commit_clock {
 model bug_reconnect_cross_shard_clock {
     ..small;
     const RECONNECT_RESETS_NEW_SIBLING_CLOCK = false;
+    expect = invariant(World::gap_free_or_resync);
+}
+
+model bug_resync_forgets_right_sibling {
+    ..small;
+    const MAX_LOG = 1;
+    const RESYNC_CHASES_RIGHT = false;
     expect = invariant(World::gap_free_or_resync);
 }

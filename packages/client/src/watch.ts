@@ -160,11 +160,22 @@ function parseWatchServerFrame(raw: unknown): WatchServerFrame | null {
     case "resync_required": {
       const currentVersion = parsed["currentVersion"];
       const reason = parsed["reason"];
+      const hiHex = "hiHex" in parsed ? parsed["hiHex"] : undefined;
+      const rightShardId = "rightShardId" in parsed ? parsed["rightShardId"] : undefined;
       if (
         typeof currentVersion === "number" &&
-        (reason === "compacted" || reason === "range_changed")
+        (reason === "compacted" || reason === "range_changed") &&
+        (hiHex === undefined || hiHex === null || typeof hiHex === "string") &&
+        (rightShardId === undefined || rightShardId === null || typeof rightShardId === "string")
       ) {
-        return { type: "resync_required", shardId, currentVersion, reason };
+        return {
+          type: "resync_required",
+          shardId,
+          currentVersion,
+          reason,
+          ...(hiHex !== undefined ? { hiHex } : {}),
+          ...(rightShardId !== undefined ? { rightShardId } : {}),
+        };
       }
       return null;
     }
@@ -628,6 +639,30 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
           currentVersion,
           reason: frame.reason,
         });
+        // If this shard also split while the watcher was disconnected and its watch log compacted,
+        // chase the right sibling now so future events on R are never silently dropped after resync!
+        if (
+          frame.hiHex !== undefined &&
+          frame.hiHex !== null &&
+          frame.rightShardId !== undefined &&
+          frame.rightShardId !== null
+        ) {
+          const hi = OrderedTerm.fromHex(frame.hiHex);
+          const rightShardId = ShardId.parse(frame.rightShardId);
+          this.cache.learn(hi, rightShardId);
+          let nextAttach: Promise<void> | undefined;
+          if (this.endBound === null || hi.lt(this.endBound)) {
+            const rightAfter =
+              attachAfterVersion !== undefined
+                ? (this.lastVersionByShard.get(rightShardId) ?? LamportVersion.ZERO)
+                : undefined;
+            nextAttach = this.attachShard(rightShardId, rightAfter);
+          }
+          if (this.prefix.gte(hi)) {
+            this.detachShard(shardId, "moved");
+          }
+          return nextAttach;
+        }
         return undefined;
       }
     }

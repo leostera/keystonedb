@@ -20,7 +20,7 @@ import {
 
 const DEFAULT_DRAIN_BATCH_SIZE = 100;
 const DEFAULT_DRAIN_DEBOUNCE_MS = 50;
-const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_MAX_RETRIES = 10;
 const DRAINER_NAME_PREFIX = "keystone:drainer:";
 
 export interface KeystoneDrainableTable {
