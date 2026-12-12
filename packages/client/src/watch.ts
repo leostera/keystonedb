@@ -208,6 +208,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
   private readonly lastDeliveredVersionByKey = new Map<string, number>();
   private readonly queue: WatchEvent[] = [];
   private readonly waiters: Array<(result: IteratorResult<WatchEvent>) => void> = [];
+  private readonly pendingHandshakes = new Set<() => void>();
   private closed = false;
   private readonly abortCleanup: (() => void) | null = null;
 
@@ -248,29 +249,37 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       await init.warmRoutes();
     }
 
-    const shards = stream.overlappingShardsFromCache(init.prefix);
-    await Promise.all(shards.map((shardId) => stream.attachShard(shardId)));
+    try {
+      const shards = stream.overlappingShardsFromCache(init.prefix);
+      await Promise.all(shards.map((shardId) => stream.attachShard(shardId)));
 
-    if (init.initialEntries !== undefined && !stream.closed) {
-      const initial = await init.initialEntries();
-      for (const entry of initial) {
-        const keyHex = entry.key.toHex();
-        if (stream.lastDeliveredVersionByKey.has(keyHex)) {
-          continue;
+      if (init.initialEntries !== undefined && !stream.closed) {
+        const initial = await init.initialEntries();
+        if (stream.closed) {
+          return stream;
         }
-        stream.lastDeliveredVersionByKey.set(keyHex, 0);
-        stream.enqueue({
-          type: "put",
-          key: decodeKeyTerm(entry.key),
-          keyTerm: entry.key,
-          value: entry.value,
-          version: LamportVersion.ZERO,
-          ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
-        });
+        for (const entry of initial) {
+          const keyHex = entry.key.toHex();
+          if (stream.lastDeliveredVersionByKey.has(keyHex)) {
+            continue;
+          }
+          stream.recordDeliveredKeyVersion(keyHex, 0);
+          stream.enqueue({
+            type: "put",
+            key: decodeKeyTerm(entry.key),
+            keyTerm: entry.key,
+            value: entry.value,
+            version: LamportVersion.ZERO,
+            ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
+          });
+        }
       }
-    }
 
-    return stream;
+      return stream;
+    } catch (err) {
+      stream.close();
+      throw err;
+    }
   }
 
   private overlappingShardsFromCache(prefixStart: OrderedTerm): ShardId[] {
@@ -296,6 +305,19 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       result.push(this.cache.lookup(prefixStart).shardId);
     }
     return result;
+  }
+
+  private recordDeliveredKeyVersion(keyHex: string, version: number): void {
+    if (this.lastDeliveredVersionByKey.has(keyHex)) {
+      this.lastDeliveredVersionByKey.delete(keyHex);
+    }
+    this.lastDeliveredVersionByKey.set(keyHex, version);
+    if (this.lastDeliveredVersionByKey.size > 65_536) {
+      const oldest = this.lastDeliveredVersionByKey.keys().next().value;
+      if (oldest !== undefined) {
+        this.lastDeliveredVersionByKey.delete(oldest);
+      }
+    }
   }
 
   private enqueue(event: WatchEvent): void {
@@ -385,13 +407,25 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
     let rejectHandshake: ((err: Error) => void) | null = null;
     let readyTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const failHandshake = (reason: string): void => {
-      if (settled) return;
-      settled = true;
+    const clearReadyTimer = (): void => {
       if (readyTimer !== null) {
         clearTimeout(readyTimer);
         readyTimer = null;
       }
+      this.pendingHandshakes.delete(cancelOnClose);
+    };
+
+    const cancelOnClose = (): void => {
+      if (settled) return;
+      settled = true;
+      clearReadyTimer();
+      resolveHandshake?.(undefined);
+    };
+
+    const failHandshake = (reason: string): void => {
+      if (settled) return;
+      settled = true;
+      clearReadyTimer();
       if (this.sockets.get(shardId) === ws) {
         this.sockets.delete(shardId);
       }
@@ -410,6 +444,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       rejectHandshake = reject;
     });
 
+    this.pendingHandshakes.add(cancelOnClose);
     readyTimer = setTimeout(() => {
       failHandshake("ready-timeout");
     }, WATCH_READY_TIMEOUT_MS);
@@ -426,16 +461,31 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         // Mark settled BEFORE handleFrame() so synchronous detachShard()->ws.close()
         // on MOVED/pruned shards cannot trip failHandshake("closed-before-ready").
         settled = true;
-        if (readyTimer !== null) {
-          clearTimeout(readyTimer);
-          readyTimer = null;
-        }
+        clearReadyTimer();
         const chained = this.handleFrame(shardId, frame, afterVersion);
         resolveHandshake?.(chained);
         return;
       }
       void this.handleFrame(shardId, frame, afterVersion);
     });
+
+    const scheduleReconnect = (): void => {
+      if (this.closed) return;
+      const inFlight = this.attaching.get(shardId);
+      if (inFlight !== undefined) {
+        // Socket closed right after ready/resync_required before attachShard's finally() cleared
+        // `attaching`: wait for inFlight cleanup so reconnect is never coalesced & dropped.
+        void inFlight.finally(() => {
+          if (!this.closed && !this.sockets.has(shardId)) {
+            const latest = this.lastVersionByShard.get(shardId) ?? afterVersion;
+            void this.attachShard(shardId, latest);
+          }
+        });
+        return;
+      }
+      const resumeFrom = this.lastVersionByShard.get(shardId) ?? afterVersion;
+      void this.attachShard(shardId, resumeFrom);
+    };
 
     ws.addEventListener("close", () => {
       if (!settled) {
@@ -444,10 +494,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       }
       if (this.sockets.get(shardId) === ws) {
         this.sockets.delete(shardId);
-        if (!this.closed) {
-          const resumeFrom = this.lastVersionByShard.get(shardId) ?? afterVersion;
-          void this.attachShard(shardId, resumeFrom);
-        }
+        scheduleReconnect();
       }
     });
 
@@ -458,10 +505,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
       }
       if (this.sockets.get(shardId) === ws) {
         this.sockets.delete(shardId);
-        if (!this.closed) {
-          const resumeFrom = this.lastVersionByShard.get(shardId) ?? afterVersion;
-          void this.attachShard(shardId, resumeFrom);
-        }
+        scheduleReconnect();
       }
     });
 
@@ -520,18 +564,7 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         if (prevVer !== undefined && frame.version <= prevVer) {
           return undefined;
         }
-        // Keep insertion order fresh and bound per-key dedup map so long-lived root/prefix
-        // streams cannot grow memory unboundedly.
-        if (prevVer !== undefined) {
-          this.lastDeliveredVersionByKey.delete(frame.keyHex);
-        }
-        this.lastDeliveredVersionByKey.set(frame.keyHex, frame.version);
-        if (this.lastDeliveredVersionByKey.size > 65_536) {
-          const oldest = this.lastDeliveredVersionByKey.keys().next().value;
-          if (oldest !== undefined) {
-            this.lastDeliveredVersionByKey.delete(oldest);
-          }
-        }
+        this.recordDeliveredKeyVersion(frame.keyHex, frame.version);
         const keyTerm = OrderedTerm.fromHex(frame.keyHex);
         const key = decodeKeyTerm(keyTerm);
         if (frame.op === "put") {
@@ -576,10 +609,14 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         return this.attachShard(rightShardId, attachAfterVersion);
       }
       case "resync_required": {
+        const currentVersion = LamportVersion.parse(frame.currentVersion);
+        // Advance shard resume cursor so future socket reconnects resume from currentVersion
+        // instead of re-sending the stale compacted afterVersion in an infinite loop.
+        this.lastVersionByShard.set(shardId, currentVersion);
         this.enqueue({
           type: "resync_required",
           shardId: ShardId.parse(frame.shardId),
-          currentVersion: LamportVersion.parse(frame.currentVersion),
+          currentVersion,
           reason: frame.reason,
         });
         return undefined;
@@ -591,6 +628,10 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
     if (this.closed) return;
     this.closed = true;
     this.abortCleanup?.();
+    for (const cancel of this.pendingHandshakes) {
+      cancel();
+    }
+    this.pendingHandshakes.clear();
     for (const ws of this.sockets.values()) {
       try {
         ws.close(1000, "unsubscribe");

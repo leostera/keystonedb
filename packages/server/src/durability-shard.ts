@@ -442,6 +442,7 @@ export class DurabilityShard<TSplitPoint = Uint8Array> {
    * `isUnsettledClone() === true`.
    */
   beginSplit(splitId: string): void {
+    if (this.isUnsettledClone()) return;
     this.storage.transactionSync(() => {
       this.storage.sql.exec(
         `UPDATE durability_shard_meta
@@ -457,6 +458,7 @@ export class DurabilityShard<TSplitPoint = Uint8Array> {
    * Abort an in-flight split on L cleanly without losing any Durability rows.
    */
   abortSplit(splitId?: string): void {
+    if (this.isUnsettledClone()) return;
     this.storage.transactionSync(() => {
       if (splitId !== undefined) {
         this.storage.sql.exec(
@@ -850,6 +852,9 @@ export class DurabilityShard<TSplitPoint = Uint8Array> {
     readonly splitPoint: TSplitPoint;
     readonly claimedByRight?: ClaimedByRight;
   }): Promise<CommitLeftResult> {
+    if (this.isUnsettledClone()) {
+      return { committed: false, nextAlarmAt: null };
+    }
     const committed = this.storage.transactionSync((): boolean => {
       const sql = this.storage.sql;
       const ctx: ShardPartitionContext<TSplitPoint> = {

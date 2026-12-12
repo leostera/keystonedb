@@ -1717,6 +1717,18 @@ export class KeystoneShardCore {
     if (meta.status === "unused") {
       throw new KeystoneUninitializedShardError(this.shardId, "count");
     }
+    if (cursor.lt(meta.lo)) {
+      throw new KeystoneKeyOutOfRangeError(this.shardId);
+    }
+    if (endBound !== null && cursor.gte(endBound)) {
+      return {
+        ok: true,
+        count: 0,
+        nextCursor: null,
+        nextShardId: null,
+        shardHi: meta.hi,
+      };
+    }
     const now = this.effectiveNowMs(nowMs);
 
     if (meta.hi !== null && cursor.gte(meta.hi)) {

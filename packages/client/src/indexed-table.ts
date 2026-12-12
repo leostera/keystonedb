@@ -446,7 +446,9 @@ export class KeystoneIndexedTable<
       }
     }
     if (!wonFence) {
-      return false;
+      throw new Error(
+        `KEYSTONE secondary index "${def.name}" exhausted fence CAS retries (${MAX_FENCE_CAS_ATTEMPTS})`,
+      );
     }
 
     // Step 2: Upsert new projected entries with per-entry version CAS guard.
@@ -511,6 +513,9 @@ export class KeystoneIndexedTable<
       const res = await table.put(entryKey, recordJson, { expected: existing.value });
       if (res.swapped) return;
     }
+    throw new Error(
+      `KEYSTONE secondary index upsert exhausted CAS retries (${MAX_FENCE_CAS_ATTEMPTS})`,
+    );
   }
 
   private async removeEntryIfOlder(
@@ -528,22 +533,39 @@ export class KeystoneIndexedTable<
       const res = await table.rm(entryKey, { expected: existing.value });
       if (res.deleted) return;
     }
+    throw new Error(
+      `KEYSTONE secondary index remove exhausted CAS retries (${MAX_FENCE_CAS_ATTEMPTS})`,
+    );
   }
 
   // Drain pending split-safe outbox events across all shards and apply to every declared index.
-  async drainOutbox(options: { readonly batchSize?: number } = {}): Promise<DrainOutboxResult> {
+  // Passing a numeric `batchSize` (as KeystoneOutboxDrainerDO does) bounds total events per call
+  // to `batchSize` so alarm turns stay bounded and self-continue cleanly.
+  async drainOutbox(
+    options: number | { readonly batchSize?: number; readonly maxEvents?: number } = {},
+  ): Promise<DrainOutboxResult> {
     if (this.listShards === undefined || this.shardOutbox === undefined) {
       return { shardsVisited: 0, eventsProcessed: 0, eventsAcked: 0 };
     }
-    const batchSize = options.batchSize ?? DEFAULT_OUTBOX_BATCH_SIZE;
+    const batchSize =
+      typeof options === "number" ? options : (options.batchSize ?? DEFAULT_OUTBOX_BATCH_SIZE);
+    const maxEvents =
+      typeof options === "number" ? options : (options.maxEvents ?? Number.POSITIVE_INFINITY);
     const shardIds = await this.listShards();
+    let shardsVisited = 0;
     let eventsProcessed = 0;
     let eventsAcked = 0;
 
     for (const shardId of shardIds) {
+      if (eventsProcessed >= maxEvents) break;
+      shardsVisited += 1;
       const stub = this.shardOutbox(shardId);
-      while (true) {
-        const wireEvents = await stub.readOutbox(batchSize);
+      while (eventsProcessed < maxEvents) {
+        const remainingBudget = Number.isFinite(maxEvents)
+          ? Math.min(batchSize, maxEvents - eventsProcessed)
+          : batchSize;
+        if (remainingBudget <= 0) break;
+        const wireEvents = await stub.readOutbox(remainingBudget);
         if (wireEvents.length === 0) break;
         const parsedEvents: OutboxEntry[] = wireEvents.map(fromWireOutboxEntry);
         const ackedSeqs: OutboxSeq[] = [];
@@ -565,12 +587,12 @@ export class KeystoneIndexedTable<
         }
 
         eventsAcked += await stub.ackOutbox(ackedSeqs);
-        if (wireEvents.length < batchSize) break;
+        if (wireEvents.length < remainingBudget) break;
       }
     }
 
     return {
-      shardsVisited: shardIds.length,
+      shardsVisited,
       eventsProcessed,
       eventsAcked,
     };

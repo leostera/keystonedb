@@ -946,7 +946,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
-      const result = this.core.get(term);
+      const result = this.core.get(term, nowMs);
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWireGetResult(result);
     } finally {
@@ -997,6 +997,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         limit,
         direction,
         traceScanId,
+        nowMs,
       );
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWireScanPageResult(result);
@@ -1040,6 +1041,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         parsedCursor,
         endBound !== null ? Cursor.fromBytes(endBound) : null,
         traceCountId,
+        nowMs,
       );
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWireCountRangeResult(result);
@@ -1508,6 +1510,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       };
       this.dirtyOpsSinceReport = 0;
       this.lastStatsReportAt = nowMs;
+      if (this.core.outboxEnabled()) {
+        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+      }
       await this.enqueueRouterNotice(
         notice.splitKey,
         notice.rightShardId,

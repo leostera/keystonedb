@@ -857,6 +857,7 @@ export class KeystoneClient {
 
       if (page.nextShardId !== null && page.shardHi !== null) {
         hops += 1;
+        movedCount = 0;
         this.cache.learn(page.shardHi, page.nextShardId);
         cursor = page.nextCursor;
         shardId = page.nextShardId;
@@ -1096,7 +1097,12 @@ export class KeystoneClient {
       }
 
       if (page.nextShardId !== null && page.shardHi !== null) {
-        hops += 1;
+        // Legitimate forward shard advance (strictly increasing cursor) must not burn maxHops,
+        // which guards MOVED routing loops — otherwise count() would fail on tables with >64 shards.
+        if (!page.nextCursor.gt(cursor)) {
+          hops += 1;
+        }
+        movedCount = 0;
         this.cache.learn(page.shardHi, page.nextShardId);
         cursor = page.nextCursor;
         shardId = page.nextShardId;
