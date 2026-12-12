@@ -6,6 +6,48 @@ Before `1.0.0`, minor releases (`0.x.0`) may include breaking API cleanups; patc
 
 ---
 
+## [0.3.0] - 2026-12-12
+
+### Highlights
+
+- **Colocated Multi-Key Atomic Transactions (`tx()`)**:
+  - Added `db.tx({ group?, checks?, ops?, recordOutbox? })` for strictly `O(1)` single-shard point-key transactions (up to 64 checks and 64 ops) executing inside a single SQLite `transactionSync` with 1 RTT and 1 SRS quorum.
+  - Supports `ifAbsent`, `ifExists`, `expected` (canonical JSON), and `expectedVersion` preconditions, plus `put` (with `ttlMs` / `expiresAtMs`) and `rm` mutations.
+  - On conflict, returns `{ committed: false, conflict: { checkIndex, key, found, value?, version?, expiresAtMs? } }` in the same round trip so callers never need a follow-up `get()`.
+  - On commit, returns `{ committed: true, version, versions }` with strictly increasing per-op Lamport versions emitted to `keystone_watch_log` and `keystone_outbox`, plus one coalesced TTL alarm arm.
+- **Immutable Table-Level `colocationDepth`**:
+  - Pass `{ colocationDepth: number }` (`1..64`) when opening a table to guarantee that every key sharing a depth-`d` tuple prefix stays on the same shard forever.
+  - `pickByteMedianSplitKey()`, `pickMedianSplitKey()`, `pickHotKeySplitPoint()`, and `beginSplit()` align every split point to a depth-`d` prefix boundary, refusing unaligned midpoints and single-group splits (up to the 1 GB per-shard ceiling).
+  - Persisted immutably in `keystone_router_meta` and `keystone_meta` (propagated across splits via `SplitCopyPayload` and verbatim SQLite snapshots); mismatches throw `KeystoneColocationError`.
+- **Per-Row Lamport `version` & ABA-Safe `expectedVersion` CAS**:
+  - `keystone_kv` now stores an 8-byte `version` column (zero extra write pages on hot `put()`).
+  - `get(key)` returns `{ found: true, value, version, expiresAtMs? }` (preserved across `KeystoneReadCache` L1/L2 hits).
+  - `put()`, `batchPut()`, `rm()`, and `tx()` support `expectedVersion` CAS with lazy TTL expiry enforcement (expired rows never match `expectedVersion`).
+- **SRS Cost-to-Serve Optimizations & Core Correctness Hardening**:
+  - 1-page hot `put()`/`rm()` via RAM-buffered `keystone_meta` + cold-wake `kv_bytes` recovery, gated `keystone_watch_log` with 64-row lazy batch trim, RAM-only `KeystoneRouterDO` stats, coalesced `batchPut()`, and zero-write cold read wakes.
+  - Hardened watch split handoff (cross-shard Lamport clock fence on reconnect), duplicate-key ordering in `batchPut()`, and crash/overtake recovery in `KeystoneIndexedTable`.
+- **Formal Verification**:
+  - Added `spec/keystone-colocated-tx.spock` (4 models: colocation, no half-frozen groups, atomic `tx()`, monotonic versions, lazy-expiry `expectedVersion` CAS + 3 `bug_*` counterexamples).
+  - Extended `lean/KeystoneCoreProofs.lean` with machine-checked Lean 4 proofs for depth-`d` prefix-aligned split preservation and `tx()` atomicity / clock monotonicity (0 `sorry`s).
+
+### Upgrade Instructions (`0.2.0` → `0.3.0`)
+
+1. **Bump packages in your KeystoneDB Worker and caller Workers**:
+   ```sh
+   bun add keystonedb@^0.3.0
+   # or if using granular packages:
+   bun add @keystonedb/shared@^0.3.0 @keystonedb/client@^0.3.0 @keystonedb/server@^0.3.0
+   ```
+2. **Deploy your KeystoneDB Worker first, then your caller Workers**:
+   ```sh
+   bun run deploy
+   ```
+   - **SQLite migrations are automatic and backwards-compatible**: Durable Object migrations `0010`–`0012` (`kv_bytes_dirty`, `keystone_kv.version`, `colocation_depth`) and router migration `0005` (`colocation_depth`) apply idempotently on first wake via `DurabilityMigrations`.
+   - Existing rows receive `version = 0` until next written; `get()` now includes `version: number` on found results.
+   - `colocationDepth` is optional and defaults to unset (standard unrestricted splits). Once set on a table, it is immutable.
+
+---
+
 ## [0.2.0] - 2026-12-11
 
 ### Highlights
