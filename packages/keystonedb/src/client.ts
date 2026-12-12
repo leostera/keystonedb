@@ -22,6 +22,7 @@ export {
   toRpcWatchEvent,
   type BackfillResult,
   type BackoffConfig,
+  type BatchPutItem,
   type CountOptions,
   type CountResult,
   type DefineKeystoneTableOptions,

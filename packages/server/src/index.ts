@@ -62,6 +62,8 @@ export {
 } from "./service.js";
 export {
   KeystoneShardCore,
+  type CoreBatchPutItem,
+  type CoreBatchPutOptions,
   type CorePutOptions,
   type CoreReapOptions,
   type CoreReapResult,

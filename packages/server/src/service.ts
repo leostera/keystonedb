@@ -7,6 +7,7 @@ import {
   resolvePrefixBounds,
   TableRouteCacheRegistry,
   toRpcWatchEvent,
+  type BatchPutItem,
   type CountResult,
   type KeystoneClientOptions,
   type GetResult,
@@ -202,6 +203,8 @@ export class KeystoneTable extends RpcTarget {
               jurisdiction,
               expiresAtMs,
             ),
+          batchPut: (entries, issuedAt) =>
+            stub.batchPut(entries, tableName, issuedAt, jurisdiction),
           get: (key, issuedAt) => stub.get(key, issuedAt, tableName, jurisdiction),
           rm: (key, expected, issuedAt, recordOutbox) =>
             stub.rm(key, tableName, issuedAt, expected, recordOutbox, jurisdiction),
@@ -261,6 +264,10 @@ export class KeystoneTable extends RpcTarget {
   }
   put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult> {
     return this.client.put(key, value, options);
+  }
+
+  batchPut(items: readonly BatchPutItem[]): Promise<readonly PutResult[]> {
+    return this.client.batchPut(items);
   }
 
   get(key: TupleKey): Promise<GetResult> {

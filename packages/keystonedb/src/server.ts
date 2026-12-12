@@ -20,6 +20,8 @@ export {
   keystoneRouterMigrations,
   keystoneShardMigrations,
   migrateKeystoneSchema,
+  type CoreBatchPutItem,
+  type CoreBatchPutOptions,
   type CorePutOptions,
   type CoreRmOptions,
   type DurabilityMigrationResult,

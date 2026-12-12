@@ -22,6 +22,7 @@ import {
   type ScanDirection,
   type ShardId,
   type TupleKey,
+  type WireBatchPutEntry,
   type WireCountRangeResult,
   type WireGetResult,
   type WirePutResult,
@@ -59,6 +60,10 @@ export interface KeystoneShardClientStub {
     recordOutbox?: boolean,
     expiresAtMs?: number | null,
   ): Promise<WirePutResult>;
+  batchPut?(
+    entries: readonly WireBatchPutEntry[],
+    issuedAt?: number,
+  ): Promise<readonly WirePutResult[]>;
   get(key: Uint8Array, issuedAt?: number): Promise<WireGetResult>;
   rm(
     key: Uint8Array,
@@ -97,6 +102,12 @@ export interface PutOptions {
   readonly ttlMs?: number;
   readonly expiresAtMs?: number;
   readonly recordOutbox?: boolean;
+}
+
+export interface BatchPutItem {
+  readonly key: TupleKey | OrderedTerm;
+  readonly value: JsonValue;
+  readonly options?: PutOptions;
 }
 
 export interface RmOptions {
@@ -381,6 +392,146 @@ export class KeystoneClient {
     }
 
     throw new KeystoneMaxHopsExceededError("put", this.maxHops);
+  }
+
+  // Coalesced multi-key put: groups entries by destination shard using the route cache,
+  // sends one batchPut RPC per shard in parallel (1 SQLite tx / 1 SRS commit per shard),
+  // and transparently retries any MOVED / RETRY / OVERLOADED entries via put().
+  async batchPut(items: readonly BatchPutItem[]): Promise<readonly PutResult[]> {
+    if (items.length === 0) return [];
+    await this.warmFromRouter();
+
+    const prepared = items.map((item) => {
+      const opts = item.options;
+      if (opts?.ifAbsent === true && opts.expected !== undefined) {
+        throw new RangeError("batchPut() options cannot specify both ifAbsent and expected");
+      }
+      if (opts?.ttlMs !== undefined && opts.expiresAtMs !== undefined) {
+        throw new RangeError("batchPut() options cannot specify both ttlMs and expiresAtMs");
+      }
+      let resolvedExpiresAtMs: number | null = null;
+      if (opts?.ttlMs !== undefined) {
+        if (!Number.isFinite(opts.ttlMs) || opts.ttlMs <= 0) {
+          throw new RangeError(
+            `batchPut() ttlMs must be a positive finite number, got ${opts.ttlMs}`,
+          );
+        }
+        resolvedExpiresAtMs = Math.ceil(Date.now() + opts.ttlMs);
+      } else if (opts?.expiresAtMs !== undefined) {
+        if (!Number.isFinite(opts.expiresAtMs) || opts.expiresAtMs <= 0) {
+          throw new RangeError(
+            `batchPut() expiresAtMs must be a positive finite timestamp, got ${opts.expiresAtMs}`,
+          );
+        }
+        resolvedExpiresAtMs = Math.floor(opts.expiresAtMs);
+      }
+      const term = OrderedTerm.from(item.key);
+      const expectedBytes =
+        opts?.ifAbsent === true
+          ? null
+          : opts?.expected !== undefined
+            ? EncodedValue.encode(opts.expected).toBytes()
+            : undefined;
+      return {
+        item,
+        term,
+        wire: {
+          key: term.toBytes(),
+          value: EncodedValue.encode(item.value).toBytes(),
+          ...(expectedBytes !== undefined ? { expected: expectedBytes } : {}),
+          ...(opts?.recordOutbox !== undefined ? { recordOutbox: opts.recordOutbox } : {}),
+          ...(resolvedExpiresAtMs !== null ? { expiresAtMs: resolvedExpiresAtMs } : {}),
+        } satisfies WireBatchPutEntry,
+      };
+    });
+
+    // Partition by cached destination shard preserving original indices.
+    const byShard = new Map<ShardId, number[]>();
+    for (let i = 0; i < prepared.length; i += 1) {
+      const entry = prepared[i];
+      if (entry === undefined) continue;
+      const shardId = this.cache.lookup(entry.term).shardId;
+      let bucket = byShard.get(shardId);
+      if (bucket === undefined) {
+        bucket = [];
+        byShard.set(shardId, bucket);
+      }
+      bucket.push(i);
+    }
+
+    const results: Array<PutResult | undefined> = Array.from(
+      { length: prepared.length },
+      () => undefined,
+    );
+    const retryIndices: number[] = [];
+
+    await Promise.all(
+      [...byShard.entries()].map(async ([shardId, indices]) => {
+        const stub = this.getShard(shardId);
+        if (typeof stub.batchPut !== "function") {
+          for (const idx of indices) {
+            retryIndices.push(idx);
+          }
+          return;
+        }
+        const wireBatch: WireBatchPutEntry[] = [];
+        for (const idx of indices) {
+          const entry = prepared[idx];
+          if (entry !== undefined) {
+            wireBatch.push(entry.wire);
+          }
+        }
+        let wireResults: readonly WirePutResult[];
+        try {
+          wireResults = await stub.batchPut(wireBatch, Date.now());
+        } catch (err) {
+          if (!turnedAwayByRuntime(err)) throw err;
+          for (const idx of indices) {
+            retryIndices.push(idx);
+          }
+          return;
+        }
+        for (let j = 0; j < indices.length; j += 1) {
+          const origIdx = indices[j];
+          const wireRes = wireResults[j];
+          if (origIdx === undefined || wireRes === undefined) continue;
+          const decoded = fromWirePutResult(wireRes);
+          if (decoded.ok) {
+            results[origIdx] = {
+              swapped: decoded.swapped,
+              value: decoded.value !== null ? decoded.value.decode() : undefined,
+              previous: decoded.previous !== null ? decoded.previous.decode() : undefined,
+              ...(decoded.version !== undefined ? { version: decoded.version } : {}),
+              ...(decoded.expiresAtMs !== undefined ? { expiresAtMs: decoded.expiresAtMs } : {}),
+            };
+          } else {
+            if (decoded.code === "MOVED") {
+              this.cache.learn(decoded.splitKey, decoded.rightShardId);
+            }
+            retryIndices.push(origIdx);
+          }
+        }
+      }),
+    );
+
+    if (retryIndices.length > 0) {
+      await Promise.all(
+        retryIndices.map(async (idx) => {
+          const entry = prepared[idx];
+          if (entry === undefined) return;
+          results[idx] = await this.put(entry.item.key, entry.item.value, entry.item.options);
+        }),
+      );
+    }
+
+    const resolved: PutResult[] = [];
+    for (const r of results) {
+      if (r === undefined) {
+        throw new Error("batchPut() invariant violation: missing item result");
+      }
+      resolved.push(r);
+    }
+    return resolved;
   }
 
   async get(key: TupleKey | OrderedTerm): Promise<GetResult> {

@@ -33,6 +33,7 @@ import {
   type ShardStatus,
   type SplitCopyPayload,
   type SplitTrigger,
+  type WireBatchPutEntry,
   type WireCountRangeResult,
   type WireGetResult,
   type WireOutboxEntry,
@@ -63,7 +64,7 @@ import {
   type ClaimedByRight,
   type RightShardSlice,
 } from "./durability-shard.js";
-import { KeystoneShardCore } from "./shard-core.js";
+import { KeystoneShardCore, type CoreBatchPutItem } from "./shard-core.js";
 import { ShardLoadTracker } from "./shard-load.js";
 import { ShardWatchHub, WATCH_SOCKET_TAG } from "./watch-hub.js";
 
@@ -102,6 +103,7 @@ export interface KeystoneShardEnv {
   readonly KEYSTONE_MAX_OUTBOX_ROWS?: string;
   readonly KEYSTONE_WATCH_LOG_MAX_ROWS?: string;
   readonly KEYSTONE_TTL_REAP_BATCH_SIZE?: string;
+  readonly KEYSTONE_TTL_ALARM_COALESCE_MS?: string;
 }
 
 interface SnapshotCapableStorage {
@@ -146,6 +148,7 @@ const MIN_SPLIT_ROWS = 2;
 const STATS_REPORT_INTERVAL_MS = 5_000;
 const STATS_REPORT_DELTA_OPS = 32;
 const OUTBOX_DRAINER_NOTIFY_INTERVAL_MS = 1_000;
+const WATCH_LOG_GRACE_MS = 5 * 60_000;
 const ROOT_NAME_PREFIX = `${DEFAULT_ROOT_NAME}:`;
 
 function serializeStatsReport(report: ShardStatsReport): SerializedStatsReport {
@@ -226,6 +229,11 @@ function resolveShardConfig(env: KeystoneShardEnv): KeystoneShardConfig {
       env.KEYSTONE_TTL_REAP_BATCH_SIZE,
       DEFAULT_SHARD_CONFIG.ttlReapBatchSize,
     ),
+    ttlAlarmCoalesceMs: parsePositiveInt(
+      env.KEYSTONE_TTL_ALARM_COALESCE_MS,
+      DEFAULT_SHARD_CONFIG.ttlAlarmCoalesceMs,
+      0,
+    ),
   };
 }
 
@@ -284,6 +292,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   private readonly shard: DurabilityShard<OrderedTerm>;
   private readonly watchHub: ShardWatchHub;
   private scheduledTtlDeadlineMs: number | null = null;
+  // Keep recording keystone_watch_log while sockets are connected or within WATCH_LOG_GRACE_MS
+  // of a connect/disconnect so brief reconnects replay cleanly, while 0-watcher shards skip
+  // watch_log writes completely.
+  private watchActiveUntilMs = 0;
   private lastRpsSplitAt = Number.NEGATIVE_INFINITY;
   private lastStatsReportAt = 0;
   private lastDrainerNotifyAt = Number.NEGATIVE_INFINITY;
@@ -448,6 +460,28 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     return resolved;
   }
 
+  private isWatchLogActive(nowMs: number): boolean {
+    if (this.watchHub.activeCount() > 0) {
+      this.watchActiveUntilMs = nowMs + WATCH_LOG_GRACE_MS;
+      return true;
+    }
+    return nowMs < this.watchActiveUntilMs;
+  }
+
+  private persistedReapAlarmMs(): number | null {
+    try {
+      const rows = this.ctx.storage.sql
+        .exec(
+          "SELECT scheduled_at FROM durability_alarms WHERE channel = 'default' AND name = 'reapTtl' AND status = 'pending' LIMIT 1",
+        )
+        .toArray();
+      const raw = rows[0]?.["scheduled_at"];
+      return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
   private databaseSizeBytes(): number {
     const size = this.ctx.storage.sql.databaseSize;
     return typeof size === "number" && Number.isFinite(size) ? size : 0;
@@ -574,11 +608,13 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const encodedValue = EncodedValue.parse(value);
       const normalizedExpiresAt =
         expiresAtMs !== undefined && expiresAtMs !== null ? expiresAtMs : null;
+      const recordWatchLog = this.isWatchLogActive(nowMs);
       const result = this.core.put(term, encodedValue, parsedExpected, {
         maxBytes: this.config.maxBytes,
         currentBytes: this.effectiveBytes(),
         maxOutboxRows: this.config.maxOutboxRows,
         watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog,
         nowMs,
         expiresAtMs: normalizedExpiresAt,
         retryAfterMs: retryAfterDelayMs(),
@@ -594,13 +630,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWirePutResult(result);
       }
       if (result.ok && result.swapped) {
-        this.watchHub.broadcastEvent({
-          version: result.version ?? this.core.versionClock(),
-          key: term,
-          op: "put",
-          value: encodedValue,
-          expiresAtMs: normalizedExpiresAt,
-        });
+        if (this.watchHub.activeCount() > 0) {
+          this.watchHub.broadcastEvent({
+            version: result.version ?? this.core.versionClock(),
+            key: term,
+            op: "put",
+            value: encodedValue,
+            expiresAtMs: normalizedExpiresAt,
+          });
+        }
         if (normalizedExpiresAt !== null) {
           await this.ensureTtlReapScheduled(normalizedExpiresAt);
         }
@@ -612,6 +650,113 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWirePutResult(result);
+    } finally {
+      finish();
+    }
+  }
+
+  // Coalesced batch put RPC: writes N entries in a single SQLite transaction (1 SRS quorum ack)
+  // and schedules at most one TTL alarm for the batch.
+  async batchPut(
+    entries: readonly WireBatchPutEntry[],
+    table?: string,
+    issuedAt?: number,
+    jurisdiction?: string | null,
+  ): Promise<readonly WirePutResult[]> {
+    if (entries.length === 0) return [];
+    const finish = this.routing.begin("inbound");
+    const nowMs = Date.now();
+    try {
+      const parsedItems: CoreBatchPutItem[] = entries.map((entry) => ({
+        key: OrderedTerm.parse(entry.key),
+        value: EncodedValue.parse(entry.value),
+        ...(entry.expected !== undefined
+          ? {
+              expected: entry.expected === null ? null : EncodedValue.parse(entry.expected),
+            }
+          : {}),
+        ...(entry.recordOutbox !== undefined ? { recordOutbox: entry.recordOutbox } : {}),
+        ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
+      }));
+
+      for (const item of parsedItems) {
+        this.load.record(nowMs, item.key);
+      }
+      if (this.isLate(issuedAt, nowMs)) {
+        await this.maybeScheduleRpsSplit(nowMs, table);
+        const overloaded = overloadedResponse("QUEUE_LATENESS");
+        return parsedItems.map(() => overloaded);
+      }
+
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const recordWatchLog = this.isWatchLogActive(nowMs);
+      const results = this.core.batchPut(parsedItems, {
+        maxBytes: this.config.maxBytes,
+        currentBytes: this.effectiveBytes(),
+        maxOutboxRows: this.config.maxOutboxRows,
+        watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog,
+        nowMs,
+        retryAfterMs: retryAfterDelayMs(),
+      });
+
+      const hasWatchers = this.watchHub.activeCount() > 0;
+      let minTtlDeadline: number | null = null;
+      let anySwapped = false;
+      let anyOutbox = false;
+      let anyOutboxBackpressure = false;
+      let anySizeOverload = false;
+
+      for (let i = 0; i < results.length; i += 1) {
+        const res = results[i];
+        const item = parsedItems[i];
+        if (res === undefined || item === undefined) continue;
+        if (!res.ok) {
+          if (res.code === "OVERLOADED") {
+            if (res.reason === "OUTBOX_BACKPRESSURE") {
+              anyOutboxBackpressure = true;
+            } else if (res.reason === "SHARD_SIZE_LIMIT") {
+              anySizeOverload = true;
+            }
+          }
+          continue;
+        }
+        if (!res.swapped) continue;
+        anySwapped = true;
+        if (res.version !== undefined) {
+          anyOutbox = true;
+        }
+        if (res.expiresAtMs !== undefined) {
+          minTtlDeadline =
+            minTtlDeadline === null ? res.expiresAtMs : Math.min(minTtlDeadline, res.expiresAtMs);
+        }
+        if (hasWatchers) {
+          this.watchHub.broadcastEvent({
+            version: res.version ?? this.core.versionClock(),
+            key: item.key,
+            op: "put",
+            value: item.value,
+            expiresAtMs: res.expiresAtMs ?? null,
+          });
+        }
+      }
+
+      if (minTtlDeadline !== null) {
+        await this.ensureTtlReapScheduled(minTtlDeadline);
+      }
+      if (anyOutboxBackpressure) {
+        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+      } else if (anyOutbox) {
+        this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+      }
+      if (anySizeOverload || anySwapped) {
+        await this.maybeScheduleSizeSplit(resolvedTable);
+      }
+      if (anySwapped) {
+        this.maybeScheduleStatsReport(nowMs, resolvedTable);
+      }
+      await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
+      return results.map(toWirePutResult);
     } finally {
       finish();
     }
@@ -641,9 +786,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
       const parsedExpected = expected !== undefined ? EncodedValue.parse(expected) : undefined;
+      const recordWatchLog = this.isWatchLogActive(nowMs);
       const result = this.core.rm(term, parsedExpected, {
         maxOutboxRows: this.config.maxOutboxRows,
         watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog,
         nowMs,
         retryAfterMs: retryAfterDelayMs(),
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
@@ -653,13 +800,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWireRmResult(result);
       }
       if (result.ok && result.deleted) {
-        this.watchHub.broadcastEvent({
-          version: result.version ?? this.core.versionClock(),
-          key: term,
-          op: "rm",
-          value: null,
-          expiresAtMs: null,
-        });
+        if (this.watchHub.activeCount() > 0) {
+          this.watchHub.broadcastEvent({
+            version: result.version ?? this.core.versionClock(),
+            key: term,
+            op: "rm",
+            value: null,
+            expiresAtMs: null,
+          });
+        }
         if (result.version !== undefined) {
           this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
@@ -966,20 +1115,32 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   }
 
   private async ensureTtlReapScheduled(deadlineMs: number): Promise<void> {
+    const coalesceMs = this.config.ttlAlarmCoalesceMs;
     if (this.scheduledTtlDeadlineMs === null) {
-      // Cold / post-hibernation wake: check SQLite's earliest pending deadline via the
-      // partial expires_at_ms index so a longer-TTL write never pushes back an earlier alarm.
+      // Cold / post-hibernation wake: inspect the already-armed durability_alarms row first.
+      // If an alarm is already pending within the coalesce window, hydrate RAM cache and skip
+      // both durability_alarms writes and synchronous AlarmManager CRDB updates.
+      const persisted = this.persistedReapAlarmMs();
+      if (persisted !== null && persisted <= deadlineMs + coalesceMs) {
+        this.scheduledTtlDeadlineMs = persisted;
+        return;
+      }
       const earliest = this.core.nextTtlDeadlineMs();
       const effectiveDeadline = earliest !== null ? Math.min(earliest, deadlineMs) : deadlineMs;
-      this.scheduledTtlDeadlineMs = effectiveDeadline;
-      await this.alarms.reapTtl(Math.max(Date.now(), effectiveDeadline));
+      const target = Math.max(Date.now(), effectiveDeadline);
+      this.scheduledTtlDeadlineMs = target;
+      await this.alarms.reapTtl(target);
       return;
     }
-    if (this.scheduledTtlDeadlineMs <= deadlineMs) {
+    // Never pull an already-armed alarm earlier by less than ttlAlarmCoalesceMs so TTL writes
+    // stay off AlarmManager's synchronous CockroachDB write path. Lazy expiry on read still
+    // enforces exact-millisecond visibility.
+    if (this.scheduledTtlDeadlineMs <= deadlineMs + coalesceMs) {
       return;
     }
-    this.scheduledTtlDeadlineMs = deadlineMs;
-    await this.alarms.reapTtl(Math.max(Date.now(), deadlineMs));
+    const target = Math.max(Date.now(), deadlineMs);
+    this.scheduledTtlDeadlineMs = target;
+    await this.alarms.reapTtl(target);
   }
 
   async reapExpired(nowMs?: number): Promise<{
@@ -997,11 +1158,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   }> {
     const effectiveNow = nowMs ?? Date.now();
     this.scheduledTtlDeadlineMs = null;
+    const recordWatchLog = this.isWatchLogActive(effectiveNow);
     const outcome = this.core.reapExpired(effectiveNow, this.config.ttlReapBatchSize, {
       watchLogMaxRows: this.config.watchLogMaxRows,
+      recordWatchLog,
     });
-    for (const entry of outcome.reaped) {
-      this.watchHub.broadcastEvent(entry);
+    if (this.watchHub.activeCount() > 0) {
+      for (const entry of outcome.reaped) {
+        this.watchHub.broadcastEvent(entry);
+      }
     }
     if (outcome.reaped.length > 0) {
       const table = this.core.tableName();
@@ -1091,6 +1256,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       return new Response(null, { status: 101, webSocket: clientSocket });
     }
 
+    // Activate watch-log recording (and flush any idle compaction fence) before handing out
+    // ready.currentVersion or replaying events.
+    this.watchActiveUntilMs = Date.now() + WATCH_LOG_GRACE_MS;
+    this.core.markWatchActive();
+
     let lastVersion = this.core.versionClock();
     if (parsedAfterVersion !== null) {
       const replay = this.core.readWatchLogSince(
@@ -1167,10 +1337,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   }
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    this.watchActiveUntilMs = Date.now() + WATCH_LOG_GRACE_MS;
     this.watchHub.handleClose(ws, code, reason);
   }
 
   override webSocketError(ws: WebSocket): void {
+    this.watchActiveUntilMs = Date.now() + WATCH_LOG_GRACE_MS;
     this.watchHub.handleError(ws);
   }
 

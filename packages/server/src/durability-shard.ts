@@ -358,6 +358,21 @@ export class DurabilityShard<TSplitPoint = Uint8Array> {
   }
 
   private ensureMetaTable(): void {
+    // Read-only fast path so cold read wakes never take a SQLite write lock or touch WAL.
+    const tableExists =
+      this.storage.sql
+        .exec(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'durability_shard_meta' LIMIT 1",
+        )
+        .toArray().length > 0;
+    if (tableExists) {
+      const hasRow =
+        this.storage.sql.exec("SELECT 1 FROM durability_shard_meta WHERE id = 1 LIMIT 1").toArray()
+          .length > 0;
+      if (hasRow) {
+        return;
+      }
+    }
     this.storage.transactionSync(() => {
       this.storage.sql.exec(DURABILITY_SHARD_SCHEMA);
       this.storage.sql.exec(

@@ -46,6 +46,8 @@ export {
 export { KeystoneRouterCore } from "./router-core.js";
 export {
   KeystoneShardCore,
+  type CoreBatchPutItem,
+  type CoreBatchPutOptions,
   type CorePutOptions,
   type CoreReapOptions,
   type CoreReapResult,

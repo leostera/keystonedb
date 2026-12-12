@@ -17,6 +17,7 @@ export {
   type GetFoundResult,
   type GetMissingResult,
   type GetResult,
+  type BatchPutItem,
   type PutCondition,
   type PutOptions,
   type PutResult,

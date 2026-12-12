@@ -319,6 +319,7 @@ export interface KeystoneShardConfig {
   readonly maxOutboxRows: number;
   readonly watchLogMaxRows: number;
   readonly ttlReapBatchSize: number;
+  readonly ttlAlarmCoalesceMs: number;
 }
 
 const MEBIBYTE = 1024 * 1024;
@@ -333,6 +334,7 @@ export const DEFAULT_RPS_WINDOW_SECONDS = 5;
 export const DEFAULT_MAX_OUTBOX_ROWS = 10_000;
 export const DEFAULT_WATCH_LOG_MAX_ROWS = 1_024;
 export const DEFAULT_TTL_REAP_BATCH_SIZE = 256;
+export const DEFAULT_TTL_ALARM_COALESCE_MS = 5_000;
 
 export const DEFAULT_SHARD_CONFIG: KeystoneShardConfig = {
   splitBytes: DEFAULT_SPLIT_BYTES,
@@ -345,4 +347,5 @@ export const DEFAULT_SHARD_CONFIG: KeystoneShardConfig = {
   maxOutboxRows: DEFAULT_MAX_OUTBOX_ROWS,
   watchLogMaxRows: DEFAULT_WATCH_LOG_MAX_ROWS,
   ttlReapBatchSize: DEFAULT_TTL_REAP_BATCH_SIZE,
+  ttlAlarmCoalesceMs: DEFAULT_TTL_ALARM_COALESCE_MS,
 };

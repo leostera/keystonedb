@@ -40,6 +40,14 @@ export interface WireKvEntry {
   readonly expiresAtMs?: number | null;
 }
 
+export interface WireBatchPutEntry {
+  readonly key: Uint8Array;
+  readonly value: Uint8Array;
+  readonly expected?: Uint8Array | null;
+  readonly recordOutbox?: boolean;
+  readonly expiresAtMs?: number | null;
+}
+
 export interface WireSplitIntent {
   readonly mid: Uint8Array;
   readonly rightShardId: string;
