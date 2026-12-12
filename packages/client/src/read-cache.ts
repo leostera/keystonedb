@@ -12,12 +12,21 @@ import {
   decodeJsonValue,
   KEYSTONE_TRACE,
   encodeJsonValue,
+  LamportVersion,
   OrderedTerm,
   type JsonObject,
   type JsonValue,
   type TupleKey,
 } from "@keystonedb/shared";
-import type { GetResult, PutOptions, PutResult, RmOptions, RmResult } from "./client.js";
+import type {
+  GetResult,
+  PutOptions,
+  PutResult,
+  RmOptions,
+  RmResult,
+  TxRequest,
+  TxResult,
+} from "./client.js";
 
 export const DEFAULT_READ_CACHE_TTL_MS = 5_000;
 export const DEFAULT_L1_MAX_ENTRIES = 1_024;
@@ -29,6 +38,7 @@ const DEFAULT_NAMESPACE = "default";
 
 export interface ReadCacheEntry {
   readonly value: JsonValue;
+  readonly version: LamportVersion;
   readonly storedAtMs: number;
   readonly expiresAtMs: number;
   readonly keyExpiresAtMs?: number;
@@ -92,6 +102,7 @@ export class MemoryReadCacheStore implements ReadCacheStore {
     this.entries.set(cacheKey, entry);
     return {
       value: structuredClone(entry.value),
+      version: entry.version,
       storedAtMs: entry.storedAtMs,
       expiresAtMs: entry.expiresAtMs,
       ...(entry.keyExpiresAtMs !== undefined ? { keyExpiresAtMs: entry.keyExpiresAtMs } : {}),
@@ -112,6 +123,7 @@ export class MemoryReadCacheStore implements ReadCacheStore {
     }
     this.entries.set(cacheKey, {
       value: structuredClone(entry.value),
+      version: entry.version,
       storedAtMs: entry.storedAtMs,
       expiresAtMs: entry.expiresAtMs,
       ...(entry.keyExpiresAtMs !== undefined ? { keyExpiresAtMs: entry.keyExpiresAtMs } : {}),
@@ -167,6 +179,7 @@ function parseEnvelope(decoded: JsonValue): ReadCacheEntry | null {
     return null;
   }
   const value = decoded["v"];
+  const rawVersion = decoded["rv"];
   const storedAtMs = decoded["s"];
   const expiresAtMs = decoded["e"];
   const keyExpiresAtMs = decoded["ke"];
@@ -176,6 +189,8 @@ function parseEnvelope(decoded: JsonValue): ReadCacheEntry | null {
     !Number.isFinite(storedAtMs) ||
     typeof expiresAtMs !== "number" ||
     !Number.isFinite(expiresAtMs) ||
+    (rawVersion !== undefined &&
+      (typeof rawVersion !== "number" || !Number.isSafeInteger(rawVersion) || rawVersion < 0)) ||
     (keyExpiresAtMs !== undefined &&
       (typeof keyExpiresAtMs !== "number" || !Number.isFinite(keyExpiresAtMs)))
   ) {
@@ -183,6 +198,7 @@ function parseEnvelope(decoded: JsonValue): ReadCacheEntry | null {
   }
   return {
     value,
+    version: rawVersion !== undefined ? LamportVersion.parse(rawVersion) : LamportVersion.ZERO,
     storedAtMs,
     expiresAtMs,
     ...(keyExpiresAtMs !== undefined ? { keyExpiresAtMs } : {}),
@@ -254,6 +270,7 @@ export class WorkersCacheStore implements ReadCacheStore {
     const maxAgeSeconds = Math.max(1, Math.ceil(ttlMs / 1_000));
     const body = encodeJsonValue({
       v: entry.value,
+      rv: entry.version,
       s: entry.storedAtMs,
       e: entry.expiresAtMs,
       ...(entry.keyExpiresAtMs !== undefined ? { ke: entry.keyExpiresAtMs } : {}),
@@ -281,6 +298,7 @@ export interface KeystoneTableHandle<
   put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult>;
   get(key: TupleKey): Promise<GetResult>;
   rm(key: TupleKey, options?: RmOptions): Promise<RmResult>;
+  tx?(request: TxRequest): Promise<TxResult>;
   scan(...args: TScanArgs): Promise<TScanResult>;
 }
 
@@ -423,6 +441,7 @@ export class KeystoneReadCache<
 
   private buildCacheEntry(
     value: JsonValue,
+    version: LamportVersion,
     storedAtMs: number,
     keyExpiresAtMs?: number,
   ): { readonly entry: ReadCacheEntry; readonly ttlMs: number } | null {
@@ -437,6 +456,7 @@ export class KeystoneReadCache<
     return {
       entry: {
         value,
+        version,
         storedAtMs,
         expiresAtMs: cacheExpiresAtMs,
         ...(keyExpiresAtMs !== undefined ? { keyExpiresAtMs } : {}),
@@ -496,7 +516,12 @@ export class KeystoneReadCache<
       });
       if (cacheable) {
         const refreshedAtMs = this.now();
-        const built = this.buildCacheEntry(result.value, refreshedAtMs, result.expiresAtMs);
+        const built = this.buildCacheEntry(
+          result.value,
+          result.version,
+          refreshedAtMs,
+          result.expiresAtMs,
+        );
         if (built !== null) {
           await this.storeEntry(cacheKey, built.entry, built.ttlMs);
         } else {
@@ -547,6 +572,7 @@ export class KeystoneReadCache<
           return {
             found: true,
             value: structuredClone(l1Hit.value),
+            version: l1Hit.version,
             ...(l1Hit.keyExpiresAtMs !== undefined ? { expiresAtMs: l1Hit.keyExpiresAtMs } : {}),
           };
         }
@@ -570,6 +596,7 @@ export class KeystoneReadCache<
           return {
             found: true,
             value: structuredClone(l2Hit.value),
+            version: l2Hit.version,
             ...(l2Hit.keyExpiresAtMs !== undefined ? { expiresAtMs: l2Hit.keyExpiresAtMs } : {}),
           };
         }
@@ -587,7 +614,12 @@ export class KeystoneReadCache<
 
       if (cacheable && this.getGeneration(cacheKey) === generation) {
         const storedAtMs = this.now();
-        const built = this.buildCacheEntry(result.value, storedAtMs, result.expiresAtMs);
+        const built = this.buildCacheEntry(
+          result.value,
+          result.version,
+          storedAtMs,
+          result.expiresAtMs,
+        );
         if (built !== null) {
           await this.storeEntry(cacheKey, built.entry, built.ttlMs);
         }
@@ -633,6 +665,29 @@ export class KeystoneReadCache<
         colo: this.traceColo,
         key: term.toBytes(),
       });
+    }
+    return result;
+  }
+
+  async tx(request: TxRequest): Promise<TxResult> {
+    if (typeof this.table.tx !== "function") {
+      throw new Error("Underlying table handle does not support tx()");
+    }
+    const mutatedCacheKeys: string[] = [];
+    for (const op of request.ops) {
+      const { term } = normalizeKey(op.key);
+      const cacheKey = this.buildCacheKey(term);
+      this.bumpGeneration(cacheKey);
+      mutatedCacheKeys.push(cacheKey);
+    }
+    const result = await this.table.tx(request);
+    if (result.committed) {
+      await Promise.all(
+        mutatedCacheKeys.map(async (cacheKey) => {
+          this.bumpGeneration(cacheKey);
+          await this.evictKey(cacheKey);
+        }),
+      );
     }
     return result;
   }

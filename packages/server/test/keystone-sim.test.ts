@@ -183,32 +183,32 @@ describe("KEYSTONE deterministic fault-injection simulation", () => {
     expect(await client.get(["acc1", "missing"])).toEqual({ found: false, value: undefined });
 
     // Storing null is distinct from absence and supports CAS on expected: null
-    expect(await client.put(["acc1", "null-key"], null, { ifAbsent: true })).toEqual({
+    expect(await client.put(["acc1", "null-key"], null, { ifAbsent: true })).toMatchObject({
       swapped: true,
       value: null,
       previous: undefined,
     });
-    expect(await client.get(["acc1", "null-key"])).toEqual({ found: true, value: null });
-    expect(await client.put(["acc1", "null-key"], "x", { ifAbsent: true })).toEqual({
+    expect(await client.get(["acc1", "null-key"])).toMatchObject({ found: true, value: null });
+    expect(await client.put(["acc1", "null-key"], "x", { ifAbsent: true })).toMatchObject({
       swapped: false,
       value: null,
       previous: null,
     });
-    expect(await client.put(["acc1", "null-key"], "x", { expected: null })).toEqual({
+    expect(await client.put(["acc1", "null-key"], "x", { expected: null })).toMatchObject({
       swapped: true,
       value: "x",
       previous: null,
     });
-    expect(await client.rm(["acc1", "null-key"])).toEqual({ deleted: true, previous: "x" });
+    expect(await client.rm(["acc1", "null-key"])).toMatchObject({ deleted: true, previous: "x" });
 
     // put(k, v, { ifAbsent: true }) inserts only if absent; second call fails CAS
-    expect(await client.put(["acc1", "b"], { a: 1, b: "v1" }, { ifAbsent: true })).toEqual({
+    expect(await client.put(["acc1", "b"], { a: 1, b: "v1" }, { ifAbsent: true })).toMatchObject({
       swapped: true,
       value: { a: 1, b: "v1" },
       previous: undefined,
     });
     const casMiss = await client.put(["acc1", "b"], { a: 2 }, { ifAbsent: true });
-    expect(casMiss).toEqual({
+    expect(casMiss).toMatchObject({
       swapped: false,
       value: { a: 1, b: "v1" },
       previous: { a: 1, b: "v1" },
@@ -223,17 +223,20 @@ describe("KEYSTONE deterministic fault-injection simulation", () => {
       { a: 1, b: "v2" },
       { expected: { b: "v1", a: 1 } },
     );
-    expect(goodCas).toEqual({
+    expect(goodCas).toMatchObject({
       swapped: true,
       value: { a: 1, b: "v2" },
       previous: { a: 1, b: "v1" },
     });
-    expect(await client.get(["acc1", "b"])).toEqual({ found: true, value: { a: 1, b: "v2" } });
+    expect(await client.get(["acc1", "b"])).toMatchObject({
+      found: true,
+      value: { a: 1, b: "v2" },
+    });
 
     // Unconditional put overwrites directly
     await client.put(["acc1", "c"], "c1");
     await client.put(["acc1", "c"], "c2");
-    expect(await client.get(["acc1", "c"])).toEqual({ found: true, value: "c2" });
+    expect(await client.get(["acc1", "c"])).toMatchObject({ found: true, value: "c2" });
 
     // Begin split at kC: right half freezes, left half stays writable
     const started = cluster.beginSplit(ShardId.parse("shard-0"), kC);
@@ -384,7 +387,7 @@ describe("KEYSTONE deterministic fault-injection simulation", () => {
     client.cache.evict();
     for (const [name, expectedVal] of oracle) {
       const got = await client.get(["acc-1", "ns-1", name]);
-      expect(got).toEqual({ found: true, value: expectedVal });
+      expect(got).toMatchObject({ found: true, value: expectedVal });
     }
 
     const coldClient = new KeystoneClient({
@@ -643,7 +646,7 @@ describe("KEYSTONE deterministic fault-injection simulation", () => {
           if (expected === undefined) {
             expect(got).toEqual({ found: false, value: undefined });
           } else {
-            expect(got).toEqual({ found: true, value: expected });
+            expect(got).toMatchObject({ found: true, value: expected });
           }
         }
 

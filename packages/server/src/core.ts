@@ -52,6 +52,7 @@ export {
   type CoreReapOptions,
   type CoreReapResult,
   type CoreRmOptions,
+  type CoreTxOptions,
   type WatchLogReadResult,
 } from "./shard-core.js";
 export { ShardLoadTracker } from "./shard-load.js";

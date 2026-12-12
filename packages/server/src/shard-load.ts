@@ -75,14 +75,22 @@ export class ShardLoadTracker {
   }
 
   // Pick a split point strictly inside (lo, hi) that divides recent hot traffic in half.
-  // Returns null if all sampled keys are identical (single hot key) or none fall in (lo, hi).
-  pickHotKeySplitPoint(lo: OrderedTerm, hi: OrderedTerm | null): OrderedTerm | null {
+  // When `colocationDepth` is set, projects each sampled key onto its depth-`d` group prefix
+  // so hot-key splits never cut inside an entity group.
+  // Returns null if all sampled keys (or groups) are identical or none fall in (lo, hi).
+  pickHotKeySplitPoint(
+    lo: OrderedTerm,
+    hi: OrderedTerm | null,
+    colocationDepth: number | null = null,
+  ): OrderedTerm | null {
     const inRange: OrderedTerm[] = [];
     for (const key of this.hotKeys) {
       if (key === undefined) continue;
-      if (key.lt(lo)) continue;
-      if (hi !== null && key.gte(hi)) continue;
-      inRange.push(key);
+      const projected = colocationDepth !== null ? key.prefixOfDepth(colocationDepth) : key;
+      if (projected === null) continue;
+      if (projected.lt(lo)) continue;
+      if (hi !== null && projected.gte(hi)) continue;
+      inRange.push(projected);
     }
     if (inRange.length < 2) return null;
 

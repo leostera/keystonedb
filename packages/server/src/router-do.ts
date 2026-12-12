@@ -2,10 +2,12 @@
 // Grow-only CRDT routing map proved in spec/keystone-router.spock.
 
 import {
+  ColocationDepth,
   Cursor,
   fromWireShardStatsReport,
   fromWireSplitNotice,
   Jurisdiction,
+  KeystoneColocationError,
   ShardId,
   TableName,
   toWireRouteEntry,
@@ -56,13 +58,24 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
     sql: KeystoneSqlStorage,
     explicitTable?: string,
     explicitJurisdiction?: string | null,
-  ): { readonly table: TableName; readonly jurisdiction: Jurisdiction | null } {
+    explicitColocationDepth?: number | null,
+  ): {
+    readonly table: TableName;
+    readonly jurisdiction: Jurisdiction | null;
+    readonly colocationDepth: ColocationDepth | null;
+  } {
     const rows = sql
-      .exec("SELECT table_name, jurisdiction FROM keystone_router_meta WHERE id = 1")
+      .exec(
+        "SELECT table_name, jurisdiction, colocation_depth FROM keystone_router_meta WHERE id = 1",
+      )
       .toArray();
     const persistedTable = rows[0]?.["table_name"];
     const persistedJurisdiction = rows[0]?.["jurisdiction"];
+    const rawPersistedDepth = rows[0]?.["colocation_depth"];
+    const persistedDepth =
+      typeof rawPersistedDepth === "number" ? ColocationDepth.parse(rawPersistedDepth) : null;
     const parsedExplicitJurisdiction = Jurisdiction.parseNullable(explicitJurisdiction);
+    const parsedExplicitDepth = ColocationDepth.parseNullable(explicitColocationDepth);
     if (typeof persistedTable === "string" && persistedTable.length > 0) {
       const resolvedJurisdiction =
         typeof persistedJurisdiction === "string" && persistedJurisdiction.length > 0
@@ -74,9 +87,26 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
           parsedExplicitJurisdiction,
         );
       }
+      if (
+        persistedDepth !== null &&
+        parsedExplicitDepth !== null &&
+        persistedDepth !== parsedExplicitDepth
+      ) {
+        throw new KeystoneColocationError(
+          `Table "${persistedTable}" has immutable colocationDepth=${persistedDepth}, cannot open with colocationDepth=${parsedExplicitDepth}`,
+        );
+      }
+      const resolvedDepth = persistedDepth ?? parsedExplicitDepth;
+      if (persistedDepth === null && parsedExplicitDepth !== null) {
+        sql.exec(
+          "UPDATE keystone_router_meta SET colocation_depth = COALESCE(colocation_depth, ?) WHERE id = 1",
+          parsedExplicitDepth,
+        );
+      }
       return {
         table: TableName.parse(persistedTable),
         jurisdiction: resolvedJurisdiction,
+        colocationDepth: resolvedDepth,
       };
     }
 
@@ -87,27 +117,38 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
         : undefined;
     const resolvedTable = TableName.parse(explicitTable ?? derived ?? TableName.DEFAULT);
     sql.exec(
-      "INSERT OR IGNORE INTO keystone_router_meta (id, table_name, jurisdiction) VALUES (1, ?, ?)",
+      "INSERT OR IGNORE INTO keystone_router_meta (id, table_name, jurisdiction, colocation_depth) VALUES (1, ?, ?, ?)",
       resolvedTable,
       parsedExplicitJurisdiction,
+      parsedExplicitDepth,
     );
-    return { table: resolvedTable, jurisdiction: parsedExplicitJurisdiction };
+    return {
+      table: resolvedTable,
+      jurisdiction: parsedExplicitJurisdiction,
+      colocationDepth: parsedExplicitDepth,
+    };
   }
 
-  private ensureCore(table?: string, jurisdiction?: string | null): KeystoneRouterCore {
+  private ensureCore(
+    table?: string,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): KeystoneRouterCore {
     if (this.core === null) {
       const sql: KeystoneSqlStorage = this.ctx.storage.sql;
-      const meta = this.resolveTableMeta(sql, table, jurisdiction);
+      const meta = this.resolveTableMeta(sql, table, jurisdiction, colocationDepth);
       const rootShardId = ShardId.fromDoId(
         this.shardNamespace(meta.jurisdiction).idFromName(KeystoneShardCore.rootName(meta.table)),
       );
       this.core = new KeystoneRouterCore(rootShardId, sql, this.ctx.storage);
+    } else if (colocationDepth !== undefined && colocationDepth !== null) {
+      this.resolveTableMeta(this.ctx.storage.sql, table, jurisdiction, colocationDepth);
     }
     return this.core;
   }
 
-  initTable(table: string, jurisdiction?: string | null): void {
-    this.ensureCore(table, jurisdiction);
+  initTable(table: string, jurisdiction?: string | null, colocationDepth?: number | null): void {
+    this.ensureCore(table, jurisdiction, colocationDepth);
   }
 
   applyNotice(notice: WireSplitNotice, table?: string, jurisdiction?: string | null): boolean {
@@ -118,15 +159,30 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
     return this.ensureCore(table, jurisdiction).reportStats(fromWireShardStatsReport(report));
   }
 
-  lookup(target: Uint8Array, table?: string, jurisdiction?: string | null): WireRouteEntry {
-    return toWireRouteEntry(this.ensureCore(table, jurisdiction).lookup(Cursor.fromBytes(target)));
+  lookup(
+    target: Uint8Array,
+    table?: string,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): WireRouteEntry {
+    return toWireRouteEntry(
+      this.ensureCore(table, jurisdiction, colocationDepth).lookup(Cursor.fromBytes(target)),
+    );
   }
 
-  snapshot(table?: string, jurisdiction?: string | null): readonly WireRouteEntry[] {
-    return this.ensureCore(table, jurisdiction).snapshot().map(toWireRouteEntry);
+  snapshot(
+    table?: string,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): readonly WireRouteEntry[] {
+    return this.ensureCore(table, jurisdiction, colocationDepth).snapshot().map(toWireRouteEntry);
   }
 
-  stats(table?: string, jurisdiction?: string | null): WireRouterTableStats {
-    return toWireRouterTableStats(this.ensureCore(table, jurisdiction).stats());
+  stats(
+    table?: string,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): WireRouterTableStats {
+    return toWireRouterTableStats(this.ensureCore(table, jurisdiction, colocationDepth).stats());
   }
 }

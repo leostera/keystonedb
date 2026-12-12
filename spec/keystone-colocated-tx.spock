@@ -1,0 +1,403 @@
+// Formal specification of KeystoneDB Colocated Entity Groups, Per-Row Versions,
+// and Single-Shard Atomic Multi-Key CAS Transactions (`tx()`).
+//
+// Models:
+//   - 2 colocation groups (Group 0 = keys {0, 1}; Group 1 = keys {2, 3}),
+//     representing depth-d tuple prefix colocation (e.g. ["h", hostId, ...]).
+//   - B-link splits between 2 shards (Shard 0 -> Shard 1), enforcing group-aligned
+//     split points (mid = 2, the boundary between Group 0 and Group 1).
+//   - Per-row monotonic Lamport versions + expectedVersion CAS + lazy TTL expiry.
+//   - Atomic single-shard multi-key `tx()` checking 2 keys in a group and writing
+//     both atomically (all-or-nothing), returning conflict on mismatch, RETRY if
+//     group is in frozen [mid, hi), MOVED if group >= hi.
+//
+// Proves:
+//   1. group_colocated: All keys in a colocation group always reside on the same shard.
+//   2. no_half_frozen_group: In-flight splits never freeze half of a colocation group.
+//   3. tx_linearizable: Every committed multi-key tx updates the oracle atomically;
+//      failed checks leave storage completely unchanged.
+//   4. version_monotonic: Per-key committed version strictly increases on every write.
+//   5. no_cas_expiry_violation: expectedVersion never matches a TTL-expired row.
+
+const MAX_CLOCK: Int;
+const ALIGN_SPLITS_TO_GROUPS: Bool;
+const TX_CHECK_BEFORE_WRITE: Bool;
+const CHECK_EXPIRY_ON_VERSION_CAS: Bool;
+
+type ShardId = 0..2;
+type Key = 0..4;
+type GroupId = 0..2;
+type Mid = 1..4;
+type Val = 1..=2;
+type ExpVer = 1..=MAX_CLOCK;
+
+type ShardStatus =
+    | Unused
+    | Active
+    | Splitting { mid: Int, right: Int }
+
+struct Cell {
+    present: Bool,
+    val: Int,
+    ver: Int,
+    expired: Bool,
+}
+
+struct ShardState {
+    status: ShardStatus,
+    lo: Int,
+    hi: Int,
+    right: Option<Int>,
+    clock: Int,
+    kv: Map<Key, Cell>,
+}
+
+struct World {
+    shards: Map<ShardId, ShardState>,
+    oracle: Map<Key, Cell>,
+    _torn_tx: Bool,
+    _version_regressed: Bool,
+    _cas_expiry_violation: Bool,
+}
+
+fn key_group(k: Int) -> Int {
+    if k < 2 { 0 } else { 1 }
+}
+
+fn is_group_boundary(mid: Int) -> Bool {
+    mid == 2
+}
+
+fn empty_cell() -> Cell {
+    Cell { present: false, val: 0, ver: 0, expired: false }
+}
+
+fn empty_kv() -> Map<Key, Cell> {
+    { k -> empty_cell() for k: Key }
+}
+
+fn cell_live(c: Cell) -> Bool {
+    c.present && !c.expired
+}
+
+fn bounds_ok() -> Bool {
+    MAX_CLOCK >= 2
+}
+
+impl World {
+    action init() -> World {
+        World {
+            shards: {
+                s -> if s == 0 {
+                    ShardState {
+                        status: Active,
+                        lo: 0,
+                        hi: 4,
+                        right: None,
+                        clock: 0,
+                        kv: empty_kv(),
+                    }
+                } else {
+                    ShardState {
+                        status: Unused,
+                        lo: 0,
+                        hi: 0,
+                        right: None,
+                        clock: 0,
+                        kv: empty_kv(),
+                    }
+                }
+                for s: ShardId
+            },
+            oracle: empty_kv(),
+            _torn_tx: false,
+            _version_regressed: false,
+            _cas_expiry_violation: false,
+        }
+    }
+
+    // Begin splitting shard 0 at split point `mid` into shard 1.
+    action split_begin(self, mid: Mid) -> World {
+        let s0 = self.shards[0];
+        let s1 = self.shards[1];
+        require s0.status == Active;
+        require s1.status == Unused;
+        require mid > s0.lo && mid < s0.hi;
+        require !ALIGN_SPLITS_TO_GROUPS || is_group_boundary(mid);
+
+        let next_s0 = ShardState {
+            ..s0,
+            status: Splitting { mid: mid, right: 1 },
+        };
+        let next_s1 = ShardState {
+            status: Active,
+            lo: mid,
+            hi: s0.hi,
+            right: s0.right,
+            clock: s0.clock,
+            kv: {
+                k -> if k >= mid && k < s0.hi { s0.kv[k] } else { empty_cell() }
+                for k: Key
+            },
+        };
+        World {
+            ..self,
+            shards: self.shards.update(0, next_s0).update(1, next_s1),
+        }
+    }
+
+    // Commit split on shard 0: shrink hi to mid, publish right pointer, prune [mid, hi).
+    action split_commit(self) -> World {
+        let s0 = self.shards[0];
+        require match s0.status {
+            Splitting { mid: _, right } => self.shards[right].status == Active,
+            _ => false,
+        };
+        let mid = match s0.status {
+            Splitting { mid, right: _ } => mid,
+            _ => 0,
+        };
+        let right = match s0.status {
+            Splitting { mid: _, right } => right,
+            _ => 0,
+        };
+        let next_s0 = ShardState {
+            status: Active,
+            lo: s0.lo,
+            hi: mid,
+            right: Some(right),
+            clock: s0.clock,
+            kv: {
+                k -> if k < mid { s0.kv[k] } else { empty_cell() }
+                for k: Key
+            },
+        };
+        World {
+            ..self,
+            shards: self.shards.update(0, next_s0),
+        }
+    }
+
+    // Lazy TTL expiry: key stays physically present but becomes logically absent.
+    action expire_key(self, s: ShardId, k: Key) -> World {
+        let sh = self.shards[s];
+        require sh.status != Unused;
+        require s == 0 || self.shards[0].right == Some(s);
+        require k >= sh.lo && k < sh.hi;
+        require match sh.status {
+            Splitting { mid, right: _ } => k < mid,
+            _ => true,
+        };
+        let c = sh.kv[k];
+        require c.present && !c.expired;
+
+        let expired_cell = Cell { ..c, expired: true };
+        let next_sh = ShardState {
+            ..sh,
+            kv: sh.kv.update(k, expired_cell),
+        };
+        World {
+            ..self,
+            shards: self.shards.update(s, next_sh),
+            oracle: self.oracle.update(k, expired_cell),
+        }
+    }
+
+    // Single-key put with expectedVersion CAS on shard s.
+    action put_expected_version(self, s: ShardId, k: Key, exp_ver: ExpVer, new_val: Val) -> World {
+        let sh = self.shards[s];
+        require sh.status != Unused;
+        require s == 0 || self.shards[0].right == Some(s);
+        require k >= sh.lo && k < sh.hi;
+        require match sh.status {
+            Splitting { mid, right: _ } => k < mid,
+            _ => true,
+        };
+        require sh.clock < MAX_CLOCK;
+        let c = sh.kv[k];
+        let matches = if CHECK_EXPIRY_ON_VERSION_CAS {
+            cell_live(c) && c.ver == exp_ver
+        } else {
+            c.present && c.ver == exp_ver
+        };
+        require matches;
+
+        let next_v = sh.clock + 1;
+        let next_cell = Cell { present: true, val: new_val, ver: next_v, expired: false };
+        let next_sh = ShardState {
+            ..sh,
+            clock: next_v,
+            kv: sh.kv.update(k, next_cell),
+        };
+        World {
+            ..self,
+            shards: self.shards.update(s, next_sh),
+            oracle: self.oracle.update(k, next_cell),
+            _version_regressed: self._version_regressed || next_v <= c.ver,
+            _cas_expiry_violation: self._cas_expiry_violation || !cell_live(c),
+        }
+    }
+
+    // Atomic 2-key colocated transaction within group `g` on shard `s`.
+    action tx_pair(
+        self,
+        s: ShardId,
+        g: GroupId,
+        require_k0_absent: Bool,
+        exp_v0: ExpVer,
+        require_k1_absent: Bool,
+        new_val: Val
+    ) -> World {
+        let k0 = g * 2;
+        let k1 = g * 2 + 1;
+        let sh = self.shards[s];
+        require sh.status != Unused;
+        require s == 0 || self.shards[0].right == Some(s);
+        require k0 >= sh.lo && k0 < sh.hi;
+        require k1 >= sh.lo && k1 < sh.hi;
+        require match sh.status {
+            Splitting { mid, right: _ } => k0 < mid && k1 < mid,
+            _ => true,
+        };
+        require sh.clock + 2 <= MAX_CLOCK;
+
+        let c0 = sh.kv[k0];
+        let c1 = sh.kv[k1];
+        let ok0 = if require_k0_absent {
+            !cell_live(c0)
+        } else if CHECK_EXPIRY_ON_VERSION_CAS {
+            cell_live(c0) && c0.ver == exp_v0
+        } else {
+            c0.present && c0.ver == exp_v0
+        };
+        let ok1 = if require_k1_absent { !cell_live(c1) } else { cell_live(c1) };
+
+        if ok0 && ok1 {
+            let v0 = sh.clock + 1;
+            let v1 = sh.clock + 2;
+            let n0 = Cell { present: true, val: new_val, ver: v0, expired: false };
+            let n1 = Cell { present: true, val: new_val, ver: v1, expired: false };
+            let next_sh = ShardState {
+                ..sh,
+                clock: v1,
+                kv: sh.kv.update(k0, n0).update(k1, n1),
+            };
+            World {
+                ..self,
+                shards: self.shards.update(s, next_sh),
+                oracle: self.oracle.update(k0, n0).update(k1, n1),
+                _version_regressed: self._version_regressed || v0 <= c0.ver || v1 <= c1.ver,
+                _cas_expiry_violation: self._cas_expiry_violation || (!require_k0_absent && !cell_live(c0)),
+            }
+        } else if !TX_CHECK_BEFORE_WRITE && ok0 && !ok1 {
+            // Buggy path: mutates k0 before verifying k1, leaving torn partial write!
+            let v0 = sh.clock + 1;
+            let n0 = Cell { present: true, val: new_val, ver: v0, expired: false };
+            let next_sh = ShardState {
+                ..sh,
+                clock: v0,
+                kv: sh.kv.update(k0, n0),
+            };
+            World {
+                ..self,
+                shards: self.shards.update(s, next_sh),
+                _torn_tx: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            any mid: Mid { self.split_begin(mid) },
+            self.split_commit(),
+            any s: ShardId, k: Key { self.expire_key(s, k) },
+            any s: ShardId, k: Key, exp_ver: ExpVer, new_val: Val {
+                self.put_expected_version(s, k, exp_ver, new_val)
+            },
+            any s: ShardId, g: GroupId, req0: Bool, exp_v0: ExpVer, req1: Bool, new_val: Val {
+                self.tx_pair(s, g, req0, exp_v0, req1, new_val)
+            },
+        }
+    }
+
+    // Invariant 1: All keys in the same colocation group always belong to the same shard.
+    fn group_colocated(self) -> Bool {
+        all k1: Key, k2: Key {
+            !(key_group(k1) == key_group(k2)) || all s: ShardId {
+                !(self.shards[s].status != Unused && k1 >= self.shards[s].lo && k1 < self.shards[s].hi)
+                    || (k2 >= self.shards[s].lo && k2 < self.shards[s].hi)
+            }
+        }
+    }
+
+    // Invariant 2: No in-flight split ever freezes half of a colocation group.
+    fn no_half_frozen_group(self) -> Bool {
+        match self.shards[0].status {
+            Splitting { mid, right: _ } =>
+                all k1: Key, k2: Key {
+                    !(key_group(k1) == key_group(k2)) || ((k1 < mid) == (k2 < mid))
+                },
+            _ => true,
+        }
+    }
+
+    // Invariant 3: Owning shard state matches linearizable oracle exactly (no torn tx writes).
+    fn tx_linearizable(self) -> Bool {
+        !self._torn_tx &&
+        all k: Key {
+            let owner = if self.shards[0].status != Unused && k >= self.shards[0].lo && k < self.shards[0].hi {
+                0
+            } else {
+                1
+            };
+            self.shards[owner].kv[k] == self.oracle[k]
+        }
+    }
+
+    // Invariant 4: Per-key committed version strictly increases on every mutation.
+    fn version_monotonic(self) -> Bool {
+        !self._version_regressed
+    }
+
+    // Invariant 5: expectedVersion never matches a TTL-expired row.
+    fn no_cas_expiry_violation(self) -> Bool {
+        !self._cas_expiry_violation
+    }
+}
+
+model small {
+    const MAX_CLOCK = 3;
+    const ALIGN_SPLITS_TO_GROUPS = true;
+    const TX_CHECK_BEFORE_WRITE = true;
+    const CHECK_EXPIRY_ON_VERSION_CAS = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::group_colocated,
+        World::no_half_frozen_group,
+        World::tx_linearizable,
+        World::version_monotonic,
+        World::no_cas_expiry_violation,
+    ];
+    deadlock = false;
+}
+
+model bug_unaligned_split_breaks_colocation {
+    ..small;
+    const ALIGN_SPLITS_TO_GROUPS = false;
+    expect = invariant(World::group_colocated);
+}
+
+model bug_tx_partial_write_on_failed_check {
+    ..small;
+    const TX_CHECK_BEFORE_WRITE = false;
+    expect = invariant(World::tx_linearizable);
+}
+
+model bug_expected_version_accepts_expired {
+    ..small;
+    const CHECK_EXPIRY_ON_VERSION_CAS = false;
+    expect = invariant(World::no_cas_expiry_violation);
+}

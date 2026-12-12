@@ -288,6 +288,7 @@ describe("KeystoneClient overload & runtime backpressure handling", () => {
               ok: true,
               found: true,
               value: EncodedValue.encode({ shard: idx }).toBytes(),
+              version: 1,
             };
           },
         };
@@ -304,7 +305,7 @@ describe("KeystoneClient overload & runtime backpressure handling", () => {
     }));
 
     const got = await client.get(["k", totalShards - 1]);
-    expect(got).toEqual({ found: true, value: { shard: totalShards - 1 } });
+    expect(got).toMatchObject({ found: true, value: { shard: totalShards - 1 } });
     // Hop 0 (shard-0 MOVED) -> Hop 1 (shard-1 MOVED -> router refresh) -> Hop 2 (shard-259 OK)
     expect(shardCalls).toBe(3);
     expect(snapshotCalls).toBe(2);

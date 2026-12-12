@@ -114,6 +114,18 @@ export class OrderedTerm {
     return decodeTuple(this.#bytes);
   }
 
+  // Return the canonical encoded prefix consisting of the first `depth` tuple elements,
+  // or `null` if this tuple has fewer than `depth` elements.
+  prefixOfDepth(depth: number): OrderedTerm | null {
+    if (!Number.isSafeInteger(depth) || depth < 1) {
+      throw new RangeError(`prefixOfDepth depth must be a positive integer, got ${String(depth)}`);
+    }
+    const tuple = decodeTuple(this.#bytes);
+    if (tuple.length < depth) return null;
+    if (tuple.length === depth) return this;
+    return OrderedTerm.encode(tuple.slice(0, depth));
+  }
+
   compare(other: OrderedTerm | Cursor): -1 | 0 | 1 {
     return compareBytes(this.#bytes, other instanceof OrderedTerm ? other.#bytes : other.toBytes());
   }

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import {
   encodeJsonValue,
+  LamportVersion,
   OrderedTerm,
   type JsonObject,
   type JsonValue,
@@ -26,7 +27,11 @@ class FakeKeystoneTable implements KeystoneTableHandle<
   [prefix: TupleKey, limit?: number],
   ScanPage
 > {
-  readonly rows = new Map<string, { readonly key: TupleKey; readonly value: JsonValue }>();
+  readonly rows = new Map<
+    string,
+    { readonly key: TupleKey; readonly value: JsonValue; readonly version: LamportVersion }
+  >();
+  private clock = LamportVersion.ZERO;
   getCount = 0;
   putCount = 0;
   rmCount = 0;
@@ -46,6 +51,16 @@ class FakeKeystoneTable implements KeystoneTableHandle<
             swapped: false,
             value: structuredClone(existing.value),
             previous: structuredClone(existing.value),
+            version: existing.version,
+          };
+        }
+      } else if ("expectedVersion" in condition) {
+        if (existing === undefined || existing.version !== condition.expectedVersion) {
+          return {
+            swapped: false,
+            value: existing !== undefined ? structuredClone(existing.value) : undefined,
+            previous: existing !== undefined ? structuredClone(existing.value) : undefined,
+            ...(existing !== undefined ? { version: existing.version } : {}),
           };
         }
       } else {
@@ -60,17 +75,20 @@ class FakeKeystoneTable implements KeystoneTableHandle<
             swapped: false,
             value: existing !== undefined ? structuredClone(existing.value) : undefined,
             previous: existing !== undefined ? structuredClone(existing.value) : undefined,
+            ...(existing !== undefined ? { version: existing.version } : {}),
           };
         }
       }
     }
 
     const stored = structuredClone(value);
-    this.rows.set(hex, { key, value: stored });
+    this.clock = LamportVersion.next(this.clock);
+    this.rows.set(hex, { key, value: stored, version: this.clock });
     return {
       swapped: true,
       value: structuredClone(stored),
       previous: existing !== undefined ? structuredClone(existing.value) : undefined,
+      version: this.clock,
     };
   }
 
@@ -84,7 +102,7 @@ class FakeKeystoneTable implements KeystoneTableHandle<
     if (existing === undefined) {
       return { found: false, value: undefined };
     }
-    return { found: true, value: structuredClone(existing.value) };
+    return { found: true, value: structuredClone(existing.value), version: existing.version };
   }
 
   async rm(key: TupleKey): Promise<RmResult> {
@@ -178,21 +196,27 @@ describe("KeystoneReadCache", () => {
     await table.put(key, { status: "ready", rev: 1 });
 
     // Local colo immediately sees the newly created row (no negative cache poisoning).
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "ready", rev: 1 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "ready", rev: 1 },
+    });
     expect(table.getCount).toBe(3);
     expect(l1.size).toBe(1);
     expect(l2.size).toBe(1);
 
     // Subsequent read hits L1 without touching origin.
     nowMs += 1_000;
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "ready", rev: 1 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "ready", rev: 1 },
+    });
     expect(table.getCount).toBe(3);
 
     // JSON `null` IS a found row (distinct from missing) and IS cached.
     const nullKey: TupleKey = ["acc-1", "ns-1", "nullable"];
     await table.put(nullKey, null);
-    expect(await cached.get(nullKey)).toEqual({ found: true, value: null });
-    expect(await cached.get(nullKey)).toEqual({ found: true, value: null });
+    expect(await cached.get(nullKey)).toMatchObject({ found: true, value: null });
+    expect(await cached.get(nullKey)).toMatchObject({ found: true, value: null });
     expect(table.getCount).toBe(4);
   });
 
@@ -214,19 +238,25 @@ describe("KeystoneReadCache", () => {
     await table.put(key, { status: "pending", step: 1 });
 
     // Uncacheable state passes through every time.
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "pending", step: 1 } });
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "pending", step: 1 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "pending", step: 1 },
+    });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "pending", step: 1 },
+    });
     expect(table.getCount).toBe(2);
     expect(l1.size).toBe(0);
     expect(l2.size).toBe(0);
 
     // Transition to ready on origin -> first get caches, second get serves from L1.
     await table.put(key, { status: "ready", url: "r2://bucket/a-1" });
-    expect(await cached.get(key)).toEqual({
+    expect(await cached.get(key)).toMatchObject({
       found: true,
       value: { status: "ready", url: "r2://bucket/a-1" },
     });
-    expect(await cached.get(key)).toEqual({
+    expect(await cached.get(key)).toMatchObject({
       found: true,
       value: { status: "ready", url: "r2://bucket/a-1" },
     });
@@ -250,7 +280,7 @@ describe("KeystoneReadCache", () => {
 
     const key: TupleKey = ["user", 42n];
     await cached.put(key, { name: "Ada" });
-    expect(await cached.get(key)).toEqual({ found: true, value: { name: "Ada" } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { name: "Ada" } });
     expect(l1.size).toBe(1);
     expect(l2.size).toBe(1);
 
@@ -265,22 +295,22 @@ describe("KeystoneReadCache", () => {
     expect(swapped.swapped).toBe(true);
     expect(l1.size).toBe(0);
     expect(l2.size).toBe(0);
-    expect(await cached.get(key)).toEqual({ found: true, value: { name: "Ada Lovelace" } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { name: "Ada Lovelace" } });
     expect(l1.size).toBe(1);
     expect(l2.size).toBe(1);
 
     // rm evicts local L1 + L2 so next read sees absence immediately (RYD).
     const removed = await cached.rm(key);
-    expect(removed).toEqual({ deleted: true, previous: { name: "Ada Lovelace" } });
+    expect(removed).toMatchObject({ deleted: true, previous: { name: "Ada Lovelace" } });
     expect(l1.size).toBe(0);
     expect(l2.size).toBe(0);
     expect(await cached.get(key)).toEqual({ found: false, value: undefined });
 
     // Even if another colo deleted the key while local cache was warm, local rm still evicts.
     await table.put(key, { name: "Stale" });
-    expect(await cached.get(key)).toEqual({ found: true, value: { name: "Stale" } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { name: "Stale" } });
     await table.rm(key);
-    expect(await cached.rm(key)).toEqual({ deleted: false, previous: undefined });
+    expect(await cached.rm(key)).toMatchObject({ deleted: false, previous: undefined });
     expect(l1.size).toBe(0);
     expect(l2.size).toBe(0);
     expect(await cached.get(key)).toEqual({ found: false, value: undefined });
@@ -306,7 +336,7 @@ describe("KeystoneReadCache", () => {
 
     // Fill L1 to capacity (k1, k2).
     const r1 = await cached.get(k1);
-    expect(r1).toEqual({ found: true, value: { tag: "one" } });
+    expect(r1).toMatchObject({ found: true, value: { tag: "one" } });
     await cached.get(k2);
     expect(l1.size).toBe(2);
     expect(table.getCount).toBe(2);
@@ -317,7 +347,7 @@ describe("KeystoneReadCache", () => {
     }
 
     // Touch k1 again so k1 becomes MRU and k2 becomes LRU.
-    expect(await cached.get(k1)).toEqual({ found: true, value: { tag: "one" } });
+    expect(await cached.get(k1)).toMatchObject({ found: true, value: { tag: "one" } });
     expect(table.getCount).toBe(2);
 
     // Fetching k3 evicts LRU key k2 while preserving k1 and k3.
@@ -353,34 +383,46 @@ describe("KeystoneReadCache", () => {
     await table.put(key, { status: "ready", version: 1 });
 
     // Cold miss populates cache at t=1000.
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "ready", version: 1 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "ready", version: 1 },
+    });
     expect(table.getCount).toBe(1);
     expect(pendingBg.length).toBe(0);
 
     // Before staleAfterMs (t=2500, age=1500 < 2000): fresh hit, no SWR scheduled.
     nowMs = 2_500;
     await table.put(key, { status: "ready", version: 2 });
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "ready", version: 1 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "ready", version: 1 },
+    });
     expect(pendingBg.length).toBe(0);
 
     // Past staleAfterMs (t=3100, age=2100 >= 2000, < 5000): serves v1 and schedules ONE SWR refresh.
     nowMs = 3_100;
     const [hitA, hitB] = await Promise.all([cached.get(key), cached.get(key)]);
-    expect(hitA).toEqual({ found: true, value: { status: "ready", version: 1 } });
-    expect(hitB).toEqual({ found: true, value: { status: "ready", version: 1 } });
+    expect(hitA).toMatchObject({ found: true, value: { status: "ready", version: 1 } });
+    expect(hitB).toMatchObject({ found: true, value: { status: "ready", version: 1 } });
     expect(pendingBg.length).toBe(1);
 
     await Promise.all(pendingBg.splice(0));
     expect(table.getCount).toBe(2);
 
     // Subsequent read serves refreshed v2 from cache without another origin call.
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "ready", version: 2 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "ready", version: 2 },
+    });
     expect(table.getCount).toBe(2);
 
     // Remote delete + SWR refresh evicts cache so subsequent reads see absence.
     nowMs = 5_200;
     await table.rm(key);
-    expect(await cached.get(key)).toEqual({ found: true, value: { status: "ready", version: 2 } });
+    expect(await cached.get(key)).toMatchObject({
+      found: true,
+      value: { status: "ready", version: 2 },
+    });
     expect(pendingBg.length).toBe(1);
     await Promise.all(pendingBg.splice(0));
 
@@ -404,7 +446,7 @@ describe("KeystoneReadCache", () => {
 
     const key: TupleKey = ["k", "race"];
     await table.put(key, { rev: 1 });
-    expect(await cached.get(key)).toEqual({ found: true, value: { rev: 1 } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { rev: 1 } });
 
     // Hold the background SWR origin read open while a local rm executes.
     let releaseGet: (() => void) | undefined;
@@ -421,7 +463,7 @@ describe("KeystoneReadCache", () => {
     };
 
     nowMs = 2_500;
-    expect(await cached.get(key)).toEqual({ found: true, value: { rev: 1 } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { rev: 1 } });
     await swrStartedPromise;
 
     // While SWR is in flight, local rm deletes the key.
@@ -456,7 +498,7 @@ describe("KeystoneReadCache", () => {
     const key: TupleKey = ["org", "repo"];
     await table.put(key, { id: 7 });
 
-    expect(await cached.get(key)).toEqual({ found: true, value: { id: 7 } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { id: 7 } });
     expect(table.getCount).toBe(1);
 
     const cacheKey = `repos/${OrderedTerm.encode(key).toHex()}`;
@@ -466,13 +508,13 @@ describe("KeystoneReadCache", () => {
 
     // At +249ms still a hit on L2.
     nowMs = 10_249;
-    expect(await cached.get(key)).toEqual({ found: true, value: { id: 7 } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { id: 7 } });
     expect(table.getCount).toBe(1);
 
     // At +250ms exact ms expiry triggers even though HTTP max-age rounded up to 1s.
     nowMs = 10_250;
     await table.put(key, { id: 8 });
-    expect(await cached.get(key)).toEqual({ found: true, value: { id: 8 } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { id: 8 } });
     expect(table.getCount).toBe(2);
 
     // Corrupt body in L2 is safely evicted and falls through to origin.
@@ -480,7 +522,7 @@ describe("KeystoneReadCache", () => {
       body: new TextEncoder().encode("{not-valid-json"),
       cacheControl: "public, max-age=60",
     });
-    expect(await cached.get(key)).toEqual({ found: true, value: { id: 8 } });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { id: 8 } });
     expect(table.getCount).toBe(3);
   });
 
@@ -669,7 +711,7 @@ describe("KeystoneReadCache", () => {
               if (currentShardValue === undefined) {
                 expect(res).toEqual({ found: false, value: undefined });
               } else {
-                expect(res).toEqual({ found: true, value: currentShardValue });
+                expect(res).toMatchObject({ found: true, value: currentShardValue });
               }
             }
 

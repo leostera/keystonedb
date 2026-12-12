@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  ColocationDepth,
   Jurisdiction,
   LamportVersion,
   OutboxSeq,
@@ -35,6 +36,17 @@ describe("Branded domain types", () => {
       expect(() => StatsEpoch.parse(bad)).toThrow(RangeError);
       expect(() => StatsSeq.parse(bad)).toThrow(RangeError);
     }
+  });
+
+  test("ColocationDepth parses integers 1..64 and rejects invalid values", () => {
+    expect(ColocationDepth.parse(1)).toBe(ColocationDepth.parse(1));
+    expect(ColocationDepth.parse(2)).toBe(ColocationDepth.parse(2));
+    expect(ColocationDepth.parseNullable(null)).toBeNull();
+    expect(ColocationDepth.parseNullable(undefined)).toBeNull();
+    expect(() => ColocationDepth.parse(0)).toThrow(RangeError);
+    expect(() => ColocationDepth.parse(-1)).toThrow(RangeError);
+    expect(() => ColocationDepth.parse(1.5)).toThrow(RangeError);
+    expect(() => ColocationDepth.parse(65)).toThrow(RangeError);
   });
 
   test("Jurisdiction parses supported DO jurisdictions and rejects unknown values", () => {

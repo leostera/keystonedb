@@ -168,6 +168,7 @@ function createSingleShardTable(name: string): {
         ok: true,
         found: true,
         value: res.value.toBytes(),
+        version: res.version,
         ...(res.expiresAtMs !== undefined ? { expiresAtMs: res.expiresAtMs } : {}),
       };
     },
@@ -439,6 +440,7 @@ describe("KEYSTONE Round 5 bughunt repros", () => {
         return {
           found: true,
           value: row.value,
+          version: LamportVersion.parse(1),
           ...(row.expiresAtMs !== undefined ? { expiresAtMs: row.expiresAtMs } : {}),
         };
       },
@@ -462,13 +464,23 @@ describe("KEYSTONE Round 5 bughunt repros", () => {
 
     // At t=10_000: miss -> caches for only 500ms (expires at 10_500), NOT 40_000!
     const r1 = await cache.get(["short"]);
-    expect(r1).toEqual({ found: true, value: { ok: 1 }, expiresAtMs: 10_500 });
+    expect(r1).toEqual({
+      found: true,
+      value: { ok: 1 },
+      version: LamportVersion.parse(1),
+      expiresAtMs: 10_500,
+    });
     expect(originGets).toBe(1);
 
     // At t=10_400: L1 hit preserves expiresAtMs!
     nowMs = 10_400;
     const r2 = await cache.get(["short"]);
-    expect(r2).toEqual({ found: true, value: { ok: 1 }, expiresAtMs: 10_500 });
+    expect(r2).toEqual({
+      found: true,
+      value: { ok: 1 },
+      version: LamportVersion.parse(1),
+      expiresAtMs: 10_500,
+    });
     expect(originGets).toBe(1);
 
     // At t=10_500: key TTL expired -> L1 MUST NOT serve stale value past key's expiresAtMs!

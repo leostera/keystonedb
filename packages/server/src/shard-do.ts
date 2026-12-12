@@ -2,11 +2,14 @@
 // Uses Durability for alarm-backed splits, at-least-once router notices, and load telemetry.
 
 import {
+  ColocationDepth,
   Cursor,
   DEFAULT_SHARD_CONFIG,
   KEYSTONE_TRACE,
   EncodedValue,
   fromWireSplitCopyPayload,
+  fromWireTxCheck,
+  fromWireTxOp,
   Jurisdiction,
   LamportVersion,
   OrderedTerm,
@@ -25,6 +28,7 @@ import {
   toWireShardStatsReport,
   toWireSplitCopyPayload,
   toWireSplitNotice,
+  toWireTxResult,
   type KeystoneShardConfig,
   type KeystoneSqlStorage,
   type OverloadReason,
@@ -45,6 +49,9 @@ import {
   type WireShardStatsReport,
   type WireSplitCopyPayload,
   type WireSplitNotice,
+  type WireTxCheck,
+  type WireTxOp,
+  type WireTxResult,
 } from "@keystonedb/shared";
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -451,11 +458,18 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       .equals(this.ctx.id);
   }
 
-  private ensureRootIfUnused(table?: string, jurisdiction?: string | null): TableName {
+  private ensureRootIfUnused(
+    table?: string,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): TableName {
     const resolved = this.resolveTableName(table);
     const resolvedJurisdiction = this.resolveJurisdiction(jurisdiction);
+    const parsedDepth = ColocationDepth.parseNullable(colocationDepth);
     if (this.core.meta().status === "unused" && this.isRootShard(resolved, resolvedJurisdiction)) {
-      this.core.initRoot(resolved, resolvedJurisdiction);
+      this.core.initRoot(resolved, resolvedJurisdiction, parsedDepth);
+    } else if (parsedDepth !== null) {
+      this.core.setColocationDepth(parsedDepth);
     }
     return resolved;
   }
@@ -519,8 +533,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
   }
 
-  initRoot(table: string, jurisdiction?: string | null): void {
-    this.core.initRoot(TableName.parse(table), Jurisdiction.parseNullable(jurisdiction));
+  initRoot(table: string, jurisdiction?: string | null, colocationDepth?: number | null): void {
+    this.core.initRoot(
+      TableName.parse(table),
+      Jurisdiction.parseNullable(jurisdiction),
+      ColocationDepth.parseNullable(colocationDepth),
+    );
   }
 
   meta(): WireShardMeta {
@@ -582,6 +600,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     recordOutbox?: boolean,
     jurisdiction?: string | null,
     expiresAtMs?: number | null,
+    expectedVersion?: number,
+    colocationDepth?: number | null,
   ): Promise<WirePutResult> {
     const finish = this.routing.begin("inbound");
     const nowMs = Date.now();
@@ -597,7 +617,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return overloadedResponse("QUEUE_LATENESS");
       }
 
-      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
 
       const parsedExpected =
         expected === undefined
@@ -605,6 +625,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           : expected === null
             ? null
             : EncodedValue.parse(expected);
+      const parsedExpectedVersion =
+        expectedVersion !== undefined ? LamportVersion.parse(expectedVersion) : undefined;
       const encodedValue = EncodedValue.parse(value);
       const normalizedExpiresAt =
         expiresAtMs !== undefined && expiresAtMs !== null ? expiresAtMs : null;
@@ -618,6 +640,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         nowMs,
         expiresAtMs: normalizedExpiresAt,
         retryAfterMs: retryAfterDelayMs(),
+        ...(parsedExpectedVersion !== undefined ? { expectedVersion: parsedExpectedVersion } : {}),
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
       });
 
@@ -642,7 +665,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         if (normalizedExpiresAt !== null) {
           await this.ensureTtlReapScheduled(normalizedExpiresAt);
         }
-        if (result.version !== undefined) {
+        if (this.core.outboxEnabled()) {
           this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
         await this.maybeScheduleSizeSplit(resolvedTable);
@@ -662,6 +685,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     table?: string,
     issuedAt?: number,
     jurisdiction?: string | null,
+    colocationDepth?: number | null,
   ): Promise<readonly WirePutResult[]> {
     if (entries.length === 0) return [];
     const finish = this.routing.begin("inbound");
@@ -674,6 +698,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           ? {
               expected: entry.expected === null ? null : EncodedValue.parse(entry.expected),
             }
+          : {}),
+        ...(entry.expectedVersion !== undefined
+          ? { expectedVersion: LamportVersion.parse(entry.expectedVersion) }
           : {}),
         ...(entry.recordOutbox !== undefined ? { recordOutbox: entry.recordOutbox } : {}),
         ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
@@ -705,7 +732,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return preMoved.map((m) => (m !== null ? toWirePutResult(m) : overloaded));
       }
 
-      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const hasWatchers = this.watchHub.activeCount() > 0;
       const recordWatchLog = this.isWatchLogActive(nowMs);
       const results = this.core.batchPut(parsedItems, {
@@ -727,7 +754,6 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
       let minTtlDeadline: number | null = null;
       let anySwapped = false;
-      let anyOutbox = false;
       let anyOutboxBackpressure = false;
       let anySizeOverload = false;
 
@@ -746,9 +772,6 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         }
         if (!res.swapped) continue;
         anySwapped = true;
-        if (res.version !== undefined) {
-          anyOutbox = true;
-        }
         if (res.expiresAtMs !== undefined) {
           minTtlDeadline =
             minTtlDeadline === null ? res.expiresAtMs : Math.min(minTtlDeadline, res.expiresAtMs);
@@ -760,7 +783,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
       if (anyOutboxBackpressure) {
         this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
-      } else if (anyOutbox) {
+      } else if (anySwapped && this.core.outboxEnabled()) {
         this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
       }
       if (anySizeOverload || anySwapped) {
@@ -776,6 +799,85 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
   }
 
+  // O(1) single-shard atomic multi-key CAS transaction within one colocation group.
+  async tx(
+    group: Uint8Array,
+    checks: readonly WireTxCheck[],
+    ops: readonly WireTxOp[],
+    table?: string,
+    issuedAt?: number,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): Promise<WireTxResult> {
+    const finish = this.routing.begin("inbound");
+    const nowMs = Date.now();
+    try {
+      const parsedGroup = OrderedTerm.parse(group);
+      const moved = this.core.movedFor(parsedGroup);
+      if (moved !== null) {
+        return toWireTxResult(moved);
+      }
+      this.load.record(nowMs, parsedGroup);
+      if (this.isLate(issuedAt, nowMs)) {
+        await this.maybeScheduleRpsSplit(nowMs, table);
+        return overloadedResponse("QUEUE_LATENESS");
+      }
+
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
+      const parsedChecks = checks.map(fromWireTxCheck);
+      const parsedOps = ops.map(fromWireTxOp);
+      const hasWatchers = this.watchHub.activeCount() > 0;
+      const recordWatchLog = this.isWatchLogActive(nowMs);
+
+      const result = this.core.tx(parsedGroup, parsedChecks, parsedOps, {
+        maxBytes: this.config.maxBytes,
+        currentBytes: this.effectiveBytes(),
+        maxOutboxRows: this.config.maxOutboxRows,
+        watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog,
+        nowMs,
+        retryAfterMs: retryAfterDelayMs(),
+        ...(hasWatchers
+          ? {
+              onCommittedEvent: (event) => {
+                this.watchHub.broadcastEvent(event);
+              },
+            }
+          : {}),
+      });
+
+      if (!result.ok && result.code === "OVERLOADED") {
+        if (result.reason === "OUTBOX_BACKPRESSURE") {
+          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+        } else {
+          await this.maybeScheduleSizeSplit(resolvedTable);
+        }
+        return toWireTxResult(result);
+      }
+      if (result.ok && result.committed && parsedOps.length > 0) {
+        let minTtlDeadline: number | null = null;
+        for (const op of parsedOps) {
+          if (op.op === "put" && op.expiresAtMs !== undefined && op.expiresAtMs !== null) {
+            minTtlDeadline =
+              minTtlDeadline === null ? op.expiresAtMs : Math.min(minTtlDeadline, op.expiresAtMs);
+          }
+        }
+        if (minTtlDeadline !== null) {
+          await this.ensureTtlReapScheduled(minTtlDeadline);
+        }
+        if (this.core.outboxEnabled()) {
+          this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+        }
+        await this.maybeScheduleSizeSplit(resolvedTable);
+        this.maybeScheduleStatsReport(nowMs, resolvedTable);
+      }
+      await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
+      return toWireTxResult(result);
+    } finally {
+      finish();
+    }
+  }
+
   async rm(
     key: Uint8Array,
     table?: string,
@@ -783,6 +885,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     expected?: Uint8Array,
     recordOutbox?: boolean,
     jurisdiction?: string | null,
+    expectedVersion?: number,
+    colocationDepth?: number | null,
   ): Promise<WireRmResult> {
     const finish = this.routing.begin("inbound");
     const nowMs = Date.now();
@@ -798,8 +902,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return overloadedResponse("QUEUE_LATENESS");
       }
 
-      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const parsedExpected = expected !== undefined ? EncodedValue.parse(expected) : undefined;
+      const parsedExpectedVersion =
+        expectedVersion !== undefined ? LamportVersion.parse(expectedVersion) : undefined;
       const recordWatchLog = this.isWatchLogActive(nowMs);
       const result = this.core.rm(term, parsedExpected, {
         maxOutboxRows: this.config.maxOutboxRows,
@@ -807,6 +913,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         recordWatchLog,
         nowMs,
         retryAfterMs: retryAfterDelayMs(),
+        ...(parsedExpectedVersion !== undefined ? { expectedVersion: parsedExpectedVersion } : {}),
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
       });
       if (!result.ok && result.code === "OVERLOADED" && result.reason === "OUTBOX_BACKPRESSURE") {
@@ -823,7 +930,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             expiresAtMs: null,
           });
         }
-        if (result.version !== undefined) {
+        if (this.core.outboxEnabled()) {
           this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
@@ -930,6 +1037,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     issuedAt?: number,
     table?: string,
     jurisdiction?: string | null,
+    colocationDepth?: number | null,
   ): Promise<WireGetResult> {
     const finish = this.routing.begin("inbound");
     const nowMs = Date.now();
@@ -945,7 +1053,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return overloadedResponse("QUEUE_LATENESS");
       }
 
-      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const result = this.core.get(term, nowMs);
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWireGetResult(result);
@@ -963,6 +1071,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     traceScanId?: number,
     direction: ScanDirection = "asc",
     jurisdiction?: string | null,
+    colocationDepth?: number | null,
   ): Promise<WireScanPageResult> {
     const finish = this.routing.begin("inbound");
     const nowMs = Date.now();
@@ -990,7 +1099,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return overloadedResponse("QUEUE_LATENESS");
       }
 
-      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const result = this.core.scanPage(
         parsedCursor,
         parsedEndBound,
@@ -1013,6 +1122,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     table?: string,
     traceCountId?: number,
     jurisdiction?: string | null,
+    colocationDepth?: number | null,
   ): Promise<WireCountRangeResult> {
     const finish = this.routing.begin("inbound");
     const nowMs = Date.now();
@@ -1036,7 +1146,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return overloadedResponse("QUEUE_LATENESS");
       }
 
-      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const result = this.core.countRange(
         parsedCursor,
         endBound !== null ? Cursor.fromBytes(endBound) : null,
@@ -1234,6 +1344,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
     const table = url.searchParams.get("table") ?? undefined;
     const jurisdiction = url.searchParams.get("jurisdiction") ?? undefined;
+    const colocationDepthParam = url.searchParams.get("colocationDepth");
+    let parsedColocationDepth: number | null = null;
+    if (colocationDepthParam !== null && colocationDepthParam.length > 0) {
+      if (!/^\d+$/.test(colocationDepthParam)) {
+        return new Response("Invalid colocationDepth", { status: 400 });
+      }
+      parsedColocationDepth = ColocationDepth.parse(Number.parseInt(colocationDepthParam, 10));
+    }
     const prefixHex = url.searchParams.get("prefixHex") ?? "";
     const endHexParam = url.searchParams.get("endHex");
     const endHex = endHexParam !== null && endHexParam.length > 0 ? endHexParam : null;
@@ -1264,7 +1382,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       return new Response("Invalid watch hex bounds", { status: 400 });
     }
 
-    this.ensureRootIfUnused(table, jurisdiction);
+    this.ensureRootIfUnused(table, jurisdiction, parsedColocationDepth);
     if (this.core.isUnsettledSnapshot() || this.core.meta().status === "unused") {
       return new Response("Shard not ready", { status: 503 });
     }
@@ -1442,17 +1560,19 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         rightShardId: current.rightShardId,
         entries: rightEntries,
         jurisdiction,
+        colocationDepth: this.core.colocationDepth(),
         versionClock: this.core.versionClock(),
         outboxEnabled: this.core.outboxEnabled(),
         outbox: rightOutbox,
       };
     } else if (current.status === "active") {
       rightShardId = ShardId.fromDoId(shardNs.newUniqueId());
+      const colocationDepth = this.core.colocationDepth();
       const chosenMid =
         explicitMid !== undefined
           ? OrderedTerm.parse(explicitMid)
           : trigger === "rps"
-            ? (this.load.pickHotKeySplitPoint(current.lo, current.hi) ?? undefined)
+            ? (this.load.pickHotKeySplitPoint(current.lo, current.hi, colocationDepth) ?? undefined)
             : undefined;
       payload = this.core.beginSplit(rightShardId, chosenMid);
       if (payload === null) return { notice: null, copyFailed: false };

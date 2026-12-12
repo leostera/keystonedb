@@ -75,7 +75,9 @@ describe("KEYSTONE Round 3 bughunt repros (SRS opts + batchPut + TTL split)", ()
       },
     );
 
-    expect(results.every((r) => r.ok && r.swapped && r.version === undefined)).toBe(true);
+    expect(results.every((r, i) => r.ok && r.swapped && r.version === emitted[i]?.version)).toBe(
+      true,
+    );
     expect(emitted.map((e) => e.version)).toEqual([
       LamportVersion.parse(1),
       LamportVersion.parse(2),

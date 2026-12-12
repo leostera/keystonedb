@@ -1,7 +1,11 @@
 // KEYSTONE Worker client with automatic MOVED healing, overload/split backoff, and keyset scans.
 
 import {
+  ColocationDepth,
   Cursor,
+  DEFAULT_MAX_TX_CHECKS,
+  DEFAULT_MAX_TX_OPS,
+  KeystoneColocationError,
   KeystoneInvalidScanLimitError,
   KeystoneMaxHopsExceededError,
   KeystoneOverloadedError,
@@ -14,10 +18,11 @@ import {
   fromWireRmResult,
   fromWireRouteEntry,
   fromWireScanPageResult,
+  fromWireTxResult,
+  LamportVersion,
   OrderedTerm,
   ScanCursor,
   type JsonValue,
-  type LamportVersion,
   type OverloadReason,
   type ScanDirection,
   type ShardId,
@@ -29,6 +34,9 @@ import {
   type WireRmResult,
   type WireRouteEntry,
   type WireScanPageResult,
+  type WireTxCheck,
+  type WireTxOp,
+  type WireTxResult,
 } from "@keystonedb/shared";
 import { createBackoffDelay, DEFAULT_BACKOFF_CONFIG, type BackoffConfig } from "./backoff-delay.js";
 import { IsolateRouteCache } from "./route-cache.js";
@@ -59,17 +67,25 @@ export interface KeystoneShardClientStub {
     issuedAt?: number,
     recordOutbox?: boolean,
     expiresAtMs?: number | null,
+    expectedVersion?: number,
   ): Promise<WirePutResult>;
   batchPut?(
     entries: readonly WireBatchPutEntry[],
     issuedAt?: number,
   ): Promise<readonly WirePutResult[]>;
+  tx?(
+    group: Uint8Array,
+    checks: readonly WireTxCheck[],
+    ops: readonly WireTxOp[],
+    issuedAt?: number,
+  ): Promise<WireTxResult>;
   get(key: Uint8Array, issuedAt?: number): Promise<WireGetResult>;
   rm(
     key: Uint8Array,
     expected?: Uint8Array,
     issuedAt?: number,
     recordOutbox?: boolean,
+    expectedVersion?: number,
   ): Promise<WireRmResult>;
   scanPage(
     cursor: Uint8Array,
@@ -92,13 +108,20 @@ export interface KeystoneRouterClientStub {
   snapshot(): Promise<readonly WireRouteEntry[]>;
 }
 
-export type PutCondition = { readonly ifAbsent: true } | { readonly expected: JsonValue };
+export type PutCondition =
+  | { readonly ifAbsent: true }
+  | { readonly expected: JsonValue }
+  | { readonly expectedVersion: LamportVersion | number };
 
-export type RmCondition = { readonly ifExists: true } | { readonly expected: JsonValue };
+export type RmCondition =
+  | { readonly ifExists: true }
+  | { readonly expected: JsonValue }
+  | { readonly expectedVersion: LamportVersion | number };
 
 export interface PutOptions {
   readonly ifAbsent?: true;
   readonly expected?: JsonValue;
+  readonly expectedVersion?: LamportVersion | number;
   readonly ttlMs?: number;
   readonly expiresAtMs?: number;
   readonly recordOutbox?: boolean;
@@ -113,8 +136,59 @@ export interface BatchPutItem {
 export interface RmOptions {
   readonly ifExists?: true;
   readonly expected?: JsonValue;
+  readonly expectedVersion?: LamportVersion | number;
   readonly recordOutbox?: boolean;
 }
+
+export type TxCheck =
+  | { readonly key: TupleKey | OrderedTerm; readonly ifAbsent: true }
+  | { readonly key: TupleKey | OrderedTerm; readonly ifExists: true }
+  | { readonly key: TupleKey | OrderedTerm; readonly expected: JsonValue }
+  | {
+      readonly key: TupleKey | OrderedTerm;
+      readonly expectedVersion: LamportVersion | number;
+    };
+
+export type TxOp =
+  | {
+      readonly op: "put";
+      readonly key: TupleKey | OrderedTerm;
+      readonly value: JsonValue;
+      readonly ttlMs?: number;
+      readonly expiresAtMs?: number;
+      readonly recordOutbox?: boolean;
+    }
+  | {
+      readonly op: "rm";
+      readonly key: TupleKey | OrderedTerm;
+      readonly recordOutbox?: boolean;
+    };
+
+export interface TxRequest {
+  readonly group?: TupleKey | OrderedTerm;
+  readonly checks?: readonly TxCheck[];
+  readonly ops: readonly TxOp[];
+}
+
+export interface TxConflict {
+  readonly checkIndex: number;
+  readonly key: TupleKey;
+  readonly found: boolean;
+  readonly value?: JsonValue;
+  readonly version?: LamportVersion;
+  readonly expiresAtMs?: number;
+}
+
+export type TxResult =
+  | {
+      readonly committed: true;
+      readonly version: LamportVersion;
+      readonly versions: readonly LamportVersion[];
+    }
+  | {
+      readonly committed: false;
+      readonly conflict: TxConflict;
+    };
 
 export interface PutResult {
   readonly swapped: boolean;
@@ -127,12 +201,14 @@ export interface PutResult {
 export interface GetFoundResult {
   readonly found: true;
   readonly value: JsonValue;
+  readonly version: LamportVersion;
   readonly expiresAtMs?: number;
 }
 
 export interface GetMissingResult {
   readonly found: false;
   readonly value: undefined;
+  readonly version?: undefined;
 }
 
 export type GetResult = GetFoundResult | GetMissingResult;
@@ -188,6 +264,7 @@ export interface KeystoneClientOptions {
   readonly getShard: (shardId: ShardId) => KeystoneShardClientStub;
   readonly router?: KeystoneRouterClientStub;
   readonly cache?: IsolateRouteCache;
+  readonly colocationDepth?: ColocationDepth | number;
   readonly defaultScanLimit?: number;
   readonly maxHops?: number;
   readonly maxRetries?: number;
@@ -198,6 +275,7 @@ export interface KeystoneClientOptions {
 
 export class KeystoneClient {
   readonly cache: IsolateRouteCache;
+  readonly colocationDepth: ColocationDepth | null;
   private readonly getShard: (shardId: ShardId) => KeystoneShardClientStub;
   private readonly router: KeystoneRouterClientStub | undefined;
   private readonly defaultScanLimit: number;
@@ -208,6 +286,7 @@ export class KeystoneClient {
 
   constructor(options: KeystoneClientOptions) {
     this.cache = options.cache ?? new IsolateRouteCache(options.rootShardId);
+    this.colocationDepth = ColocationDepth.parseNullable(options.colocationDepth);
     this.getShard = options.getShard;
     this.router = options.router;
     this.defaultScanLimit = options.defaultScanLimit ?? DEFAULT_CLIENT_CONFIG.defaultScanLimit;
@@ -294,6 +373,13 @@ export class KeystoneClient {
     if (options?.ifAbsent === true && options.expected !== undefined) {
       throw new RangeError("put() options cannot specify both ifAbsent and expected");
     }
+    if (options?.ifAbsent === true && options.expectedVersion !== undefined) {
+      throw new RangeError("put() options cannot specify both ifAbsent and expectedVersion");
+    }
+    const parsedExpectedVersion =
+      options?.expectedVersion !== undefined
+        ? LamportVersion.parse(options.expectedVersion)
+        : undefined;
     if (options?.ttlMs !== undefined && options.expiresAtMs !== undefined) {
       throw new RangeError("put() options cannot specify both ttlMs and expiresAtMs");
     }
@@ -314,6 +400,11 @@ export class KeystoneClient {
 
     await this.warmFromRouter();
     const term = OrderedTerm.from(key);
+    if (this.colocationDepth !== null && term.prefixOfDepth(this.colocationDepth) === null) {
+      throw new KeystoneColocationError(
+        `put() key must have at least ${this.colocationDepth} tuple elements (colocationDepth=${this.colocationDepth})`,
+      );
+    }
     const encodedValue = EncodedValue.encode(value);
     const expectedBytes =
       options?.ifAbsent === true
@@ -340,6 +431,7 @@ export class KeystoneClient {
           Date.now(),
           options?.recordOutbox,
           resolvedExpiresAtMs,
+          parsedExpectedVersion,
         );
       } catch (err) {
         if (!turnedAwayByRuntime(err)) throw err;
@@ -406,6 +498,13 @@ export class KeystoneClient {
       if (opts?.ifAbsent === true && opts.expected !== undefined) {
         throw new RangeError("batchPut() options cannot specify both ifAbsent and expected");
       }
+      if (opts?.ifAbsent === true && opts.expectedVersion !== undefined) {
+        throw new RangeError("batchPut() options cannot specify both ifAbsent and expectedVersion");
+      }
+      const parsedExpectedVersion =
+        opts?.expectedVersion !== undefined
+          ? LamportVersion.parse(opts.expectedVersion)
+          : undefined;
       if (opts?.ttlMs !== undefined && opts.expiresAtMs !== undefined) {
         throw new RangeError("batchPut() options cannot specify both ttlMs and expiresAtMs");
       }
@@ -426,6 +525,11 @@ export class KeystoneClient {
         resolvedExpiresAtMs = Math.floor(opts.expiresAtMs);
       }
       const term = OrderedTerm.from(item.key);
+      if (this.colocationDepth !== null && term.prefixOfDepth(this.colocationDepth) === null) {
+        throw new KeystoneColocationError(
+          `batchPut() key must have at least ${this.colocationDepth} tuple elements (colocationDepth=${this.colocationDepth})`,
+        );
+      }
       const expectedBytes =
         opts?.ifAbsent === true
           ? null
@@ -438,6 +542,9 @@ export class KeystoneClient {
           : {
               ...(opts.ifAbsent === true ? { ifAbsent: true as const } : {}),
               ...(opts.expected !== undefined ? { expected: opts.expected } : {}),
+              ...(parsedExpectedVersion !== undefined
+                ? { expectedVersion: parsedExpectedVersion }
+                : {}),
               ...(opts.recordOutbox !== undefined ? { recordOutbox: opts.recordOutbox } : {}),
               ...(resolvedExpiresAtMs !== null ? { expiresAtMs: resolvedExpiresAtMs } : {}),
             };
@@ -449,6 +556,9 @@ export class KeystoneClient {
           key: term.toBytes(),
           value: EncodedValue.encode(item.value).toBytes(),
           ...(expectedBytes !== undefined ? { expected: expectedBytes } : {}),
+          ...(parsedExpectedVersion !== undefined
+            ? { expectedVersion: parsedExpectedVersion }
+            : {}),
           ...(opts?.recordOutbox !== undefined ? { recordOutbox: opts.recordOutbox } : {}),
           ...(resolvedExpiresAtMs !== null ? { expiresAtMs: resolvedExpiresAtMs } : {}),
         } satisfies WireBatchPutEntry,
@@ -597,6 +707,7 @@ export class KeystoneClient {
           return {
             found: true,
             value: result.value.decode(),
+            version: result.version,
             ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
           };
         }
@@ -627,12 +738,233 @@ export class KeystoneClient {
     throw new KeystoneMaxHopsExceededError("get", this.maxHops);
   }
 
+  async tx(request: TxRequest): Promise<TxResult> {
+    const depth = this.colocationDepth;
+    if (depth === null) {
+      throw new KeystoneColocationError(
+        "tx() requires a client/table opened with colocationDepth >= 1",
+      );
+    }
+    const checks = request.checks ?? [];
+    const ops = request.ops;
+    if (checks.length > DEFAULT_MAX_TX_CHECKS) {
+      throw new KeystoneColocationError(
+        `tx() exceeded max checks (${checks.length} > ${DEFAULT_MAX_TX_CHECKS})`,
+      );
+    }
+    if (ops.length > DEFAULT_MAX_TX_OPS) {
+      throw new KeystoneColocationError(
+        `tx() exceeded max ops (${ops.length} > ${DEFAULT_MAX_TX_OPS})`,
+      );
+    }
+
+    let groupTerm: OrderedTerm | null =
+      request.group !== undefined ? OrderedTerm.from(request.group) : null;
+    if (groupTerm !== null) {
+      const canonical = groupTerm.prefixOfDepth(depth);
+      if (canonical === null || !canonical.equals(groupTerm)) {
+        throw new KeystoneColocationError(
+          `tx() group must have exact tuple length ${depth} (colocationDepth=${depth})`,
+        );
+      }
+    }
+
+    const wireChecks: WireTxCheck[] = [];
+    for (const check of checks) {
+      const term = OrderedTerm.from(check.key);
+      const keyGroup = term.prefixOfDepth(depth);
+      if (keyGroup === null) {
+        throw new KeystoneColocationError(
+          `tx() check key must have at least ${depth} tuple elements (colocationDepth=${depth})`,
+        );
+      }
+      if (groupTerm === null) {
+        groupTerm = keyGroup;
+      } else if (!keyGroup.equals(groupTerm)) {
+        throw new KeystoneColocationError(
+          `tx() check key does not belong to colocation group of depth ${depth}`,
+        );
+      }
+      if ("ifAbsent" in check && check.ifAbsent) {
+        wireChecks.push({ kind: "ifAbsent", key: term.toBytes() });
+      } else if ("ifExists" in check && check.ifExists) {
+        wireChecks.push({ kind: "ifExists", key: term.toBytes() });
+      } else if ("expected" in check) {
+        wireChecks.push({
+          kind: "expected",
+          key: term.toBytes(),
+          expected: EncodedValue.encode(check.expected).toBytes(),
+        });
+      } else if ("expectedVersion" in check) {
+        wireChecks.push({
+          kind: "expectedVersion",
+          key: term.toBytes(),
+          expectedVersion: LamportVersion.parse(check.expectedVersion),
+        });
+      } else {
+        throw new RangeError(
+          "tx() check must specify one of ifAbsent, ifExists, expected, or expectedVersion",
+        );
+      }
+    }
+
+    // Resolve all ttlMs -> expiresAtMs ONCE before retries so split/overload retries never extend leases.
+    const nowAtIssue = Date.now();
+    const wireOps: WireTxOp[] = [];
+    for (const op of ops) {
+      const term = OrderedTerm.from(op.key);
+      const keyGroup = term.prefixOfDepth(depth);
+      if (keyGroup === null) {
+        throw new KeystoneColocationError(
+          `tx() op key must have at least ${depth} tuple elements (colocationDepth=${depth})`,
+        );
+      }
+      if (groupTerm === null) {
+        groupTerm = keyGroup;
+      } else if (!keyGroup.equals(groupTerm)) {
+        throw new KeystoneColocationError(
+          `tx() op key does not belong to colocation group of depth ${depth}`,
+        );
+      }
+      if (op.op === "put") {
+        if (op.ttlMs !== undefined && op.expiresAtMs !== undefined) {
+          throw new RangeError("tx() put op cannot specify both ttlMs and expiresAtMs");
+        }
+        let resolvedExpiresAtMs: number | null = null;
+        if (op.ttlMs !== undefined) {
+          if (!Number.isFinite(op.ttlMs) || op.ttlMs <= 0) {
+            throw new RangeError(`tx() ttlMs must be a positive finite number, got ${op.ttlMs}`);
+          }
+          resolvedExpiresAtMs = Math.ceil(nowAtIssue + op.ttlMs);
+        } else if (op.expiresAtMs !== undefined) {
+          if (!Number.isFinite(op.expiresAtMs) || op.expiresAtMs <= 0) {
+            throw new RangeError(
+              `tx() expiresAtMs must be a positive finite timestamp, got ${op.expiresAtMs}`,
+            );
+          }
+          resolvedExpiresAtMs = Math.floor(op.expiresAtMs);
+        }
+        wireOps.push({
+          op: "put",
+          key: term.toBytes(),
+          value: EncodedValue.encode(op.value).toBytes(),
+          ...(resolvedExpiresAtMs !== null ? { expiresAtMs: resolvedExpiresAtMs } : {}),
+          ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+        });
+      } else {
+        wireOps.push({
+          op: "rm",
+          key: term.toBytes(),
+          ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+        });
+      }
+    }
+
+    if (groupTerm === null) {
+      throw new KeystoneColocationError(
+        "tx() requires either an explicit group or at least one check/op",
+      );
+    }
+
+    await this.warmFromRouter();
+    const groupBytes = groupTerm.toBytes();
+    let shardId = this.cache.lookup(groupTerm).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops) {
+      const stub = this.getShard(shardId);
+      if (typeof stub.tx !== "function") {
+        throw new KeystoneColocationError("Shard stub does not support colocated tx()");
+      }
+      let wireResult: WireTxResult;
+      try {
+        wireResult = await stub.tx(groupBytes, wireChecks, wireOps, Date.now());
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "tx",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(groupTerm).shardId;
+        continue;
+      }
+
+      const result = fromWireTxResult(wireResult);
+      if (result.ok) {
+        if (result.committed) {
+          return {
+            committed: true,
+            version: result.version,
+            versions: result.versions,
+          };
+        }
+        return {
+          committed: false,
+          conflict: {
+            checkIndex: result.conflict.checkIndex,
+            key: result.conflict.key.decode(),
+            found: result.conflict.found,
+            ...(result.conflict.found && result.conflict.value !== null
+              ? { value: result.conflict.value.decode() }
+              : {}),
+            ...(result.conflict.version !== undefined ? { version: result.conflict.version } : {}),
+            ...(result.conflict.expiresAtMs !== undefined
+              ? { expiresAtMs: result.conflict.expiresAtMs }
+              : {}),
+          },
+        };
+      }
+      if (result.code === "MOVED") {
+        hops += 1;
+        movedCount += 1;
+        const next = await this.nextShardAfterMoved(
+          groupTerm,
+          result.splitKey,
+          result.rightShardId,
+          movedCount,
+          refreshed,
+        );
+        shardId = next.shardId;
+        refreshed = next.refreshed;
+        continue;
+      }
+      retries += 1;
+      if (retries > this.maxRetries) {
+        if (result.code === "OVERLOADED") {
+          throw new KeystoneOverloadedError("tx", result.reason, result.retryAfterMs);
+        }
+        throw new KeystoneRetriesExceededError("tx", this.maxRetries);
+      }
+      await this.onRetryDelay(retries);
+      shardId = this.cache.lookup(groupTerm).shardId;
+    }
+
+    throw new KeystoneMaxHopsExceededError("tx", this.maxHops);
+  }
+
   async rm(key: TupleKey | OrderedTerm, options?: RmOptions): Promise<RmResult> {
     if (options?.ifExists === true && options.expected !== undefined) {
       throw new RangeError("rm() options cannot specify both ifExists and expected");
     }
+    const parsedExpectedVersion =
+      options?.expectedVersion !== undefined
+        ? LamportVersion.parse(options.expectedVersion)
+        : undefined;
     await this.warmFromRouter();
     const term = OrderedTerm.from(key);
+    if (this.colocationDepth !== null && term.prefixOfDepth(this.colocationDepth) === null) {
+      throw new KeystoneColocationError(
+        `rm() key must have at least ${this.colocationDepth} tuple elements (colocationDepth=${this.colocationDepth})`,
+      );
+    }
     const keyBytes = term.toBytes();
     const expectedBytes =
       options?.expected !== undefined ? EncodedValue.encode(options.expected).toBytes() : undefined;
@@ -650,6 +982,7 @@ export class KeystoneClient {
           expectedBytes,
           Date.now(),
           options?.recordOutbox,
+          parsedExpectedVersion,
         );
       } catch (err) {
         if (!turnedAwayByRuntime(err)) throw err;

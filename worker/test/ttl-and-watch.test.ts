@@ -32,7 +32,7 @@ test("workerd: Per-Key TTL expires lazily, supports lease CAS re-acquire, and re
     `/keystone/${table}/get`,
     { key: ["lease", "worker-1"] },
   );
-  expect(got).toEqual({ found: true, value: { holder: "a" }, expiresAtMs: futureExpiry });
+  expect(got).toMatchObject({ found: true, value: { holder: "a" }, expiresAtMs: futureExpiry });
 
   const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(table));
   await runInDurableObject(rootStub, async (instance, state) => {

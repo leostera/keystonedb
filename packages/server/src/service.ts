@@ -18,9 +18,12 @@ import {
   type RpcWatchEvent,
   type RpcWatchNextResult,
   type ShardWatchQuery,
+  type TxRequest,
+  type TxResult,
   type WatchOptions,
 } from "@keystonedb/client";
 import {
+  ColocationDepth,
   fromWireRouterTableStats,
   Jurisdiction,
   LamportVersion,
@@ -90,6 +93,7 @@ export type OpenTableClientOptions = Pick<
   "defaultScanLimit" | "maxHops" | "maxRetries" | "routerRefreshAfterMoves" | "backoff"
 > & {
   readonly jurisdiction?: Jurisdiction | JurisdictionValue;
+  readonly colocationDepth?: ColocationDepth | number;
 };
 
 export { DEFAULT_MAX_ISOLATE_TABLE_CACHES, TableRouteCacheRegistry };
@@ -162,6 +166,7 @@ export class KeystoneTable extends RpcTarget {
   private readonly routerNs: DurableObjectNamespace<KeystoneRouterDO> | undefined;
   private readonly table: TableName;
   private readonly jurisdiction: Jurisdiction | null;
+  private readonly colocationDepth: ColocationDepth | null;
 
   constructor(
     env: KeystoneServiceEnv,
@@ -172,6 +177,7 @@ export class KeystoneTable extends RpcTarget {
     const tableName = TableName.parse(table);
     const jurisdiction =
       options?.jurisdiction !== undefined ? Jurisdiction.parse(options.jurisdiction) : null;
+    const colocationDepth = ColocationDepth.parseNullable(options?.colocationDepth);
     const shardNs =
       jurisdiction !== null ? env.KEYSTONE_SHARD.jurisdiction(jurisdiction) : env.KEYSTONE_SHARD;
     const routerNs =
@@ -188,12 +194,13 @@ export class KeystoneTable extends RpcTarget {
 
     this.client = new KeystoneClient({
       ...options,
+      ...(colocationDepth !== null ? { colocationDepth } : {}),
       rootShardId,
       cache,
       getShard: (shardId) => {
         const stub = shardNs.get(shardNs.idFromString(shardId));
         return {
-          put: (key, value, expected, issuedAt, recordOutbox, expiresAtMs) =>
+          put: (key, value, expected, issuedAt, recordOutbox, expiresAtMs, expectedVersion) =>
             stub.put(
               key,
               value,
@@ -203,12 +210,25 @@ export class KeystoneTable extends RpcTarget {
               recordOutbox,
               jurisdiction,
               expiresAtMs,
+              expectedVersion,
+              colocationDepth,
             ),
           batchPut: (entries, issuedAt) =>
-            stub.batchPut(entries, tableName, issuedAt, jurisdiction),
-          get: (key, issuedAt) => stub.get(key, issuedAt, tableName, jurisdiction),
-          rm: (key, expected, issuedAt, recordOutbox) =>
-            stub.rm(key, tableName, issuedAt, expected, recordOutbox, jurisdiction),
+            stub.batchPut(entries, tableName, issuedAt, jurisdiction, colocationDepth),
+          tx: (group, checks, ops, issuedAt) =>
+            stub.tx(group, checks, ops, tableName, issuedAt, jurisdiction, colocationDepth),
+          get: (key, issuedAt) => stub.get(key, issuedAt, tableName, jurisdiction, colocationDepth),
+          rm: (key, expected, issuedAt, recordOutbox, expectedVersion) =>
+            stub.rm(
+              key,
+              tableName,
+              issuedAt,
+              expected,
+              recordOutbox,
+              jurisdiction,
+              expectedVersion,
+              colocationDepth,
+            ),
           scanPage: (cursor, endBound, limit, issuedAt, traceScanId, direction) =>
             stub.scanPage(
               cursor,
@@ -219,14 +239,26 @@ export class KeystoneTable extends RpcTarget {
               traceScanId,
               direction,
               jurisdiction,
+              colocationDepth,
             ),
           countRange: (cursor, endBound, issuedAt, traceCountId) =>
-            stub.countRange(cursor, endBound, issuedAt, tableName, traceCountId, jurisdiction),
+            stub.countRange(
+              cursor,
+              endBound,
+              issuedAt,
+              tableName,
+              traceCountId,
+              jurisdiction,
+              colocationDepth,
+            ),
           openWatch: async (query: ShardWatchQuery): Promise<WebSocket> => {
             const url = new URL("https://keystone-shard.internal/watch");
             url.searchParams.set("table", tableName);
             if (jurisdiction !== null) {
               url.searchParams.set("jurisdiction", jurisdiction);
+            }
+            if (colocationDepth !== null) {
+              url.searchParams.set("colocationDepth", String(colocationDepth));
             }
             if (query.prefixHex.length > 0) {
               url.searchParams.set("prefixHex", query.prefixHex);
@@ -254,7 +286,7 @@ export class KeystoneTable extends RpcTarget {
               snapshot: () =>
                 routerNs
                   .getByName(KeystoneRouterDO.nameFor(tableName))
-                  .snapshot(tableName, jurisdiction),
+                  .snapshot(tableName, jurisdiction, colocationDepth),
             },
           }
         : {}),
@@ -263,6 +295,7 @@ export class KeystoneTable extends RpcTarget {
     this.routerNs = routerNs;
     this.table = tableName;
     this.jurisdiction = jurisdiction;
+    this.colocationDepth = colocationDepth;
   }
   put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult> {
     return this.client.put(key, value, options);
@@ -270,6 +303,10 @@ export class KeystoneTable extends RpcTarget {
 
   batchPut(items: readonly BatchPutItem[]): Promise<readonly PutResult[]> {
     return this.client.batchPut(items);
+  }
+
+  tx(request: TxRequest): Promise<TxResult> {
+    return this.client.tx(request);
   }
 
   get(key: TupleKey): Promise<GetResult> {
@@ -303,6 +340,9 @@ export class KeystoneTable extends RpcTarget {
     url.searchParams.set("table", this.table);
     if (this.jurisdiction !== null) {
       url.searchParams.set("jurisdiction", this.jurisdiction);
+    }
+    if (this.colocationDepth !== null) {
+      url.searchParams.set("colocationDepth", String(this.colocationDepth));
     }
     if (!bounds.prefix.isEmpty()) {
       url.searchParams.set("prefixHex", bounds.prefix.toHex());
@@ -403,7 +443,7 @@ export class KeystoneTable extends RpcTarget {
       };
     }
     const router = this.routerNs.getByName(KeystoneRouterDO.nameFor(this.table));
-    const wire = await router.stats(this.table, this.jurisdiction);
+    const wire = await router.stats(this.table, this.jurisdiction, this.colocationDepth);
     const parsed = fromWireRouterTableStats(wire);
     return {
       rootId: parsed.rootId,

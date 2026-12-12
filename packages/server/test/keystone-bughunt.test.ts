@@ -317,7 +317,7 @@ describe("KEYSTONE bughunt repros", () => {
     });
 
     // Router is supposed to be best-effort (MOVED heals caches), so get() should succeed via root shard!
-    expect(await client.get(["k"])).toEqual({ found: true, value: "ok" });
+    expect(await client.get(["k"])).toMatchObject({ found: true, value: "ok" });
   });
 
   test("BUG 7: scan() and scanPage() accept NaN, Infinity, and fractional limits", async () => {

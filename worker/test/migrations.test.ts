@@ -55,7 +55,7 @@ it("KeystoneShardDO and KeystoneRouterDO persist rollback-safe migration histori
   });
 
   // Live data survived the future migration + rollback untouched.
-  expect(await handle.get(["k", 1])).toEqual({ found: true, value: { status: "ready" } });
+  expect(await handle.get(["k", 1])).toMatchObject({ found: true, value: { status: "ready" } });
 
   // Verify KeystoneRouterDO migration history + rollback too.
   await handle.stats();

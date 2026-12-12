@@ -5,6 +5,7 @@
 // `OrderedTerm`, `Cursor`, and `EncodedValue` immediately at the boundary.
 
 import {
+  ColocationDepth,
   Jurisdiction,
   LamportVersion,
   OutboxSeq,
@@ -15,6 +16,8 @@ import {
 import { EncodedValue } from "./json-value.js";
 import { Cursor, OrderedTerm } from "./term.js";
 import type {
+  CoreTxCheck,
+  CoreTxOp,
   KvEntry,
   OutboxEntry,
   OutboxOp,
@@ -30,6 +33,7 @@ import type {
   ShardScanPageResult,
   ShardStatsReport,
   ShardStatus,
+  ShardTxResult,
   SplitCopyPayload,
   SplitNotice,
 } from "./types.js";
@@ -37,6 +41,7 @@ import type {
 export interface WireKvEntry {
   readonly key: Uint8Array;
   readonly value: Uint8Array;
+  readonly version?: number;
   readonly expiresAtMs?: number | null;
 }
 
@@ -44,9 +49,64 @@ export interface WireBatchPutEntry {
   readonly key: Uint8Array;
   readonly value: Uint8Array;
   readonly expected?: Uint8Array | null;
+  readonly expectedVersion?: number;
   readonly recordOutbox?: boolean;
   readonly expiresAtMs?: number | null;
 }
+
+export type WireTxCheck =
+  | { readonly kind: "ifAbsent"; readonly key: Uint8Array }
+  | { readonly kind: "ifExists"; readonly key: Uint8Array }
+  | { readonly kind: "expected"; readonly key: Uint8Array; readonly expected: Uint8Array }
+  | {
+      readonly kind: "expectedVersion";
+      readonly key: Uint8Array;
+      readonly expectedVersion: number;
+    };
+
+export type WireTxOp =
+  | {
+      readonly op: "put";
+      readonly key: Uint8Array;
+      readonly value: Uint8Array;
+      readonly expiresAtMs?: number | null;
+      readonly recordOutbox?: boolean;
+    }
+  | {
+      readonly op: "rm";
+      readonly key: Uint8Array;
+      readonly recordOutbox?: boolean;
+    };
+
+export interface WireTxConflict {
+  readonly checkIndex: number;
+  readonly key: Uint8Array;
+  readonly found: boolean;
+  readonly value: Uint8Array | null;
+  readonly version?: number;
+  readonly expiresAtMs?: number;
+}
+
+export type WireTxResult =
+  | {
+      readonly ok: true;
+      readonly committed: true;
+      readonly version: number;
+      readonly versions: readonly number[];
+    }
+  | {
+      readonly ok: true;
+      readonly committed: false;
+      readonly conflict: WireTxConflict;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "MOVED";
+      readonly splitKey: Uint8Array;
+      readonly rightShardId: string;
+    }
+  | { readonly ok: false; readonly code: "RETRY" }
+  | WireOverloadedResult;
 
 export interface WireSplitIntent {
   readonly mid: Uint8Array;
@@ -75,6 +135,7 @@ export interface WireSplitCopyPayload {
   readonly rightShardId: string | null;
   readonly entries: readonly WireKvEntry[];
   readonly jurisdiction?: string | null;
+  readonly colocationDepth?: number | null;
   readonly versionClock?: number;
   readonly outboxEnabled?: boolean;
   readonly outbox?: readonly WireOutboxEntry[];
@@ -126,6 +187,7 @@ export type WireGetResult =
       readonly ok: true;
       readonly found: true;
       readonly value: Uint8Array;
+      readonly version: number;
       readonly expiresAtMs?: number;
     }
   | { readonly ok: true; readonly found: false }
@@ -222,6 +284,7 @@ export function toWireKvEntry(entry: KvEntry): WireKvEntry {
   return {
     key: entry.key.toBytes(),
     value: entry.value.toBytes(),
+    ...(entry.version !== undefined ? { version: entry.version } : {}),
     ...(entry.expiresAtMs !== undefined && entry.expiresAtMs !== null
       ? { expiresAtMs: entry.expiresAtMs }
       : {}),
@@ -232,6 +295,7 @@ export function fromWireKvEntry(entry: WireKvEntry): KvEntry {
   return {
     key: OrderedTerm.parse(entry.key),
     value: EncodedValue.parse(entry.value),
+    ...(entry.version !== undefined ? { version: LamportVersion.parse(entry.version) } : {}),
     ...(entry.expiresAtMs !== undefined && entry.expiresAtMs !== null
       ? { expiresAtMs: entry.expiresAtMs }
       : {}),
@@ -278,6 +342,7 @@ export function toWireSplitCopyPayload(payload: SplitCopyPayload): WireSplitCopy
     rightShardId: payload.rightShardId,
     entries: payload.entries.map(toWireKvEntry),
     ...(payload.jurisdiction !== undefined ? { jurisdiction: payload.jurisdiction } : {}),
+    ...(payload.colocationDepth !== undefined ? { colocationDepth: payload.colocationDepth } : {}),
     ...(payload.versionClock !== undefined ? { versionClock: payload.versionClock } : {}),
     ...(payload.outboxEnabled !== undefined ? { outboxEnabled: payload.outboxEnabled } : {}),
     ...(payload.outbox !== undefined ? { outbox: payload.outbox.map(toWireOutboxEntry) } : {}),
@@ -292,6 +357,9 @@ export function fromWireSplitCopyPayload(payload: WireSplitCopyPayload): SplitCo
     entries: payload.entries.map(fromWireKvEntry),
     ...(payload.jurisdiction !== undefined
       ? { jurisdiction: Jurisdiction.parseNullable(payload.jurisdiction) }
+      : {}),
+    ...(payload.colocationDepth !== undefined
+      ? { colocationDepth: ColocationDepth.parseNullable(payload.colocationDepth) }
       : {}),
     ...(payload.versionClock !== undefined
       ? { versionClock: LamportVersion.parse(payload.versionClock) }
@@ -402,6 +470,7 @@ export function toWireGetResult(result: ShardGetResult): WireGetResult {
     ok: true,
     found: true,
     value: result.value.toBytes(),
+    version: result.version,
     ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
   };
 }
@@ -423,7 +492,158 @@ export function fromWireGetResult(result: WireGetResult): ShardGetResult {
     ok: true,
     found: true,
     value: EncodedValue.parse(result.value),
+    version: LamportVersion.parse(result.version),
     ...(result.expiresAtMs !== undefined ? { expiresAtMs: result.expiresAtMs } : {}),
+  };
+}
+
+export function toWireTxCheck(check: CoreTxCheck): WireTxCheck {
+  switch (check.kind) {
+    case "ifAbsent":
+      return { kind: "ifAbsent", key: check.key.toBytes() };
+    case "ifExists":
+      return { kind: "ifExists", key: check.key.toBytes() };
+    case "expected":
+      return { kind: "expected", key: check.key.toBytes(), expected: check.expected.toBytes() };
+    case "expectedVersion":
+      return {
+        kind: "expectedVersion",
+        key: check.key.toBytes(),
+        expectedVersion: check.expectedVersion,
+      };
+  }
+}
+
+export function fromWireTxCheck(check: WireTxCheck): CoreTxCheck {
+  switch (check.kind) {
+    case "ifAbsent":
+      return { kind: "ifAbsent", key: OrderedTerm.parse(check.key) };
+    case "ifExists":
+      return { kind: "ifExists", key: OrderedTerm.parse(check.key) };
+    case "expected":
+      return {
+        kind: "expected",
+        key: OrderedTerm.parse(check.key),
+        expected: EncodedValue.parse(check.expected),
+      };
+    case "expectedVersion":
+      return {
+        kind: "expectedVersion",
+        key: OrderedTerm.parse(check.key),
+        expectedVersion: LamportVersion.parse(check.expectedVersion),
+      };
+  }
+}
+
+export function toWireTxOp(op: CoreTxOp): WireTxOp {
+  if (op.op === "put") {
+    return {
+      op: "put",
+      key: op.key.toBytes(),
+      value: op.value.toBytes(),
+      ...(op.expiresAtMs !== undefined && op.expiresAtMs !== null
+        ? { expiresAtMs: op.expiresAtMs }
+        : {}),
+      ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+    };
+  }
+  return {
+    op: "rm",
+    key: op.key.toBytes(),
+    ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+  };
+}
+
+export function fromWireTxOp(op: WireTxOp): CoreTxOp {
+  if (op.op === "put") {
+    return {
+      op: "put",
+      key: OrderedTerm.parse(op.key),
+      value: EncodedValue.parse(op.value),
+      ...(op.expiresAtMs !== undefined && op.expiresAtMs !== null
+        ? { expiresAtMs: op.expiresAtMs }
+        : {}),
+      ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+    };
+  }
+  return {
+    op: "rm",
+    key: OrderedTerm.parse(op.key),
+    ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+  };
+}
+
+export function toWireTxResult(result: ShardTxResult): WireTxResult {
+  if (!result.ok) {
+    if (result.code === "MOVED") {
+      return {
+        ok: false,
+        code: "MOVED",
+        splitKey: result.splitKey.toBytes(),
+        rightShardId: result.rightShardId,
+      };
+    }
+    return result;
+  }
+  if (result.committed) {
+    return {
+      ok: true,
+      committed: true,
+      version: result.version,
+      versions: result.versions,
+    };
+  }
+  return {
+    ok: true,
+    committed: false,
+    conflict: {
+      checkIndex: result.conflict.checkIndex,
+      key: result.conflict.key.toBytes(),
+      found: result.conflict.found,
+      value: result.conflict.value !== null ? result.conflict.value.toBytes() : null,
+      ...(result.conflict.version !== undefined ? { version: result.conflict.version } : {}),
+      ...(result.conflict.expiresAtMs !== undefined
+        ? { expiresAtMs: result.conflict.expiresAtMs }
+        : {}),
+    },
+  };
+}
+
+export function fromWireTxResult(result: WireTxResult): ShardTxResult {
+  if (!result.ok) {
+    if (result.code === "MOVED") {
+      return {
+        ok: false,
+        code: "MOVED",
+        splitKey: OrderedTerm.parse(result.splitKey),
+        rightShardId: ShardId.parse(result.rightShardId),
+      };
+    }
+    return result;
+  }
+  if (result.committed) {
+    return {
+      ok: true,
+      committed: true,
+      version: LamportVersion.parse(result.version),
+      versions: result.versions.map((v) => LamportVersion.parse(v)),
+    };
+  }
+  return {
+    ok: true,
+    committed: false,
+    conflict: {
+      checkIndex: result.conflict.checkIndex,
+      key: OrderedTerm.parse(result.conflict.key),
+      found: result.conflict.found,
+      value: result.conflict.value !== null ? EncodedValue.parse(result.conflict.value) : null,
+      ...(result.conflict.version !== undefined
+        ? { version: LamportVersion.parse(result.conflict.version) }
+        : {}),
+      ...(result.conflict.expiresAtMs !== undefined
+        ? { expiresAtMs: result.conflict.expiresAtMs }
+        : {}),
+    },
   };
 }
 

@@ -167,7 +167,9 @@ describe("KEYSTONE Round 4 bughunt repros (index CAS, bounded drain, watch resyn
       get: async (k) => {
         const hex = OrderedTerm.from(k).toHex();
         const val = indexStore.get(hex);
-        return val === undefined ? { found: false, value: undefined } : { found: true, value: val };
+        return val === undefined
+          ? { found: false, value: undefined }
+          : { found: true, value: val, version: LamportVersion.ZERO };
       },
       put: async (k, v) => {
         indexStore.set(OrderedTerm.from(k).toHex(), v);

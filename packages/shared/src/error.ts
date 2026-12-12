@@ -2,7 +2,7 @@
 
 import type { OverloadReason } from "./types.js";
 
-export type KeystoneOperation = "put" | "get" | "rm" | "scan" | "count";
+export type KeystoneOperation = "put" | "get" | "rm" | "scan" | "count" | "tx";
 
 export type KeystoneErrorCode =
   | "RETRIES_EXCEEDED"
@@ -11,7 +11,8 @@ export type KeystoneErrorCode =
   | "INVALID_SCAN_LIMIT"
   | "UNINITIALIZED_SHARD"
   | "KEY_OUT_OF_RANGE"
-  | "INVALID_SPLIT_POINT";
+  | "INVALID_SPLIT_POINT"
+  | "COLOCATION_ERROR";
 
 export class KeystoneError extends Error {
   readonly code: KeystoneErrorCode;
@@ -103,5 +104,12 @@ export class KeystoneInvalidSplitPointError extends KeystoneError {
   constructor(message: string) {
     super("INVALID_SPLIT_POINT", message);
     this.name = "KeystoneInvalidSplitPointError";
+  }
+}
+
+export class KeystoneColocationError extends KeystoneError {
+  constructor(message: string) {
+    super("COLOCATION_ERROR", message);
+    this.name = "KeystoneColocationError";
   }
 }

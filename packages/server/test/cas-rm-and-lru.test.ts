@@ -171,11 +171,11 @@ describe("Step 2: Atomic CAS rm(key, condition)", () => {
     });
 
     // Missing key returns deleted: false, previous: undefined
-    expect(await client.rm(["repo", "a"], { expected: { status: "creating" } })).toEqual({
+    expect(await client.rm(["repo", "a"], { expected: { status: "creating" } })).toMatchObject({
       deleted: false,
       previous: undefined,
     });
-    expect(await client.rm(["repo", "a"], { ifExists: true })).toEqual({
+    expect(await client.rm(["repo", "a"], { ifExists: true })).toMatchObject({
       deleted: false,
       previous: undefined,
     });
@@ -186,19 +186,19 @@ describe("Step 2: Atomic CAS rm(key, condition)", () => {
     const bytesBefore = root.kvBytes();
 
     const mismatch = await client.rm(["repo", "a"], { expected: { id: "r1", status: "ready" } });
-    expect(mismatch).toEqual({
+    expect(mismatch).toMatchObject({
       deleted: false,
       previous: { id: "r1", status: "creating" },
     });
     expect(root.kvBytes()).toBe(bytesBefore);
-    expect(await client.get(["repo", "a"])).toEqual({
+    expect(await client.get(["repo", "a"])).toMatchObject({
       found: true,
       value: { id: "r1", status: "creating" },
     });
 
     // Canonical JSON match (reordered keys!) succeeds and decrements kvBytes cleanly
     const matched = await client.rm(["repo", "a"], { expected: { status: "creating", id: "r1" } });
-    expect(matched).toEqual({
+    expect(matched).toMatchObject({
       deleted: true,
       previous: { id: "r1", status: "creating" },
     });
@@ -207,11 +207,11 @@ describe("Step 2: Atomic CAS rm(key, condition)", () => {
 
     // Stored null matches { expected: null } cleanly
     await client.put(["repo", "n"], null);
-    expect(await client.rm(["repo", "n"], { expected: false })).toEqual({
+    expect(await client.rm(["repo", "n"], { expected: false })).toMatchObject({
       deleted: false,
       previous: null,
     });
-    expect(await client.rm(["repo", "n"], { expected: null })).toEqual({
+    expect(await client.rm(["repo", "n"], { expected: null })).toMatchObject({
       deleted: true,
       previous: null,
     });
@@ -228,11 +228,15 @@ describe("Step 2: Atomic CAS rm(key, condition)", () => {
     expect(root.commitSplit()).not.toBeNull();
 
     // Stale client still pointing at s0 chases MOVED to s1 and executes CAS rm cleanly
-    expect(await client.rm(["repo", "z"], { expected: { id: "other", status: "ready" } })).toEqual({
+    expect(
+      await client.rm(["repo", "z"], { expected: { id: "other", status: "ready" } }),
+    ).toMatchObject({
       deleted: false,
       previous: { id: "r2", status: "ready" },
     });
-    expect(await client.rm(["repo", "z"], { expected: { status: "ready", id: "r2" } })).toEqual({
+    expect(
+      await client.rm(["repo", "z"], { expected: { status: "ready", id: "r2" } }),
+    ).toMatchObject({
       deleted: true,
       previous: { id: "r2", status: "ready" },
     });

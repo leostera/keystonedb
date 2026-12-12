@@ -116,3 +116,28 @@ export const Jurisdiction = {
     return Jurisdiction.parse(raw);
   },
 } as const;
+
+export const MAX_COLOCATION_DEPTH = 64;
+
+export type ColocationDepth = Brand<number, "ColocationDepth">;
+export const ColocationDepth = {
+  parse(raw: number): ColocationDepth {
+    if (
+      typeof raw !== "number" ||
+      !Number.isSafeInteger(raw) ||
+      raw < 1 ||
+      raw > MAX_COLOCATION_DEPTH
+    ) {
+      throw new RangeError(
+        `ColocationDepth must be an integer between 1 and ${MAX_COLOCATION_DEPTH}, got ${String(raw)}`,
+      );
+    }
+    return raw as ColocationDepth;
+  },
+  parseNullable(raw: number | null | undefined): ColocationDepth | null {
+    if (raw === null || raw === undefined) {
+      return null;
+    }
+    return ColocationDepth.parse(raw);
+  },
+} as const;

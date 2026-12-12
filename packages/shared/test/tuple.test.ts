@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
+import { OrderedTerm } from "../src/term.ts";
 import {
   bytesEqual,
   compareBytes,
@@ -384,6 +385,33 @@ describe("KEYSTONE tuple encoding — property tests & fuzzing", () => {
         }
       }),
       { numRuns: 300 },
+    );
+  });
+
+  test("property: distinct equal-depth prefixes are strictly disjoint across all tuple types (colocation split invariant)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 3 }),
+        fc.array(arbTupleItem, { minLength: 3, maxLength: 3 }),
+        fc.array(arbTupleItem, { minLength: 3, maxLength: 3 }),
+        fc.array(arbTupleItem, { minLength: 0, maxLength: 3 }),
+        fc.array(arbTupleItem, { minLength: 0, maxLength: 3 }),
+        (depth, rawA, rawB, tailA, tailB) => {
+          const gA = rawA.slice(0, depth);
+          const gB = rawB.slice(0, depth);
+          const cmp = compareTuples(gA, gB);
+          if (cmp === 0) return;
+          const [loG, hiG] = cmp < 0 ? [gA, gB] : [gB, gA];
+          const kLo = OrderedTerm.encode([...loG, ...tailA]);
+          const kHi = OrderedTerm.encode([...hiG, ...tailB]);
+          const mid = OrderedTerm.encode(hiG);
+          expect(kLo.prefixOfDepth(depth)?.equals(OrderedTerm.encode(loG))).toBe(true);
+          expect(kHi.prefixOfDepth(depth)?.equals(mid)).toBe(true);
+          expect(kLo.lt(mid)).toBe(true);
+          expect(kHi.gte(mid)).toBe(true);
+        },
+      ),
+      { numRuns: 500 },
     );
   });
 

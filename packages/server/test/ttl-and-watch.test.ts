@@ -273,7 +273,7 @@ describe("Per-Key TTL & Lease Semantics", () => {
         const res = core.get(OrderedTerm.from(key), 1_000);
         if (!res.ok) throw new Error(res.code);
         return res.found
-          ? { found: true as const, value: res.value.decode() }
+          ? { found: true as const, value: res.value.decode(), version: res.version }
           : { found: false as const, value: undefined };
       },
       async rm(

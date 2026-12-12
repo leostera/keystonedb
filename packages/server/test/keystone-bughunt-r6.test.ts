@@ -232,6 +232,7 @@ function createShardClient(
         ok: true,
         found: true,
         value: res.value.toBytes(),
+        version: res.version,
         ...(res.expiresAtMs !== undefined ? { expiresAtMs: res.expiresAtMs } : {}),
       };
     },
@@ -553,7 +554,7 @@ describe("KEYSTONE Round 6 bughunt repros (TDD RED -> GREEN)", () => {
 
     // Sequential batch semantics: item 1 ("final") MUST win over item 0 ("AAA..."), NEVER inverted!
     const got = await baseClient.get(["k"]);
-    expect(got).toEqual({ found: true, value: "final" });
+    expect(got).toMatchObject({ found: true, value: "final" });
   });
 
   test("R6-BUG 4 (Modes A, B, C): KeystoneIndexedTable recovers cleanly from mid-apply crashes & overtakes on outbox retry", async () => {

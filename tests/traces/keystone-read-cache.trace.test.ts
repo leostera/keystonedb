@@ -162,28 +162,31 @@ describe("spec/keystone-read-cache.spock runtime trace conformance", () => {
 
     // t=0: Colo 1 creates an uncacheable ("pending") row -> colo 0 sees it immediately without caching.
     expect((await colo1.put(key, { status: "pending", rev: 0 })).swapped).toBe(true);
-    expect(await colo0.get(key)).toEqual({ found: true, value: { status: "pending", rev: 0 } });
+    expect(await colo0.get(key)).toMatchObject({
+      found: true,
+      value: { status: "pending", rev: 0 },
+    });
 
     // t=0: Colo 1 transitions row to cacheable ("ready") -> both colos populate caches.
     expect((await colo1.put(key, { status: "ready", rev: 0 })).swapped).toBe(true);
-    expect(await colo0.get(key)).toEqual({ found: true, value: { status: "ready", rev: 0 } });
-    expect(await colo1.get(key)).toEqual({ found: true, value: { status: "ready", rev: 0 } });
+    expect(await colo0.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 0 } });
+    expect(await colo1.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 0 } });
 
     // t=0: Warm cache hit on colo 0.
-    expect(await colo0.get(key)).toEqual({ found: true, value: { status: "ready", rev: 0 } });
+    expect(await colo0.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 0 } });
 
     // t=1: Colo 1 overwrites to rev=1 (evicting colo 1's cache), then reads its own write.
     advanceTick();
     expect((await colo1.put(key, { status: "ready", rev: 1 })).swapped).toBe(true);
-    expect(await colo1.get(key)).toEqual({ found: true, value: { status: "ready", rev: 1 } });
+    expect(await colo1.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 1 } });
 
     // t=1: Colo 0 hits stale window (age 1 >= staleAfterMs 1, < ttlMs 2), serves rev=0, triggers SWR.
-    expect(await colo0.get(key)).toEqual({ found: true, value: { status: "ready", rev: 0 } });
+    expect(await colo0.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 0 } });
     expect(swrQueue0.length).toBe(1);
     await Promise.all(swrQueue0.splice(0));
 
     // t=1: After SWR completes, colo 0 serves fresh rev=1 from cache.
-    expect(await colo0.get(key)).toEqual({ found: true, value: { status: "ready", rev: 1 } });
+    expect(await colo0.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 1 } });
 
     // t=2: Explicit cache expiration on colo 1, then colo 0 deletes key and observes RYD immediately.
     advanceTick();
@@ -195,7 +198,7 @@ describe("spec/keystone-read-cache.spock runtime trace conformance", () => {
     advanceTick();
     advanceTick();
     expect((await colo1.put(key, { status: "ready", rev: 0 })).swapped).toBe(true);
-    expect(await colo0.get(key)).toEqual({ found: true, value: { status: "ready", rev: 0 } });
+    expect(await colo0.get(key)).toMatchObject({ found: true, value: { status: "ready", rev: 0 } });
 
     await expect(trace).toConformTo("spec/keystone-read-cache.spock", {
       model: "two_colos",

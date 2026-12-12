@@ -24,6 +24,7 @@ export {
   type CoreBatchPutOptions,
   type CorePutOptions,
   type CoreRmOptions,
+  type CoreTxOptions,
   type DurabilityMigrationResult,
   type DurableMigrations,
   type KeystoneDrainableTable,

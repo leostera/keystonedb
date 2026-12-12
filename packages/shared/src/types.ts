@@ -1,6 +1,7 @@
 // Domain types and discriminated results for KEYSTONE.
 
 import type {
+  ColocationDepth,
   Jurisdiction,
   LamportVersion,
   OutboxSeq,
@@ -137,6 +138,7 @@ export interface ShardMeta {
 export interface KvEntry {
   readonly key: OrderedTerm;
   readonly value: EncodedValue;
+  readonly version?: LamportVersion;
   readonly expiresAtMs?: number | null;
 }
 
@@ -146,6 +148,7 @@ export interface SplitCopyPayload {
   readonly rightShardId: ShardId | null;
   readonly entries: readonly KvEntry[];
   readonly jurisdiction?: Jurisdiction | null;
+  readonly colocationDepth?: ColocationDepth | null;
   readonly versionClock?: LamportVersion;
   readonly outboxEnabled?: boolean;
   readonly outbox?: readonly OutboxEntry[];
@@ -200,6 +203,7 @@ export type ShardGetResult =
       readonly ok: true;
       readonly found: true;
       readonly value: EncodedValue;
+      readonly version: LamportVersion;
       readonly expiresAtMs?: number;
     }
   | { readonly ok: true; readonly found: false }
@@ -237,6 +241,68 @@ export type ShardScanPageResult =
       readonly reason: OverloadReason;
       readonly retryAfterMs: number;
     };
+
+export type CoreTxCheck =
+  | { readonly kind: "ifAbsent"; readonly key: OrderedTerm }
+  | { readonly kind: "ifExists"; readonly key: OrderedTerm }
+  | { readonly kind: "expected"; readonly key: OrderedTerm; readonly expected: EncodedValue }
+  | {
+      readonly kind: "expectedVersion";
+      readonly key: OrderedTerm;
+      readonly expectedVersion: LamportVersion;
+    };
+
+export type CoreTxOp =
+  | {
+      readonly op: "put";
+      readonly key: OrderedTerm;
+      readonly value: EncodedValue;
+      readonly expiresAtMs?: number | null;
+      readonly recordOutbox?: boolean;
+    }
+  | {
+      readonly op: "rm";
+      readonly key: OrderedTerm;
+      readonly recordOutbox?: boolean;
+    };
+
+export interface ShardTxConflict {
+  readonly checkIndex: number;
+  readonly key: OrderedTerm;
+  readonly found: boolean;
+  readonly value: EncodedValue | null;
+  readonly version?: LamportVersion;
+  readonly expiresAtMs?: number;
+}
+
+export type ShardTxResult =
+  | {
+      readonly ok: true;
+      readonly committed: true;
+      readonly version: LamportVersion;
+      readonly versions: readonly LamportVersion[];
+    }
+  | {
+      readonly ok: true;
+      readonly committed: false;
+      readonly conflict: ShardTxConflict;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "MOVED";
+      readonly splitKey: OrderedTerm;
+      readonly rightShardId: ShardId;
+    }
+  | { readonly ok: false; readonly code: "RETRY" }
+  | {
+      readonly ok: false;
+      readonly code: "OVERLOADED";
+      readonly reason: OverloadReason;
+      readonly retryAfterMs: number;
+    };
+
+export const DEFAULT_MAX_TX_CHECKS = 64;
+export const DEFAULT_MAX_TX_OPS = 64;
 
 export type ShardCountRangeResult =
   | {

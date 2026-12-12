@@ -94,6 +94,8 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
         "keystone_shard_0008_watch_log",
         "keystone_shard_0009_watch_compacted",
         "keystone_shard_0010_kv_bytes_dirty",
+        "keystone_shard_0011_kv_version",
+        "keystone_shard_0012_colocation_depth",
       ],
       rolledBack: [],
     });
@@ -125,6 +127,7 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
         "keystone_router_0002_routes",
         "keystone_router_0003_shard_stats",
         "keystone_router_0004_jurisdiction",
+        "keystone_router_0005_colocation_depth",
       ],
       rolledBack: [],
     });
@@ -241,6 +244,8 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
     expect(partial).toEqual({
       applied: [],
       rolledBack: [
+        "keystone_shard_0012_colocation_depth",
+        "keystone_shard_0011_kv_version",
         "keystone_shard_0010_kv_bytes_dirty",
         "keystone_shard_0009_watch_compacted",
         "keystone_shard_0008_watch_log",

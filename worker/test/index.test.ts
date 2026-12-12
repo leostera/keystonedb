@@ -45,12 +45,12 @@ it("KEYSTONE service binding RPC: env.KEYSTONE.open(table) supports put, CAS, ge
   expect(await users.get(["user", 42n])).toEqual({ found: false, value: undefined });
 
   // Unconditional put + ifAbsent + CAS expected (including null & reordered keys)
-  expect(await users.put(["user", 42n], { name: "Ada", active: true })).toEqual({
+  expect(await users.put(["user", 42n], { name: "Ada", active: true })).toMatchObject({
     swapped: true,
     value: { active: true, name: "Ada" },
     previous: undefined,
   });
-  expect(await users.put(["user", 42n], { name: "Grace" }, { ifAbsent: true })).toEqual({
+  expect(await users.put(["user", 42n], { name: "Grace" }, { ifAbsent: true })).toMatchObject({
     swapped: false,
     value: { active: true, name: "Ada" },
     previous: { active: true, name: "Ada" },
@@ -61,7 +61,7 @@ it("KEYSTONE service binding RPC: env.KEYSTONE.open(table) supports put, CAS, ge
       { name: "Ada Lovelace", active: true },
       { expected: { active: true, name: "Ada" } },
     ),
-  ).toEqual({
+  ).toMatchObject({
     swapped: true,
     value: { active: true, name: "Ada Lovelace" },
     previous: { active: true, name: "Ada" },
@@ -69,8 +69,8 @@ it("KEYSTONE service binding RPC: env.KEYSTONE.open(table) supports put, CAS, ge
 
   // Stored null is distinct from missing
   await users.put(["user", 43n], null);
-  expect(await users.get(["user", 43n])).toEqual({ found: true, value: null });
-  expect(await users.get(["user", 42n])).toEqual({
+  expect(await users.get(["user", 43n])).toMatchObject({ found: true, value: null });
+  expect(await users.get(["user", 42n])).toMatchObject({
     found: true,
     value: { active: true, name: "Ada Lovelace" },
   });
@@ -105,18 +105,18 @@ it("KEYSTONE service binding RPC: env.KEYSTONE.open(table) supports put, CAS, ge
   expect(descPage2.cursor).toBeNull();
 
   // CAS rm enforces canonical JSON match before deleting
-  expect(await users.rm(["user", 44n], { expected: { name: "Wrong" } })).toEqual({
+  expect(await users.rm(["user", 44n], { expected: { name: "Wrong" } })).toMatchObject({
     deleted: false,
     previous: { name: "Grace" },
   });
-  expect(await users.rm(["user", 44n], { expected: { name: "Grace" } })).toEqual({
+  expect(await users.rm(["user", 44n], { expected: { name: "Grace" } })).toMatchObject({
     deleted: true,
     previous: { name: "Grace" },
   });
   expect(await users.get(["user", 44n])).toEqual({ found: false, value: undefined });
 
   // rm deletes key and returns previous value (including null)
-  expect(await users.rm(["user", 43n], { expected: null })).toEqual({
+  expect(await users.rm(["user", 43n], { expected: null })).toMatchObject({
     deleted: true,
     previous: null,
   });
@@ -139,8 +139,10 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
       value: null,
       condition: { ifAbsent: true },
     }),
-  ).toEqual({ swapped: true, value: null });
-  expect(await postJson(`/keystone/${table}/get`, { key: ["acc-1", "ns-1", "nullable"] })).toEqual({
+  ).toMatchObject({ swapped: true, value: null });
+  expect(
+    await postJson(`/keystone/${table}/get`, { key: ["acc-1", "ns-1", "nullable"] }),
+  ).toMatchObject({
     found: true,
     value: null,
   });
@@ -150,13 +152,13 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
       value: { upgraded: true },
       condition: { expected: null },
     }),
-  ).toEqual({ swapped: true, value: { upgraded: true }, previous: null });
+  ).toMatchObject({ swapped: true, value: { upgraded: true }, previous: null });
   expect(
     await postJson(`/keystone/${table}/rm`, {
       key: ["acc-1", "ns-1", "nullable"],
       condition: { expected: { upgraded: false } },
     }),
-  ).toEqual({
+  ).toMatchObject({
     deleted: false,
     previous: { upgraded: true },
   });
@@ -165,7 +167,7 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
       key: ["acc-1", "ns-1", "nullable"],
       condition: { expected: { upgraded: true } },
     }),
-  ).toEqual({
+  ).toMatchObject({
     deleted: true,
     previous: { upgraded: true },
   });
@@ -177,7 +179,7 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
       value: { id: i, tag: `id-${i}` },
       condition: { ifAbsent: true },
     });
-    expect(res).toEqual({ swapped: true, value: { id: i, tag: `id-${i}` } });
+    expect(res).toMatchObject({ swapped: true, value: { id: i, tag: `id-${i}` } });
   }
 
   // ifAbsent on existing key returns swapped: false with current value
@@ -186,7 +188,7 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
     value: { id: 999 },
     condition: { ifAbsent: true },
   });
-  expect(dup).toEqual({
+  expect(dup).toMatchObject({
     swapped: false,
     value: { id: 5, tag: "id-5" },
     previous: { id: 5, tag: "id-5" },
@@ -209,7 +211,7 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
     value: { id: 5, tag: "id-5-v2" },
     condition: { expected: { tag: "id-5", id: 5 } },
   });
-  expect(goodCas).toEqual({
+  expect(goodCas).toMatchObject({
     swapped: true,
     value: { id: 5, tag: "id-5-v2" },
     previous: { id: 5, tag: "id-5" },
@@ -250,7 +252,7 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
       key: ["acc-1", "ns-1", "repo-09"],
     },
   );
-  expect(removed).toEqual({ deleted: true, previous: { id: 9, tag: "id-9" } });
+  expect(removed).toMatchObject({ deleted: true, previous: { id: 9, tag: "id-9" } });
 
   // Exact prefix count across split shards reflects the delete immediately
   expect(
@@ -299,7 +301,9 @@ it("KEYSTONE put, CAS, JSON values (including null), get, rm, splits, cache heal
   expect(await postJson(`/keystone/${table}/get`, { key: ["acc-1", "ns-1", "repo-09"] })).toEqual({
     found: false,
   });
-  expect(await postJson(`/keystone/${table}/get`, { key: ["acc-1", "ns-1", "repo-05"] })).toEqual({
+  expect(
+    await postJson(`/keystone/${table}/get`, { key: ["acc-1", "ns-1", "repo-05"] }),
+  ).toMatchObject({
     found: true,
     value: { id: 5, tag: "id-5-v2" },
   });

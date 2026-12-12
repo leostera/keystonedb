@@ -125,6 +125,16 @@ export const keystoneShardMigrations: DurableMigrations = [
     up: "ALTER TABLE keystone_meta ADD COLUMN kv_bytes_dirty INTEGER NOT NULL DEFAULT 0;",
     down: "ALTER TABLE keystone_meta DROP COLUMN kv_bytes_dirty;",
   },
+  {
+    name: "keystone_shard_0011_kv_version",
+    up: "ALTER TABLE keystone_kv ADD COLUMN version INTEGER NOT NULL DEFAULT 0;",
+    down: "ALTER TABLE keystone_kv DROP COLUMN version;",
+  },
+  {
+    name: "keystone_shard_0012_colocation_depth",
+    up: "ALTER TABLE keystone_meta ADD COLUMN colocation_depth INTEGER;",
+    down: "ALTER TABLE keystone_meta DROP COLUMN colocation_depth;",
+  },
 ];
 
 // Ordered SQLite migrations for KeystoneRouterDO.
@@ -171,6 +181,11 @@ export const keystoneRouterMigrations: DurableMigrations = [
     name: "keystone_router_0004_jurisdiction",
     up: "ALTER TABLE keystone_router_meta ADD COLUMN jurisdiction TEXT;",
     down: "ALTER TABLE keystone_router_meta DROP COLUMN jurisdiction;",
+  },
+  {
+    name: "keystone_router_0005_colocation_depth",
+    up: "ALTER TABLE keystone_router_meta ADD COLUMN colocation_depth INTEGER;",
+    down: "ALTER TABLE keystone_router_meta DROP COLUMN colocation_depth;",
   },
 ];
 

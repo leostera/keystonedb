@@ -27,6 +27,11 @@ export {
   type ScanItem,
   type ScanOptions,
   type ScanResult,
+  type TxCheck,
+  type TxConflict,
+  type TxOp,
+  type TxRequest,
+  type TxResult,
 } from "./client.js";
 export {
   KeystoneIndexedTable,
