@@ -93,6 +93,7 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
         "keystone_shard_0007_kv_expires_idx",
         "keystone_shard_0008_watch_log",
         "keystone_shard_0009_watch_compacted",
+        "keystone_shard_0010_kv_bytes_dirty",
       ],
       rolledBack: [],
     });
@@ -240,6 +241,7 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
     expect(partial).toEqual({
       applied: [],
       rolledBack: [
+        "keystone_shard_0010_kv_bytes_dirty",
         "keystone_shard_0009_watch_compacted",
         "keystone_shard_0008_watch_log",
         "keystone_shard_0007_kv_expires_idx",

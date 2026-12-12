@@ -210,6 +210,9 @@ export class KeystoneShardCore {
   private unflushedMetaBytes = 0;
   // True once we have persisted a watch_compacted_through fence during an idle (0-watcher) period.
   private watchGapPersisted = false;
+  // True once sqlite keystone_meta.kv_bytes_dirty = 1 has been persisted for the current write window,
+  // guaranteeing exact kv_bytes recovery on unclean DO eviction while keeping hot writes 1-page.
+  private kvBytesDirtyPersisted = false;
 
   constructor(shardId: ShardId, sql: KeystoneSqlStorage, tx: KeystoneTransactionHost) {
     this.shardId = shardId;
@@ -253,6 +256,7 @@ export class KeystoneShardCore {
     this.unflushedMetaWrites = 0;
     this.unflushedMetaBytes = 0;
     this.watchGapPersisted = false;
+    this.kvBytesDirtyPersisted = false;
   }
 
   // Runs a mutating SQLite transaction and invalidates in-memory hot-meta caches if
@@ -270,7 +274,7 @@ export class KeystoneShardCore {
     if (this.hotMetaLoaded) return;
     const row = this.sql
       .exec(
-        `SELECT kv_bytes, version_clock, outbox_enabled, watch_compacted_through,
+        `SELECT kv_bytes, kv_bytes_dirty, version_clock, outbox_enabled, watch_compacted_through,
                 table_name, jurisdiction, stats_seq
          FROM keystone_meta WHERE id = 1`,
       )
@@ -290,7 +294,17 @@ export class KeystoneShardCore {
       toNumber(maxOutboxRow["max_v"]),
     );
 
-    this.cachedKvBytes = toNumber(row["kv_bytes"]);
+    const kvBytesDirty = toNumber(row["kv_bytes_dirty"]) !== 0;
+    if (kvBytesDirty) {
+      const exactRow = this.sql
+        .exec("SELECT COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) AS total FROM keystone_kv")
+        .one();
+      this.cachedKvBytes = toNumber(exactRow["total"]);
+      this.kvBytesDirtyPersisted = true;
+    } else {
+      this.cachedKvBytes = toNumber(row["kv_bytes"]);
+      this.kvBytesDirtyPersisted = false;
+    }
     this.cachedVersionClock = LamportVersion.parse(recoveredClock);
     this.cachedOutboxEnabled = toNumber(row["outbox_enabled"]) !== 0;
     this.cachedWatchCompactedThrough = LamportVersion.parse(
@@ -307,20 +321,28 @@ export class KeystoneShardCore {
     this.hotMetaLoaded = true;
   }
 
-  private flushHotMetaInTx(): void {
+  private flushHotMetaInTx(keepDirty = false): void {
     if (!this.hotMetaLoaded) return;
     this.sql.exec(
       `UPDATE keystone_meta
-       SET kv_bytes = ?, version_clock = ?, outbox_enabled = ?,
+       SET kv_bytes = ?, kv_bytes_dirty = ?, version_clock = ?, outbox_enabled = ?,
            watch_compacted_through = MAX(watch_compacted_through, ?)
        WHERE id = 1`,
       this.cachedKvBytes,
+      keepDirty ? 1 : 0,
       this.cachedVersionClock,
       this.cachedOutboxEnabled ? 1 : 0,
       this.cachedWatchCompactedThrough,
     );
+    this.kvBytesDirtyPersisted = keepDirty;
     this.unflushedMetaWrites = 0;
     this.unflushedMetaBytes = 0;
+  }
+
+  private markKvBytesDirtyInTx(): void {
+    if (this.kvBytesDirtyPersisted) return;
+    this.sql.exec("UPDATE keystone_meta SET kv_bytes_dirty = 1 WHERE id = 1");
+    this.kvBytesDirtyPersisted = true;
   }
 
   // Persist pending in-memory hot metadata counters (kv_bytes, version_clock, compaction fence).
@@ -384,6 +406,11 @@ export class KeystoneShardCore {
         "ALTER TABLE keystone_meta ADD COLUMN watch_compacted_through INTEGER NOT NULL DEFAULT 0",
       );
     }
+    if (!columns.has("kv_bytes_dirty")) {
+      this.sql.exec(
+        "ALTER TABLE keystone_meta ADD COLUMN kv_bytes_dirty INTEGER NOT NULL DEFAULT 0",
+      );
+    }
   }
 
   private recomputeKvBytes(): number {
@@ -391,7 +418,8 @@ export class KeystoneShardCore {
       .exec("SELECT COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0) AS total FROM keystone_kv")
       .one();
     const total = toNumber(row["total"]);
-    this.sql.exec("UPDATE keystone_meta SET kv_bytes = ? WHERE id = 1", total);
+    this.sql.exec("UPDATE keystone_meta SET kv_bytes = ?, kv_bytes_dirty = 0 WHERE id = 1", total);
+    this.kvBytesDirtyPersisted = false;
     if (this.hotMetaLoaded) {
       this.cachedKvBytes = total;
     }
@@ -531,7 +559,7 @@ export class KeystoneShardCore {
     this.hydrateHotMeta();
     const currentVersion = this.cachedVersionClock;
     const compactedThrough = this.cachedWatchCompactedThrough;
-    if (afterVersion < compactedThrough) {
+    if (afterVersion < compactedThrough || afterVersion > currentVersion) {
       return { compacted: true, currentVersion };
     }
     const fetchLimit = limit + 1;
@@ -1099,7 +1127,9 @@ export class KeystoneShardCore {
         this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
         this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
       ) {
-        this.flushHotMetaInTx();
+        this.flushHotMetaInTx(watchRequestedFlush);
+      } else {
+        this.markKvBytesDirtyInTx();
       }
       return {
         ok: true,
@@ -1150,7 +1180,9 @@ export class KeystoneShardCore {
       this.hydrateHotMeta();
 
       const out: ShardPutResult[] = [];
+      const blockedKeys = new Map<string, ShardPutResult>();
       let needsFlush = false;
+      let anyWatchRequestedFlush = false;
       let runningEffectiveBytes =
         options?.maxBytes !== undefined
           ? Math.max(this.cachedKvBytes, options.currentBytes ?? this.cachedKvBytes)
@@ -1166,8 +1198,16 @@ export class KeystoneShardCore {
           out.push(moved);
           continue;
         }
+        const keyHex = item.key.toHex();
+        const priorBlock = blockedKeys.get(keyHex);
+        if (priorBlock !== undefined) {
+          out.push(priorBlock);
+          continue;
+        }
         if (meta.status === "splitting" && meta.split !== null && item.key.gte(meta.split.mid)) {
-          out.push({ ok: false, code: "RETRY" });
+          const retryRes: ShardPutResult = { ok: false, code: "RETRY" };
+          blockedKeys.set(keyHex, retryRes);
+          out.push(retryRes);
           continue;
         }
 
@@ -1203,12 +1243,14 @@ export class KeystoneShardCore {
 
         if (options?.maxBytes !== undefined && deltaBytes > 0) {
           if (runningEffectiveBytes + deltaBytes > options.maxBytes) {
-            out.push({
+            const overloadRes: ShardPutResult = {
               ok: false,
               code: "OVERLOADED",
               reason: "SHARD_SIZE_LIMIT",
               retryAfterMs: options.retryAfterMs ?? DEFAULT_SIZE_RETRY_AFTER_MS,
-            });
+            };
+            blockedKeys.set(keyHex, overloadRes);
+            out.push(overloadRes);
             continue;
           }
         }
@@ -1220,12 +1262,14 @@ export class KeystoneShardCore {
             cachedOutboxCnt = this.outboxCount();
           }
           if (cachedOutboxCnt >= options.maxOutboxRows) {
-            out.push({
+            const overloadRes: ShardPutResult = {
               ok: false,
               code: "OVERLOADED",
               reason: "OUTBOX_BACKPRESSURE",
               retryAfterMs: options.retryAfterMs ?? DEFAULT_SIZE_RETRY_AFTER_MS,
-            });
+            };
+            blockedKeys.set(keyHex, overloadRes);
+            out.push(overloadRes);
             continue;
           }
         }
@@ -1264,6 +1308,9 @@ export class KeystoneShardCore {
         );
         this.unflushedMetaWrites += 1;
         this.unflushedMetaBytes += Math.abs(deltaBytes);
+        if (watchRequestedFlush) {
+          anyWatchRequestedFlush = true;
+        }
         if (outboxFlipped || watchRequestedFlush) {
           needsFlush = true;
         }
@@ -1291,7 +1338,9 @@ export class KeystoneShardCore {
         this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
         this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
       ) {
-        this.flushHotMetaInTx();
+        this.flushHotMetaInTx(anyWatchRequestedFlush);
+      } else if (this.unflushedMetaWrites > 0) {
+        this.markKvBytesDirtyInTx();
       }
       return out;
     });
@@ -1407,7 +1456,9 @@ export class KeystoneShardCore {
         this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
         this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
       ) {
-        this.flushHotMetaInTx();
+        this.flushHotMetaInTx(watchRequestedFlush);
+      } else {
+        this.markKvBytesDirtyInTx();
       }
       return {
         ok: true,
@@ -2051,7 +2102,7 @@ export class KeystoneShardCore {
         `UPDATE keystone_meta
          SET status = 'active', lo = ?, hi = ?, right_shard_id = ?,
              split_mid = NULL, split_right_id = NULL, split_from_id = NULL,
-             split_epoch = 0, stats_seq = 0, kv_bytes = ?, table_name = COALESCE(?, table_name),
+             split_epoch = 0, stats_seq = 0, kv_bytes = ?, kv_bytes_dirty = 0, table_name = COALESCE(?, table_name),
              jurisdiction = ?,
              version_clock = ?, outbox_enabled = ?, watch_compacted_through = ?
          WHERE id = 1`,

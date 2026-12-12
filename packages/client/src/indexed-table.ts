@@ -119,6 +119,8 @@ export interface BackfillResult {
 interface FenceRecord {
   readonly version: LamportVersion;
   readonly entryKeys: readonly TupleKey[];
+  readonly pendingCleanup: readonly TupleKey[];
+  readonly completed: boolean;
 }
 
 interface StoredEntryRecord {
@@ -200,6 +202,8 @@ function parseFenceRecord(value: JsonValue | undefined): FenceRecord | null {
   if (!isJsonObject(value)) return null;
   const version = value["version"];
   const rawKeys = value["entryKeys"];
+  const rawCleanup = value["pendingCleanup"];
+  const rawCompleted = value["completed"];
   if (
     typeof version !== "number" ||
     !Number.isSafeInteger(version) ||
@@ -208,19 +212,43 @@ function parseFenceRecord(value: JsonValue | undefined): FenceRecord | null {
   ) {
     return null;
   }
+  if (rawCleanup !== undefined && !Array.isArray(rawCleanup)) {
+    return null;
+  }
+  if (rawCompleted !== undefined && typeof rawCompleted !== "boolean") {
+    return null;
+  }
   const entryKeys: TupleKey[] = [];
   for (const rawKey of rawKeys) {
     const parsed = parseTupleKeyFromJson(rawKey);
     if (parsed === null) return null;
     entryKeys.push(parsed);
   }
-  return { version: LamportVersion.parse(version), entryKeys };
+  const pendingCleanup: TupleKey[] = [];
+  if (rawCleanup !== undefined) {
+    for (const rawKey of rawCleanup) {
+      const parsed = parseTupleKeyFromJson(rawKey);
+      if (parsed === null) return null;
+      pendingCleanup.push(parsed);
+    }
+  }
+  return {
+    version: LamportVersion.parse(version),
+    entryKeys,
+    pendingCleanup,
+    // Legacy fence records without `completed` are treated as completed.
+    completed: rawCompleted ?? true,
+  };
 }
 
 function serializeFenceRecord(record: FenceRecord): JsonObject {
   return {
     version: record.version,
     entryKeys: record.entryKeys.map(tupleKeyToJson),
+    ...(record.pendingCleanup.length > 0
+      ? { pendingCleanup: record.pendingCleanup.map(tupleKeyToJson) }
+      : {}),
+    completed: record.completed,
   };
 }
 
@@ -421,12 +449,15 @@ export class KeystoneIndexedTable<
     }
 
     // Step 1: Linearizable CAS on `["fence", ...primaryKey]`.
-    let prevEntryKeys: readonly TupleKey[] = [];
+    let cleanupKeys: readonly TupleKey[] = [];
     let wonFence = false;
     for (let attempt = 0; attempt < MAX_FENCE_CAS_ATTEMPTS; attempt++) {
       const existingRes = await table.get(fenceKey);
       const existingFence = existingRes.found ? parseFenceRecord(existingRes.value) : null;
-      if (existingFence !== null && existingFence.version >= version) {
+      if (existingFence !== null && existingFence.version > version) {
+        // Mode C recovery: a newer version already won the fence, but a prior crashed attempt of
+        // `version` may have left zombie entries tagged with `version` — clean them via CAS rm.
+        await this.cleanupSupersededEntries(table, primaryKey, version, nextById);
         KEYSTONE_TRACE.emit("keystone-index", "index_apply", {
           index: def.name,
           primaryKey,
@@ -435,8 +466,42 @@ export class KeystoneIndexedTable<
         });
         return false;
       }
-      prevEntryKeys = existingFence?.entryKeys ?? [];
-      const nextFenceJson = serializeFenceRecord({ version, entryKeys: nextEntryKeys });
+      if (existingFence !== null && existingFence.version === version) {
+        if (existingFence.completed) {
+          KEYSTONE_TRACE.emit("keystone-index", "index_apply", {
+            index: def.name,
+            primaryKey,
+            version,
+            applied: false,
+          });
+          return false;
+        }
+        // Modes A & B recovery: resume an incomplete prior attempt of this exact version
+        // with its persisted pendingCleanup list so retries finish missing upserts & deletes.
+        cleanupKeys = existingFence.pendingCleanup;
+        wonFence = true;
+        break;
+      }
+
+      // Inherit BOTH previous entryKeys AND any uncleaned pendingCleanup from a crashed predecessor.
+      const inheritedCleanup = new Map<string, TupleKey>();
+      if (existingFence !== null) {
+        for (const k of existingFence.entryKeys) {
+          const id = entryKeyId(k);
+          if (!nextById.has(id)) inheritedCleanup.set(id, k);
+        }
+        for (const k of existingFence.pendingCleanup) {
+          const id = entryKeyId(k);
+          if (!nextById.has(id)) inheritedCleanup.set(id, k);
+        }
+      }
+      cleanupKeys = [...inheritedCleanup.values()];
+      const nextFenceJson = serializeFenceRecord({
+        version,
+        entryKeys: nextEntryKeys,
+        pendingCleanup: cleanupKeys,
+        completed: false,
+      });
       const condition: PutCondition =
         existingRes.found && existingRes.value !== undefined
           ? { expected: existingRes.value }
@@ -465,25 +530,41 @@ export class KeystoneIndexedTable<
     }
 
     // Step 3: Remove obsolete projected entries using Step 2 Atomic CAS `rm`.
-    for (const oldFullKey of prevEntryKeys) {
+    for (const oldFullKey of cleanupKeys) {
       if (nextById.has(entryKeyId(oldFullKey))) continue;
       await this.removeEntryIfOlder(table, oldFullKey, version);
     }
 
-    // Step 4: Post-write fence re-check. If a newer version won while we were writing entries,
-    // immediately clean up any zombie entries still tagged with our superseded `version`.
-    const postFenceRes = await table.get(fenceKey);
-    const postFence = postFenceRes.found ? parseFenceRecord(postFenceRes.value) : null;
-    if (postFence !== null && postFence.version > version) {
-      for (const entry of nextById.values()) {
-        const recordJson = serializeStoredEntryRecord({
-          v: version,
-          pk: primaryKey,
-          idx: entry.idxKey,
-          value: entry.payload,
-        });
-        await table.rm(entry.fullKey, { expected: recordJson });
+    // Step 4: Post-write fence re-check + mark completed.
+    // If a newer version won while we were writing entries, clean up any zombie entries
+    // still tagged with our superseded `version`. Otherwise mark fence completed & clear cleanup.
+    for (let attempt = 0; attempt < MAX_FENCE_CAS_ATTEMPTS; attempt++) {
+      const postFenceRes = await table.get(fenceKey);
+      const postFence = postFenceRes.found ? parseFenceRecord(postFenceRes.value) : null;
+      if (postFence !== null && postFence.version > version) {
+        await this.cleanupSupersededEntries(table, primaryKey, version, nextById);
+        break;
       }
+      if (
+        postFence !== null &&
+        postFence.version === version &&
+        !postFence.completed &&
+        postFenceRes.found &&
+        postFenceRes.value !== undefined
+      ) {
+        const doneFenceJson = serializeFenceRecord({
+          version,
+          entryKeys: nextEntryKeys,
+          pendingCleanup: [],
+          completed: true,
+        });
+        const swapped = await table.put(fenceKey, doneFenceJson, {
+          expected: postFenceRes.value,
+        });
+        if (swapped.swapped) break;
+        continue;
+      }
+      break;
     }
 
     KEYSTONE_TRACE.emit("keystone-index", "index_apply", {
@@ -493,6 +574,26 @@ export class KeystoneIndexedTable<
       applied: true,
     });
     return true;
+  }
+
+  private async cleanupSupersededEntries(
+    table: KeystoneIndexableTable,
+    primaryKey: TupleKey,
+    version: LamportVersion,
+    entries: ReadonlyMap<
+      string,
+      { readonly fullKey: TupleKey; readonly idxKey: TupleKey; readonly payload: JsonValue }
+    >,
+  ): Promise<void> {
+    for (const entry of entries.values()) {
+      const recordJson = serializeStoredEntryRecord({
+        v: version,
+        pk: primaryKey,
+        idx: entry.idxKey,
+        value: entry.payload,
+      });
+      await table.rm(entry.fullKey, { expected: recordJson });
+    }
   }
 
   private async upsertEntryIfNewer(

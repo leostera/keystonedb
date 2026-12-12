@@ -120,6 +120,11 @@ export const keystoneShardMigrations: DurableMigrations = [
     up: "ALTER TABLE keystone_meta ADD COLUMN watch_compacted_through INTEGER NOT NULL DEFAULT 0;",
     down: "ALTER TABLE keystone_meta DROP COLUMN watch_compacted_through;",
   },
+  {
+    name: "keystone_shard_0010_kv_bytes_dirty",
+    up: "ALTER TABLE keystone_meta ADD COLUMN kv_bytes_dirty INTEGER NOT NULL DEFAULT 0;",
+    down: "ALTER TABLE keystone_meta DROP COLUMN kv_bytes_dirty;",
+  },
 ];
 
 // Ordered SQLite migrations for KeystoneRouterDO.

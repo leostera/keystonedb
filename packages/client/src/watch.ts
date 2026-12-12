@@ -544,7 +544,13 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
           this.cache.learn(hi, rightShardId);
           let nextAttach: Promise<void> | undefined;
           if (this.endBound === null || hi.lt(this.endBound)) {
-            nextAttach = this.attachShard(rightShardId, attachAfterVersion);
+            // Never forward shard L's independent post-split Lamport clock onto an unobserved
+            // sibling R: use R's own known cursor, or 0 during reconnect so R replays or resyncs.
+            const rightAfter =
+              attachAfterVersion !== undefined
+                ? (this.lastVersionByShard.get(rightShardId) ?? LamportVersion.ZERO)
+                : undefined;
+            nextAttach = this.attachShard(rightShardId, rightAfter);
           }
           if (this.prefix.gte(hi)) {
             this.detachShard(shardId, "moved");
@@ -605,7 +611,11 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         const rightShardId = ShardId.parse(frame.rightShardId);
         this.cache.learn(splitKey, rightShardId);
         this.detachShard(shardId, "moved");
-        return this.attachShard(rightShardId, attachAfterVersion);
+        const rightAfter =
+          attachAfterVersion !== undefined
+            ? (this.lastVersionByShard.get(rightShardId) ?? LamportVersion.ZERO)
+            : undefined;
+        return this.attachShard(rightShardId, rightAfter);
       }
       case "resync_required": {
         const currentVersion = LamportVersion.parse(frame.currentVersion);

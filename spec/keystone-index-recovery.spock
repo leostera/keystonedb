@@ -1,0 +1,450 @@
+// KEYSTONE Crash-Recoverable Secondary Index Fence Protocol (R6-BUG 4).
+//
+// Models a single primary key's secondary index projection across 2 distinct
+// index entry slots (Slot 0, Slot 1) and versions 1..MAX_VER under:
+//   - Concurrent / out-of-order workers executing the 4-step applyProjectionEvent protocol
+//   - Arbitrary crashes mid-upsert (Mode A), mid-delete (Mode B), and pre-Step-4 after overtake (Mode C)
+//   - Outbox retries re-executing failed events (apply-before-ack discipline)
+//
+// Proves that persisting `pending_cleanup` + `completed` in FenceRecord and running
+// conditional CAS zombie cleanup on superseded retries guarantees:
+//   Once all versions 1..highest_ver have been ACKed (no in-flight workers, all outbox drained),
+//   the secondary index entry table equals the EXACT projection of `highest_ver`
+//   (zero missing entries, zero zombie entries)!
+
+const MAX_VER: Int;
+const RETRY_RESUMES_INCOMPLETE: Bool;   // Mode A fix: fence.ver == v && !completed resumes instead of skipping
+const PERSIST_PENDING_CLEANUP: Bool;    // Mode B fix: fence preserves pending_cleanup across retries & overwrites
+const CLEANUP_ON_SUPERSEDED_RETRY: Bool;// Mode C fix: fence.ver > v runs conditional CAS rm(expected: v) before returning
+
+type Ver = 1..=MAX_VER;
+type Slot = 0..2;
+
+// For version v, its target projection is a subset of {Slot 0, Slot 1}.
+// We model: v=1 projects {0, 1}, v=2 projects {} (rm) or {1}, etc., parameterized per version.
+struct EntryCell {
+    present: Bool,
+    ver: Int,
+}
+
+type WorkerPhase =
+    | WIdle
+    | WUpserting { ver: Ver, target0: Bool, target1: Bool, clean0: Bool, clean1: Bool }
+    | WDeleting { ver: Ver, target0: Bool, target1: Bool, clean0: Bool, clean1: Bool }
+    | WPostCheck { ver: Ver, target0: Bool, target1: Bool }
+
+struct World {
+    // Fence record on ["fence", ...pk]
+    fence_ver: Int,
+    fence_entry0: Bool,
+    fence_entry1: Bool,
+    fence_clean0: Bool,
+    fence_clean1: Bool,
+    fence_completed: Bool,
+
+    // Secondary index entry rows ["entry", slot, ...pk]
+    cell0: EntryCell,
+    cell1: EntryCell,
+
+    // Version targets (chosen once when emitted into outbox)
+    emitted: Map<Ver, Bool>,
+    acked: Map<Ver, Bool>,
+    ver_target0: Map<Ver, Bool>,
+    ver_target1: Map<Ver, Bool>,
+    highest_ver: Int,
+
+    // Two concurrent workers (allows v1 & v2 to interleave & overtake!)
+    w0: WorkerPhase,
+    w1: WorkerPhase,
+}
+
+fn bounds_ok() -> Bool {
+    MAX_VER >= 2
+}
+
+impl World {
+    action init() -> World {
+        World {
+            fence_ver: 0,
+            fence_entry0: false,
+            fence_entry1: false,
+            fence_clean0: false,
+            fence_clean1: false,
+            fence_completed: true,
+            cell0: EntryCell { present: false, ver: 0 },
+            cell1: EntryCell { present: false, ver: 0 },
+            emitted: { v -> false for v: Ver },
+            acked: { v -> false for v: Ver },
+            ver_target0: { v -> false for v: Ver },
+            ver_target1: { v -> false for v: Ver },
+            highest_ver: 0,
+            w0: WIdle,
+            w1: WIdle,
+        }
+    }
+
+    // Primary shard commits next monotonic version v with target projection (t0, t1).
+    action emit_version(self, t0: Bool, t1: Bool) -> World {
+        let next_v = self.highest_ver + 1;
+        require next_v <= MAX_VER;
+        Self {
+            ..self,
+            emitted: self.emitted.update(next_v, true),
+            ver_target0: self.ver_target0.update(next_v, t0),
+            ver_target1: self.ver_target1.update(next_v, t1),
+            highest_ver: next_v,
+        }
+    }
+
+    fn worker_running_ver(w: WorkerPhase, v: Ver) -> Bool {
+        match w {
+            WIdle => false,
+            WUpserting { ver, .. } => ver == v,
+            WDeleting { ver, .. } => ver == v,
+            WPostCheck { ver, .. } => ver == v,
+        }
+    }
+
+    // Worker w starts Step 1 (Fence CAS) for an unacked outbox version v.
+    // Distinct versions (v1 vs v2) may execute concurrently and overtake each other arbitrarily;
+    // a retry of the SAME version v runs only after a prior attempt of v crashed.
+    action start_apply_w0(self, v: Ver) -> World {
+        require self.w0 == WIdle;
+        require !World::worker_running_ver(self.w1, v);
+        require self.emitted[v] && !self.acked[v];
+        let t0 = self.ver_target0[v];
+        let t1 = self.ver_target1[v];
+
+        if self.fence_ver > v {
+            // Superseded! Mode C: conditionally delete zombie cells still tagged with v.
+            let next_c0 = if CLEANUP_ON_SUPERSEDED_RETRY && t0 && self.cell0.present && self.cell0.ver == v {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell0 };
+            let next_c1 = if CLEANUP_ON_SUPERSEDED_RETRY && t1 && self.cell1.present && self.cell1.ver == v {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell1 };
+            Self {
+                ..self,
+                cell0: next_c0,
+                cell1: next_c1,
+                acked: self.acked.update(v, true),
+            }
+        } else if self.fence_ver == v {
+            if self.fence_completed || !RETRY_RESUMES_INCOMPLETE {
+                // Already completed (or buggy skip on incomplete!) -> ACK
+                Self { ..self, acked: self.acked.update(v, true) }
+            } else {
+                // Resume incomplete same-version attempt with persisted pending_cleanup!
+                let c0 = if PERSIST_PENDING_CLEANUP { self.fence_clean0 } else { false };
+                let c1 = if PERSIST_PENDING_CLEANUP { self.fence_clean1 } else { false };
+                Self {
+                    ..self,
+                    w0: WUpserting { ver: v, target0: t0, target1: t1, clean0: c0, clean1: c1 },
+                }
+            }
+        } else {
+            // fence_ver < v: win fence CAS!
+            let inherited0 = self.fence_entry0 || (PERSIST_PENDING_CLEANUP && self.fence_clean0);
+            let inherited1 = self.fence_entry1 || (PERSIST_PENDING_CLEANUP && self.fence_clean1);
+            let c0 = inherited0 && !t0;
+            let c1 = inherited1 && !t1;
+            Self {
+                ..self,
+                fence_ver: v,
+                fence_entry0: t0,
+                fence_entry1: t1,
+                fence_clean0: if PERSIST_PENDING_CLEANUP { c0 } else { false },
+                fence_clean1: if PERSIST_PENDING_CLEANUP { c1 } else { false },
+                fence_completed: false,
+                w0: WUpserting { ver: v, target0: t0, target1: t1, clean0: c0, clean1: c1 },
+            }
+        }
+    }
+
+    action start_apply_w1(self, v: Ver) -> World {
+        require self.w1 == WIdle;
+        require !World::worker_running_ver(self.w0, v);
+        require self.emitted[v] && !self.acked[v];
+        let t0 = self.ver_target0[v];
+        let t1 = self.ver_target1[v];
+
+        if self.fence_ver > v {
+            let next_c0 = if CLEANUP_ON_SUPERSEDED_RETRY && t0 && self.cell0.present && self.cell0.ver == v {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell0 };
+            let next_c1 = if CLEANUP_ON_SUPERSEDED_RETRY && t1 && self.cell1.present && self.cell1.ver == v {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell1 };
+            Self {
+                ..self,
+                cell0: next_c0,
+                cell1: next_c1,
+                acked: self.acked.update(v, true),
+            }
+        } else if self.fence_ver == v {
+            if self.fence_completed || !RETRY_RESUMES_INCOMPLETE {
+                Self { ..self, acked: self.acked.update(v, true) }
+            } else {
+                let c0 = if PERSIST_PENDING_CLEANUP { self.fence_clean0 } else { false };
+                let c1 = if PERSIST_PENDING_CLEANUP { self.fence_clean1 } else { false };
+                Self {
+                    ..self,
+                    w1: WUpserting { ver: v, target0: t0, target1: t1, clean0: c0, clean1: c1 },
+                }
+            }
+        } else {
+            let inherited0 = self.fence_entry0 || (PERSIST_PENDING_CLEANUP && self.fence_clean0);
+            let inherited1 = self.fence_entry1 || (PERSIST_PENDING_CLEANUP && self.fence_clean1);
+            let c0 = inherited0 && !t0;
+            let c1 = inherited1 && !t1;
+            Self {
+                ..self,
+                fence_ver: v,
+                fence_entry0: t0,
+                fence_entry1: t1,
+                fence_clean0: if PERSIST_PENDING_CLEANUP { c0 } else { false },
+                fence_clean1: if PERSIST_PENDING_CLEANUP { c1 } else { false },
+                fence_completed: false,
+                w1: WUpserting { ver: v, target0: t0, target1: t1, clean0: c0, clean1: c1 },
+            }
+        }
+    }
+
+    // Step 2a: upsert slot 0 if cell0 absent or cell0.ver < v.
+    action upsert0_w0(self) -> World {
+        require let WUpserting { ver, target0, .. } = self.w0;
+        require target0;
+        let next_c0 = if !self.cell0.present || self.cell0.ver < ver {
+            EntryCell { present: true, ver }
+        } else { self.cell0 };
+        Self { ..self, cell0: next_c0 }
+    }
+
+    action upsert1_w0(self) -> World {
+        require let WUpserting { ver, target1, .. } = self.w0;
+        require target1;
+        let next_c1 = if !self.cell1.present || self.cell1.ver < ver {
+            EntryCell { present: true, ver }
+        } else { self.cell1 };
+        Self { ..self, cell1: next_c1 }
+    }
+
+    // Advance w0 from WUpserting -> WDeleting only once all target slots are >= ver.
+    action finish_upserts_w0(self) -> World {
+        require let WUpserting { ver, target0, target1, clean0, clean1 } = self.w0;
+        require !target0 || (self.cell0.present && self.cell0.ver >= ver) || self.fence_ver > ver;
+        require !target1 || (self.cell1.present && self.cell1.ver >= ver) || self.fence_ver > ver;
+        Self { ..self, w0: WDeleting { ver, target0, target1, clean0, clean1 } }
+    }
+
+    // Step 3: delete obsolete slots if present and ver < v.
+    action delete0_w0(self) -> World {
+        require let WDeleting { ver, clean0, .. } = self.w0;
+        require clean0;
+        let next_c0 = if self.cell0.present && self.cell0.ver < ver {
+            EntryCell { present: false, ver: 0 }
+        } else { self.cell0 };
+        Self { ..self, cell0: next_c0 }
+    }
+
+    action delete1_w0(self) -> World {
+        require let WDeleting { ver, clean1, .. } = self.w0;
+        require clean1;
+        let next_c1 = if self.cell1.present && self.cell1.ver < ver {
+            EntryCell { present: false, ver: 0 }
+        } else { self.cell1 };
+        Self { ..self, cell1: next_c1 }
+    }
+
+    action finish_deletes_w0(self) -> World {
+        require let WDeleting { ver, target0, target1, clean0, clean1 } = self.w0;
+        require !clean0 || !self.cell0.present || self.cell0.ver >= ver;
+        require !clean1 || !self.cell1.present || self.cell1.ver >= ver;
+        Self { ..self, w0: WPostCheck { ver, target0, target1 } }
+    }
+
+    // Step 4: post-write fence re-check + mark completed (or clean zombies if overtaken) + ACK.
+    action post_check_w0(self) -> World {
+        require let WPostCheck { ver, target0, target1 } = self.w0;
+        if self.fence_ver > ver {
+            let next_c0 = if target0 && self.cell0.present && self.cell0.ver == ver {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell0 };
+            let next_c1 = if target1 && self.cell1.present && self.cell1.ver == ver {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell1 };
+            Self {
+                ..self,
+                cell0: next_c0,
+                cell1: next_c1,
+                w0: WIdle,
+                acked: self.acked.update(ver, true),
+            }
+        } else {
+            Self {
+                ..self,
+                fence_clean0: false,
+                fence_clean1: false,
+                fence_completed: true,
+                w0: WIdle,
+                acked: self.acked.update(ver, true),
+            }
+        }
+    }
+
+    // Crash w0 at ANY point mid-apply (does NOT ACK outbox -> version remains retriable!).
+    action crash_w0(self) -> World {
+        require self.w0 != WIdle;
+        Self { ..self, w0: WIdle }
+    }
+
+    // Mirror transitions for concurrent worker w1.
+    action upsert0_w1(self) -> World {
+        require let WUpserting { ver, target0, .. } = self.w1;
+        require target0;
+        let next_c0 = if !self.cell0.present || self.cell0.ver < ver {
+            EntryCell { present: true, ver }
+        } else { self.cell0 };
+        Self { ..self, cell0: next_c0 }
+    }
+
+    action upsert1_w1(self) -> World {
+        require let WUpserting { ver, target1, .. } = self.w1;
+        require target1;
+        let next_c1 = if !self.cell1.present || self.cell1.ver < ver {
+            EntryCell { present: true, ver }
+        } else { self.cell1 };
+        Self { ..self, cell1: next_c1 }
+    }
+
+    action finish_upserts_w1(self) -> World {
+        require let WUpserting { ver, target0, target1, clean0, clean1 } = self.w1;
+        require !target0 || (self.cell0.present && self.cell0.ver >= ver) || self.fence_ver > ver;
+        require !target1 || (self.cell1.present && self.cell1.ver >= ver) || self.fence_ver > ver;
+        Self { ..self, w1: WDeleting { ver, target0, target1, clean0, clean1 } }
+    }
+
+    action delete0_w1(self) -> World {
+        require let WDeleting { ver, clean0, .. } = self.w1;
+        require clean0;
+        let next_c0 = if self.cell0.present && self.cell0.ver < ver {
+            EntryCell { present: false, ver: 0 }
+        } else { self.cell0 };
+        Self { ..self, cell0: next_c0 }
+    }
+
+    action delete1_w1(self) -> World {
+        require let WDeleting { ver, clean1, .. } = self.w1;
+        require clean1;
+        let next_c1 = if self.cell1.present && self.cell1.ver < ver {
+            EntryCell { present: false, ver: 0 }
+        } else { self.cell1 };
+        Self { ..self, cell1: next_c1 }
+    }
+
+    action finish_deletes_w1(self) -> World {
+        require let WDeleting { ver, target0, target1, clean0, clean1 } = self.w1;
+        require !clean0 || !self.cell0.present || self.cell0.ver >= ver;
+        require !clean1 || !self.cell1.present || self.cell1.ver >= ver;
+        Self { ..self, w1: WPostCheck { ver, target0, target1 } }
+    }
+
+    action post_check_w1(self) -> World {
+        require let WPostCheck { ver, target0, target1 } = self.w1;
+        if self.fence_ver > ver {
+            let next_c0 = if target0 && self.cell0.present && self.cell0.ver == ver {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell0 };
+            let next_c1 = if target1 && self.cell1.present && self.cell1.ver == ver {
+                EntryCell { present: false, ver: 0 }
+            } else { self.cell1 };
+            Self {
+                ..self,
+                cell0: next_c0,
+                cell1: next_c1,
+                w1: WIdle,
+                acked: self.acked.update(ver, true),
+            }
+        } else {
+            Self {
+                ..self,
+                fence_clean0: false,
+                fence_clean1: false,
+                fence_completed: true,
+                w1: WIdle,
+                acked: self.acked.update(ver, true),
+            }
+        }
+    }
+
+    action crash_w1(self) -> World {
+        require self.w1 != WIdle;
+        Self { ..self, w1: WIdle }
+    }
+
+    action next(self) -> World {
+        any {
+            any t0: Bool, t1: Bool { self.emit_version(t0, t1) },
+            any v: Ver { self.start_apply_w0(v) },
+            any v: Ver { self.start_apply_w1(v) },
+            self.upsert0_w0(),
+            self.upsert1_w0(),
+            self.finish_upserts_w0(),
+            self.delete0_w0(),
+            self.delete1_w0(),
+            self.finish_deletes_w0(),
+            self.post_check_w0(),
+            self.crash_w0(),
+            self.upsert0_w1(),
+            self.upsert1_w1(),
+            self.finish_upserts_w1(),
+            self.delete0_w1(),
+            self.delete1_w1(),
+            self.finish_deletes_w1(),
+            self.post_check_w1(),
+            self.crash_w1(),
+        }
+    }
+
+    // Core safety & convergence invariant:
+    // Whenever all emitted outbox versions are ACKed and no worker is in flight,
+    // the secondary index cells MUST equal the exact projection of highest_ver
+    // (zero missing entries AND zero zombie entries)!
+    fn exact_projection_when_drained(self) -> Bool {
+        let drained = self.w0 == WIdle && self.w1 == WIdle &&
+            all v: Ver { !self.emitted[v] || self.acked[v] };
+        !drained || self.highest_ver == 0 || (
+            self.cell0.present == self.ver_target0[self.highest_ver] &&
+            self.cell1.present == self.ver_target1[self.highest_ver]
+        )
+    }
+}
+
+model small {
+    const MAX_VER = 2;
+    const RETRY_RESUMES_INCOMPLETE = true;
+    const PERSIST_PENDING_CLEANUP = true;
+    const CLEANUP_ON_SUPERSEDED_RETRY = true;
+    init = World::init;
+    next = World::next;
+    invariants = [World::exact_projection_when_drained];
+    deadlock = false;
+}
+
+model bug_mode_a_skip_incomplete_retry {
+    ..small;
+    const RETRY_RESUMES_INCOMPLETE = false;
+    expect = invariant(World::exact_projection_when_drained);
+}
+
+model bug_mode_b_lost_pending_cleanup {
+    ..small;
+    const PERSIST_PENDING_CLEANUP = false;
+    expect = invariant(World::exact_projection_when_drained);
+}
+
+model bug_mode_c_superseded_retry_leaks_zombie {
+    ..small;
+    const CLEANUP_ON_SUPERSEDED_RETRY = false;
+    expect = invariant(World::exact_projection_when_drained);
+}

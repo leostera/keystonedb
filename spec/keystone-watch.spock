@@ -22,6 +22,7 @@ const SPLIT_WAITS_FOR_LEFT_DRAIN: Bool;  // bug toggle: FIFO WebSocket delivers 
 const COMPACT_EMITS_RESYNC: Bool;        // bug toggle: emit resync_required when afterVersion < compacted_through
 const SUBSCRIBE_AWAITS_READY: Bool;      // bug toggle: open() awaits full ready/moved handshake before resolving
 const SPLIT_USES_BEGIN_CLOCK: Bool;      // bug toggle: resumeVersion uses R's initial (beginSplit) clock, not L's post-write commitSplit clock
+const RECONNECT_RESETS_NEW_SIBLING_CLOCK: Bool; // bug toggle: reconnect discovering new sibling R never forwards L's post-split clock
 
 const SHARDS: Int = KEYS;
 
@@ -336,7 +337,7 @@ impl World {
         require sh.active;
         require let SubAttached { cursor } = self.sub[s];
 
-        if cursor < sh.compacted_through {
+        if cursor < sh.compacted_through || (RECONNECT_RESETS_NEW_SIBLING_CLOCK && cursor > sh.version_clock) {
             if COMPACT_EMITS_RESYNC {
                 Self {
                     ..self,
@@ -365,6 +366,28 @@ impl World {
         }
     }
 
+    // Reconnect on shard s after missing a split notice: s's ready frame reveals a newly split
+    // right sibling r while subscriber is still SubDetached on r.
+    // Safe path (RECONNECT_RESETS_NEW_SIBLING_CLOCK): attaches r at 0 (triggering replay or resync_required).
+    // Bug path (!RECONNECT_RESETS_NEW_SIBLING_CLOCK): forwards s's independent post-split cursor onto r!
+    action reconnect_discover_sibling(self, s: Shard, r: Shard) -> World {
+        let sh = self.shards[s];
+        let rh = self.shards[r];
+        require sh.active && rh.active && s != r;
+        require let SubAttached { cursor: left_cursor } = self.sub[s];
+        require self.sub[r] == SubDetached;
+        require exists n in sh.split_notices { n.right == r && left_cursor >= n.resume_after };
+        let next_cursor = if RECONNECT_RESETS_NEW_SIBLING_CLOCK { 0 } else { left_cursor };
+        let next_resync = self.resync_required || (
+            RECONNECT_RESETS_NEW_SIBLING_CLOCK && (next_cursor < rh.compacted_through || next_cursor > rh.version_clock)
+        );
+        Self {
+            ..self,
+            sub: self.sub.update(r, SubAttached { cursor: if next_resync { rh.version_clock } else { next_cursor } }),
+            resync_required: next_resync,
+        }
+    }
+
     action next(self) -> World {
         any {
             self.open_subscribe(),
@@ -375,6 +398,7 @@ impl World {
                     self.commit_split(s),
                     any r: Shard, rv: 0..=MAX_VER { self.receive_split_notice(s, r, rv) },
                     self.attach_right_after_split(s),
+                    any r: Shard { self.reconnect_discover_sibling(s, r) },
                     any k: Key, v: 1..=MAX_VER { self.deliver_next(s, k, v) },
                 }
             },
@@ -432,6 +456,7 @@ model small {
     const COMPACT_EMITS_RESYNC = true;
     const SUBSCRIBE_AWAITS_READY = true;
     const SPLIT_USES_BEGIN_CLOCK = true;
+    const RECONNECT_RESETS_NEW_SIBLING_CLOCK = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -470,5 +495,11 @@ model bug_subscribe_returns_before_ready {
 model bug_split_uses_commit_clock {
     ..small;
     const SPLIT_USES_BEGIN_CLOCK = false;
+    expect = invariant(World::gap_free_or_resync);
+}
+
+model bug_reconnect_cross_shard_clock {
+    ..small;
+    const RECONNECT_RESETS_NEW_SIBLING_CLOCK = false;
     expect = invariant(World::gap_free_or_resync);
 }
