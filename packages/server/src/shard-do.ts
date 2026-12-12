@@ -57,6 +57,7 @@ import {
 } from "durability";
 import { DurabilityRouting } from "durability/routing";
 import type { KeystoneMigrationStorage, DurabilityMigrationResult } from "./migrations.js";
+import { KeystoneOutboxDrainerDO } from "./drainer-do.js";
 import { KeystoneRouterCore } from "./router-core.js";
 import {
   DurabilityShard,
@@ -851,7 +852,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const scopedNs = jurisdiction !== null ? drainerNs.jurisdiction(jurisdiction) : drainerNs;
     this.ctx.waitUntil(
       scopedNs
-        .getByName(`dots:drainer:${table}`)
+        .getByName(KeystoneOutboxDrainerDO.nameFor(table))
         .notifyPending(table, jurisdiction)
         .catch(() => {
           // Best-effort wake; drainer retries durably once notified.

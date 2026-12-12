@@ -12,7 +12,8 @@ import {
   type JsonValue,
   type TupleKey,
 } from "@keystonedb/shared";
-import { env, SELF } from "cloudflare:test";
+import { KeystoneOutboxDrainerDO, KeystoneShardDO } from "@keystonedb/server";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 
 type KeystoneRpcTableHandle = ReturnType<NonNullable<typeof env.KEYSTONE>["open"]>;
@@ -138,4 +139,41 @@ it("exposes multi-shard outbox RPC and HTTP routes across live shard splits", as
     const readBody = (await readRes.json()) as { entries: unknown[] };
     expect(readBody.entries).toHaveLength(0);
   }
+});
+
+it("wakes KEYSTONE_OUTBOX_DRAINER using KeystoneOutboxDrainerDO.nameFor(table)", async () => {
+  const tableName = "outbox-drainer-name-regression";
+  const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(tableName));
+
+  const notifiedNames: string[] = [];
+  await runInDurableObject(rootStub, async (instance) => {
+    const shard = instance as KeystoneShardDO;
+    const internal = shard as unknown as {
+      env: Record<string, unknown>;
+      maybeNotifyOutboxDrainer: (nowMs: number, table: string, urgent: boolean) => void;
+    };
+    const originalEnv = internal.env;
+    internal.env = {
+      ...originalEnv,
+      KEYSTONE_OUTBOX_DRAINER: {
+        getByName(name: string) {
+          notifiedNames.push(name);
+          return {
+            notifyPending: async () => true,
+          };
+        },
+        jurisdiction() {
+          return this;
+        },
+      },
+    };
+    try {
+      internal.maybeNotifyOutboxDrainer(Date.now(), tableName, true);
+    } finally {
+      internal.env = originalEnv;
+    }
+  });
+
+  expect(notifiedNames).toEqual([KeystoneOutboxDrainerDO.nameFor(tableName)]);
+  expect(notifiedNames[0]).toBe(`keystone:drainer:${tableName}`);
 });
