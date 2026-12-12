@@ -223,6 +223,7 @@ export class KeystoneShardCore {
   private hotMetaLoaded = false;
   private cachedKvBytes = 0;
   private cachedVersionClock: LamportVersion = LamportVersion.parse(0);
+  private persistedVersionClock: LamportVersion = LamportVersion.parse(0);
   private cachedOutboxEnabled = false;
   private cachedWatchCompactedThrough: LamportVersion = LamportVersion.parse(0);
   private cachedTableName: TableName | null = null;
@@ -278,6 +279,7 @@ export class KeystoneShardCore {
 
   private invalidateHotMeta(): void {
     this.hotMetaLoaded = false;
+    this.persistedVersionClock = LamportVersion.ZERO;
     this.cachedWatchLogCount = null;
     this.unflushedMetaWrites = 0;
     this.unflushedMetaBytes = 0;
@@ -336,6 +338,7 @@ export class KeystoneShardCore {
       toNumber(maxOutboxRow["max_v"]),
       maxKvVersion,
     );
+    this.persistedVersionClock = LamportVersion.parse(persistedClock);
     this.cachedVersionClock = LamportVersion.parse(recoveredClock);
     this.cachedOutboxEnabled = toNumber(row["outbox_enabled"]) !== 0;
     this.cachedWatchCompactedThrough = LamportVersion.parse(
@@ -368,6 +371,7 @@ export class KeystoneShardCore {
       this.cachedOutboxEnabled ? 1 : 0,
       this.cachedWatchCompactedThrough,
     );
+    this.persistedVersionClock = this.cachedVersionClock;
     this.kvBytesDirtyPersisted = keepDirty;
     this.unflushedMetaWrites = 0;
     this.unflushedMetaBytes = 0;
@@ -498,6 +502,59 @@ export class KeystoneShardCore {
   splitEpoch(): StatsEpoch {
     const row = this.sql.exec("SELECT split_epoch FROM keystone_meta WHERE id = 1").one();
     return StatsEpoch.parse(toNumber(row["split_epoch"]));
+  }
+
+  // Advance split_epoch when a scheduled durable split completes as a no-op (e.g. a shard
+  // shrank below 2 rows or held only 1 colocation group), preventing permanent lockout of
+  // future auto-split calls keyed by `split:${table}:${epoch}`.
+  bumpSplitEpoch(): StatsEpoch {
+    return this.runMutatingTx(() => {
+      this.sql.exec("UPDATE keystone_meta SET split_epoch = split_epoch + 1 WHERE id = 1");
+      return this.splitEpoch();
+    });
+  }
+
+  // O(1) check (2 B-tree seeks) for whether this shard holds keys in at least 2 distinct
+  // colocation groups (or >= 2 rows when colocationDepth is unset).
+  hasMultipleColocationGroups(): boolean {
+    const depth = this.colocationDepth();
+    if (depth === null) {
+      return this.rowCount() >= 2;
+    }
+    const firstRow = this.sql
+      .exec("SELECT key FROM keystone_kv ORDER BY key ASC LIMIT 1")
+      .toArray()[0];
+    if (firstRow === undefined) return false;
+    const firstGroup = toTerm(firstRow["key"]).prefixOfDepth(depth);
+    if (firstGroup === null) return false;
+    const range = Cursor.prefixRange(firstGroup);
+    if (range.end === null) return false;
+    return (
+      this.sql
+        .exec("SELECT 1 FROM keystone_kv WHERE key >= ? LIMIT 1", range.end.toBytes())
+        .toArray().length > 0
+    );
+  }
+
+  // O(1) helper (2 B-tree seeks): when colocationDepth is set and every row on this shard
+  // belongs to a single colocation group, returns that group's prefix; otherwise returns null
+  // (either empty shard or >= 2 groups).
+  soleColocationGroup(): OrderedTerm | null {
+    const depth = this.colocationDepth();
+    if (depth === null) return null;
+    const firstRow = this.sql
+      .exec("SELECT key FROM keystone_kv ORDER BY key ASC LIMIT 1")
+      .toArray()[0];
+    if (firstRow === undefined) return null;
+    const firstGroup = toTerm(firstRow["key"]).prefixOfDepth(depth);
+    if (firstGroup === null) return null;
+    const range = Cursor.prefixRange(firstGroup);
+    if (range.end === null) return firstGroup;
+    const hasAnother =
+      this.sql
+        .exec("SELECT 1 FROM keystone_kv WHERE key >= ? LIMIT 1", range.end.toBytes())
+        .toArray().length > 0;
+    return hasAnother ? null : firstGroup;
   }
 
   kvBytes(): number {
@@ -1629,9 +1686,15 @@ export class KeystoneShardCore {
       );
       this.unflushedMetaWrites += 1;
       this.unflushedMetaBytes += removedBytes;
+      // Preserve ABA-safe Lamport monotonicity across DO eviction: deleting a row removes its
+      // version from keystone_kv, so flush version_clock unless watch_log or outbox persisted it.
+      const versionPersistedElsewhere = recordWatchLog || shouldOutbox;
+      const needsClockFlush =
+        !versionPersistedElsewhere && this.cachedVersionClock > this.persistedVersionClock;
       if (
         outboxFlipped ||
         watchRequestedFlush ||
+        needsClockFlush ||
         this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
         this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
       ) {
@@ -1771,37 +1834,54 @@ export class KeystoneShardCore {
         return { ok: false, code: "RETRY" };
       }
 
+      // Shared per-transaction row cache so every distinct key is SELECTed from keystone_kv
+      // at most ONCE across Phase 1 (checks), Phase 2 (overload pre-check), and Phase 3 (apply).
+      interface TxRowState {
+        rawValue: EncodedValue | null;
+        version: LamportVersion | null;
+        expiresAtMs: number | null;
+        isLive: boolean;
+      }
+      const rowCache = new Map<string, TxRowState>();
+      const readTxRow = (key: OrderedTerm): TxRowState => {
+        const keyHex = key.toHex();
+        const cached = rowCache.get(keyHex);
+        if (cached !== undefined) return cached;
+        const rawRow = this.sql
+          .exec(
+            "SELECT value, version, expires_at_ms FROM keystone_kv WHERE key = ?",
+            key.toBytes(),
+          )
+          .toArray()[0];
+        const rawValue = rawRow !== undefined ? toEncodedValue(rawRow["value"]) : null;
+        const version =
+          rawRow !== undefined ? LamportVersion.parse(toNumber(rawRow["version"])) : null;
+        const expiresAtMs = rawRow !== undefined ? toNullableNumber(rawRow["expires_at_ms"]) : null;
+        const isLive = rawValue !== null && (expiresAtMs === null || expiresAtMs > now);
+        const state: TxRowState = { rawValue, version, expiresAtMs, isLive };
+        rowCache.set(keyHex, state);
+        return state;
+      };
+
       // Phase 1: Evaluate all preconditions against live (non-expired) state before ANY write.
       for (let i = 0; i < checks.length; i += 1) {
         const check = checks[i];
         if (check === undefined) continue;
-        const rows = this.sql
-          .exec(
-            "SELECT value, version, expires_at_ms FROM keystone_kv WHERE key = ?",
-            check.key.toBytes(),
-          )
-          .toArray();
-        const rawRow = rows[0];
-        const rawValue = rawRow !== undefined ? toEncodedValue(rawRow["value"]) : null;
-        const rawVersion =
-          rawRow !== undefined ? LamportVersion.parse(toNumber(rawRow["version"])) : undefined;
-        const rawExpiresAt =
-          rawRow !== undefined ? toNullableNumber(rawRow["expires_at_ms"]) : null;
-        const isLive = rawValue !== null && (rawExpiresAt === null || rawExpiresAt > now);
+        const row = readTxRow(check.key);
 
         let passed = false;
         switch (check.kind) {
           case "ifAbsent":
-            passed = !isLive;
+            passed = !row.isLive;
             break;
           case "ifExists":
-            passed = isLive;
+            passed = row.isLive;
             break;
           case "expected":
-            passed = isLive && rawValue.equals(check.expected);
+            passed = row.isLive && row.rawValue !== null && row.rawValue.equals(check.expected);
             break;
           case "expectedVersion":
-            passed = isLive && rawVersion === check.expectedVersion;
+            passed = row.isLive && row.version === check.expectedVersion;
             break;
         }
         if (!passed) {
@@ -1811,10 +1891,10 @@ export class KeystoneShardCore {
             conflict: {
               checkIndex: i,
               key: check.key,
-              found: isLive,
-              value: isLive ? rawValue : null,
-              ...(isLive && rawVersion !== undefined ? { version: rawVersion } : {}),
-              ...(isLive && rawExpiresAt !== null ? { expiresAtMs: rawExpiresAt } : {}),
+              found: row.isLive,
+              value: row.isLive ? row.rawValue : null,
+              ...(row.isLive && row.version !== null ? { version: row.version } : {}),
+              ...(row.isLive && row.expiresAtMs !== null ? { expiresAtMs: row.expiresAtMs } : {}),
             },
           };
         }
@@ -1830,42 +1910,43 @@ export class KeystoneShardCore {
       }
 
       // Phase 2: Pre-check maxBytes & maxOutboxRows BEFORE any mutation (all-or-nothing overload).
-      const simulatedRowBytes = new Map<string, number>();
-      let netDeltaBytes = 0;
-      let anyOutboxRequested = false;
-      let estimatedOutboxWrites = 0;
       const existingOutboxEnabled = this.cachedOutboxEnabled;
+      const anyOutboxRequested = ops.some((op) => op.recordOutbox === true);
+      const outboxFlipped = anyOutboxRequested && !existingOutboxEnabled;
+      const shouldOutbox = anyOutboxRequested || existingOutboxEnabled;
+
+      const simulatedState = new Map<string, { bytes: number; isLive: boolean }>();
+      let netDeltaBytes = 0;
+      let estimatedOutboxWrites = 0;
 
       for (const op of ops) {
-        if (op.recordOutbox === true) {
-          anyOutboxRequested = true;
-        }
         const keyHex = op.key.toHex();
-        let curBytes = simulatedRowBytes.get(keyHex);
-        if (curBytes === undefined) {
-          const row = this.sql
-            .exec("SELECT value FROM keystone_kv WHERE key = ?", op.key.toBytes())
-            .toArray()[0];
-          curBytes =
-            row !== undefined ? op.key.byteLength + toEncodedValue(row["value"]).byteLength : 0;
-          simulatedRowBytes.set(keyHex, curBytes);
+        let sim = simulatedState.get(keyHex);
+        if (sim === undefined) {
+          const row = readTxRow(op.key);
+          sim = {
+            bytes: row.rawValue !== null ? op.key.byteLength + row.rawValue.byteLength : 0,
+            isLive: row.isLive,
+          };
+          simulatedState.set(keyHex, sim);
         }
         if (op.op === "put") {
           const nextBytes = op.key.byteLength + op.value.byteLength;
-          netDeltaBytes += nextBytes - curBytes;
-          simulatedRowBytes.set(keyHex, nextBytes);
-          if (op.recordOutbox === true || existingOutboxEnabled || anyOutboxRequested) {
+          netDeltaBytes += nextBytes - sim.bytes;
+          const opExpiresAt =
+            op.expiresAtMs !== undefined && op.expiresAtMs !== null ? op.expiresAtMs : null;
+          sim.bytes = nextBytes;
+          sim.isLive = opExpiresAt === null || opExpiresAt > now;
+          if (shouldOutbox) {
             estimatedOutboxWrites += 1;
           }
         } else {
-          netDeltaBytes -= curBytes;
-          simulatedRowBytes.set(keyHex, 0);
-          if (
-            curBytes > 0 &&
-            (op.recordOutbox === true || existingOutboxEnabled || anyOutboxRequested)
-          ) {
+          netDeltaBytes -= sim.bytes;
+          if (sim.isLive && shouldOutbox) {
             estimatedOutboxWrites += 1;
           }
+          sim.bytes = 0;
+          sim.isLive = false;
         }
       }
 
@@ -1884,8 +1965,6 @@ export class KeystoneShardCore {
         }
       }
 
-      const outboxFlipped = anyOutboxRequested && !existingOutboxEnabled;
-      const shouldOutbox = anyOutboxRequested || existingOutboxEnabled;
       if (
         shouldOutbox &&
         options?.maxOutboxRows !== undefined &&
@@ -1901,20 +1980,19 @@ export class KeystoneShardCore {
       }
 
       // Phase 3: Apply all mutations atomically inside this single SQLite transaction.
+      // Every op key is already populated in rowCache (0 additional SELECTs).
       const versions: LamportVersion[] = [];
       let anyWatchRequestedFlush = false;
       let anyMutated = false;
+      let anyDeleted = false;
+      let maxDurableVersionInTx = this.persistedVersionClock;
 
       for (const op of ops) {
+        const keyHex = op.key.toHex();
         const keyBytes = op.key.toBytes();
-        const existing = this.sql
-          .exec("SELECT value, expires_at_ms FROM keystone_kv WHERE key = ?", keyBytes)
-          .toArray();
-        const rawRow = existing[0];
-        const rawPrevious = rawRow !== undefined ? toEncodedValue(rawRow["value"]) : null;
-        const rawExpiresAt =
-          rawRow !== undefined ? toNullableNumber(rawRow["expires_at_ms"]) : null;
-        const isLive = rawPrevious !== null && (rawExpiresAt === null || rawExpiresAt > now);
+        const current = readTxRow(op.key);
+        const rawPrevious = current.rawValue;
+        const isLive = current.isLive;
 
         if (op.op === "put") {
           const valueBytes = op.value.toBytes();
@@ -1935,6 +2013,10 @@ export class KeystoneShardCore {
           );
           this.cachedKvBytes = Math.max(0, this.cachedKvBytes + deltaBytes);
           this.cachedVersionClock = nextVersion;
+          // nextVersion is durably stored in keystone_kv.version (with kv_bytes_dirty=1).
+          if (nextVersion > maxDurableVersionInTx) {
+            maxDurableVersionInTx = nextVersion;
+          }
           if (shouldOutbox) {
             this.cachedOutboxEnabled = true;
             this.sql.exec(
@@ -1958,6 +2040,12 @@ export class KeystoneShardCore {
           this.unflushedMetaBytes += Math.abs(deltaBytes);
           anyMutated = true;
           versions.push(nextVersion);
+          rowCache.set(keyHex, {
+            rawValue: op.value,
+            version: nextVersion,
+            expiresAtMs,
+            isLive: expiresAtMs === null || expiresAtMs > now,
+          });
           if (committedEvents !== null) {
             committedEvents.push({
               version: nextVersion,
@@ -1975,6 +2063,13 @@ export class KeystoneShardCore {
           const removedBytes = keyBytes.byteLength + rawPrevious.byteLength;
           this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
           this.cachedKvBytes = Math.max(0, this.cachedKvBytes - removedBytes);
+          anyDeleted = true;
+          rowCache.set(keyHex, {
+            rawValue: null,
+            version: null,
+            expiresAtMs: null,
+            isLive: false,
+          });
           if (!isLive) {
             // Physically cleaned up an already-expired row; logically absent so no event emitted.
             this.unflushedMetaWrites += 1;
@@ -2003,6 +2098,9 @@ export class KeystoneShardCore {
             recordWatchLog,
           );
           if (watchRequestedFlush) anyWatchRequestedFlush = true;
+          if ((recordWatchLog || shouldOutbox) && nextVersion > maxDurableVersionInTx) {
+            maxDurableVersionInTx = nextVersion;
+          }
           this.unflushedMetaWrites += 1;
           this.unflushedMetaBytes += removedBytes;
           anyMutated = true;
@@ -2019,9 +2117,13 @@ export class KeystoneShardCore {
         }
       }
 
+      // Preserve ABA-safe Lamport monotonicity across DO eviction whenever a deletion could
+      // drop the highest durable version below cachedVersionClock.
+      const needsClockFlush = anyDeleted && maxDurableVersionInTx < this.cachedVersionClock;
       if (
         outboxFlipped ||
         anyWatchRequestedFlush ||
+        needsClockFlush ||
         this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
         this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
       ) {

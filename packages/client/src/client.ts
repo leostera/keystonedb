@@ -168,6 +168,7 @@ export interface TxRequest {
   readonly group?: TupleKey | OrderedTerm;
   readonly checks?: readonly TxCheck[];
   readonly ops: readonly TxOp[];
+  readonly recordOutbox?: boolean;
 }
 
 export interface TxConflict {
@@ -785,26 +786,36 @@ export class KeystoneClient {
           `tx() check key does not belong to colocation group of depth ${depth}`,
         );
       }
-      if ("ifAbsent" in check && check.ifAbsent) {
+      const hasIfAbsent = "ifAbsent" in check && check.ifAbsent === true;
+      const hasIfExists = "ifExists" in check && check.ifExists === true;
+      const hasExpected = "expected" in check && check.expected !== undefined;
+      const hasExpectedVersion = "expectedVersion" in check && check.expectedVersion !== undefined;
+      const predicateCount =
+        (hasIfAbsent ? 1 : 0) +
+        (hasIfExists ? 1 : 0) +
+        (hasExpected ? 1 : 0) +
+        (hasExpectedVersion ? 1 : 0);
+      if (predicateCount !== 1) {
+        throw new RangeError(
+          "tx() check must specify exactly one of ifAbsent, ifExists, expected, or expectedVersion",
+        );
+      }
+      if (hasIfAbsent) {
         wireChecks.push({ kind: "ifAbsent", key: term.toBytes() });
-      } else if ("ifExists" in check && check.ifExists) {
+      } else if (hasIfExists) {
         wireChecks.push({ kind: "ifExists", key: term.toBytes() });
-      } else if ("expected" in check) {
+      } else if ("expected" in check && hasExpected) {
         wireChecks.push({
           kind: "expected",
           key: term.toBytes(),
           expected: EncodedValue.encode(check.expected).toBytes(),
         });
-      } else if ("expectedVersion" in check) {
+      } else if ("expectedVersion" in check && hasExpectedVersion) {
         wireChecks.push({
           kind: "expectedVersion",
           key: term.toBytes(),
           expectedVersion: LamportVersion.parse(check.expectedVersion),
         });
-      } else {
-        throw new RangeError(
-          "tx() check must specify one of ifAbsent, ifExists, expected, or expectedVersion",
-        );
       }
     }
 
@@ -826,6 +837,7 @@ export class KeystoneClient {
           `tx() op key does not belong to colocation group of depth ${depth}`,
         );
       }
+      const opRecordOutbox = op.recordOutbox ?? request.recordOutbox;
       if (op.op === "put") {
         if (op.ttlMs !== undefined && op.expiresAtMs !== undefined) {
           throw new RangeError("tx() put op cannot specify both ttlMs and expiresAtMs");
@@ -849,13 +861,13 @@ export class KeystoneClient {
           key: term.toBytes(),
           value: EncodedValue.encode(op.value).toBytes(),
           ...(resolvedExpiresAtMs !== null ? { expiresAtMs: resolvedExpiresAtMs } : {}),
-          ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+          ...(opRecordOutbox !== undefined ? { recordOutbox: opRecordOutbox } : {}),
         });
       } else {
         wireOps.push({
           op: "rm",
           key: term.toBytes(),
-          ...(op.recordOutbox !== undefined ? { recordOutbox: op.recordOutbox } : {}),
+          ...(opRecordOutbox !== undefined ? { recordOutbox: opRecordOutbox } : {}),
         });
       }
     }
@@ -953,6 +965,9 @@ export class KeystoneClient {
   async rm(key: TupleKey | OrderedTerm, options?: RmOptions): Promise<RmResult> {
     if (options?.ifExists === true && options.expected !== undefined) {
       throw new RangeError("rm() options cannot specify both ifExists and expected");
+    }
+    if (options?.ifExists === true && options.expectedVersion !== undefined) {
+      throw new RangeError("rm() options cannot specify both ifExists and expectedVersion");
     }
     const parsedExpectedVersion =
       options?.expectedVersion !== undefined

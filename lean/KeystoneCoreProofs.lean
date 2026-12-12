@@ -677,4 +677,71 @@ theorem applyOps_clock_and_versions {K V : Type} [DecidableEq K]
 
 end ColocatedTx
 
+/-!
+## 7. Durable Lamport Clock Recovery Under 1-Page Buffered Writes & DO Evictions
+
+Models the exact crash-recovery invariant maintained by `KeystoneShardCore`:
+  - `persistedClock` is `keystone_meta.version_clock` on disk.
+  - `kv k` stores each present row's `version`.
+  - `DurableClockInv`: either `persistedClock ≥ clock`, OR there exists a present row in `kv`
+    with `row.version ≥ clock` (while `kv_bytes_dirty = 1` forces cold wake to read `MAX(version)`).
+
+Proves:
+  1. `put_preserves_durable_clock`: 1-page `put` (WITHOUT writing `keystone_meta.version_clock`)
+     preserves `DurableClockInv`.
+  2. `rm_flush_preserves_durable_clock`: `rm` flushing `persistedClock := clock + 1` preserves
+     `DurableClockInv`.
+  3. `evict_recovery_no_aba`: cold-wake recovery (`max persistedClock kvMax`) ALWAYS recovers
+     `recovered ≥ clock`, so every post-eviction write strictly exceeds every prior version.
+-/
+namespace DurableClockRecovery
+
+structure BufferedShard (K V : Type) where
+  clock : Nat
+  persistedClock : Nat
+  kv : K → Option (ColocatedTx.Row V)
+
+def DurableClockInv {K V : Type} (s : BufferedShard K V) : Prop :=
+  s.clock ≤ s.persistedClock ∨
+    ∃ k r, s.kv k = some r ∧ s.clock ≤ r.version
+
+theorem put_preserves_durable_clock {K V : Type} [DecidableEq K]
+    (s : BufferedShard K V) (k : K) (val : V) (exp : Option Nat) :
+    let s' : BufferedShard K V := {
+      clock := s.clock + 1
+      persistedClock := s.persistedClock
+      kv := fun x =>
+        if x = k then some { value := val, version := s.clock + 1, expiresAt := exp }
+        else s.kv x
+    }
+    DurableClockInv s' := by
+  refine Or.inr ⟨k, { value := val, version := s.clock + 1, expiresAt := exp }, ?_, Nat.le_refl _⟩
+  simp
+
+theorem rm_flush_preserves_durable_clock {K V : Type} [DecidableEq K]
+    (s : BufferedShard K V) (k : K) :
+    let s' : BufferedShard K V := {
+      clock := s.clock + 1
+      persistedClock := s.clock + 1
+      kv := fun x => if x = k then none else s.kv x
+    }
+    DurableClockInv s' :=
+  Or.inl (Nat.le_refl _)
+
+theorem evict_recovery_no_aba {K V : Type}
+    (s : BufferedShard K V) (kvMax : Nat)
+    (hInv : DurableClockInv s)
+    (hKvMax : ∀ k r, s.kv k = some r → r.version ≤ kvMax) :
+    let recovered := Nat.max s.persistedClock kvMax
+    s.clock ≤ recovered ∧ s.clock < recovered + 1 := by
+  have hle : s.clock ≤ Nat.max s.persistedClock kvMax := by
+    cases hInv with
+    | inl hp => exact Nat.le_trans hp (Nat.le_max_left _ _)
+    | inr hkv =>
+      rcases hkv with ⟨k, r, hEq, hClk⟩
+      exact Nat.le_trans hClk (Nat.le_trans (hKvMax k r hEq) (Nat.le_max_right _ _))
+  exact ⟨hle, Nat.lt_succ_of_le hle⟩
+
+end DurableClockRecovery
+
 end KeystoneCore

@@ -42,6 +42,8 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
   }
 
   private core: KeystoneRouterCore | null = null;
+  private cachedTableName: TableName | null = null;
+  private cachedColocationDepth: ColocationDepth | null = null;
 
   constructor(ctx: DurableObjectState, env: KeystoneRouterEnv) {
     super(ctx, env);
@@ -141,8 +143,20 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
         this.shardNamespace(meta.jurisdiction).idFromName(KeystoneShardCore.rootName(meta.table)),
       );
       this.core = new KeystoneRouterCore(rootShardId, sql, this.ctx.storage);
+      this.cachedTableName = meta.table;
+      this.cachedColocationDepth = meta.colocationDepth;
     } else if (colocationDepth !== undefined && colocationDepth !== null) {
-      this.resolveTableMeta(this.ctx.storage.sql, table, jurisdiction, colocationDepth);
+      const parsed = ColocationDepth.parse(colocationDepth);
+      if (this.cachedColocationDepth === parsed) {
+        return this.core;
+      }
+      if (this.cachedColocationDepth !== null) {
+        throw new KeystoneColocationError(
+          `Table "${this.cachedTableName ?? table ?? TableName.DEFAULT}" has immutable colocationDepth=${this.cachedColocationDepth}, cannot open with colocationDepth=${parsed}`,
+        );
+      }
+      const meta = this.resolveTableMeta(this.ctx.storage.sql, table, jurisdiction, parsed);
+      this.cachedColocationDepth = meta.colocationDepth;
     }
     return this.core;
   }

@@ -10,6 +10,7 @@ import {
   encodeTuple,
   nextBytePrefix,
   prefixRange,
+  sliceTuplePrefixBytes,
   strictlyAfter,
   type TupleItem,
   type TupleKey,
@@ -385,6 +386,31 @@ describe("KEYSTONE tuple encoding — property tests & fuzzing", () => {
         }
       }),
       { numRuns: 300 },
+    );
+  });
+
+  test("property: zero-decode sliceTuplePrefixBytes matches encodeTuple(decodeTuple(b).slice(0, d)) across all types", () => {
+    fc.assert(
+      fc.property(arbTuple, fc.integer({ min: 1, max: 6 }), (tuple, depth) => {
+        const bytes = encodeTuple(tuple);
+        const sliced = sliceTuplePrefixBytes(bytes, depth);
+        if (tuple.length < depth) {
+          expect(sliced).toBeNull();
+          expect(OrderedTerm.encode(tuple).prefixOfDepth(depth)).toBeNull();
+        } else {
+          const expected = encodeTuple(tuple.slice(0, depth));
+          expect(sliced).not.toBeNull();
+          expect(bytesEqual(sliced!, expected)).toBe(true);
+          const term = OrderedTerm.encode(tuple);
+          const prefixTerm = term.prefixOfDepth(depth);
+          expect(prefixTerm).not.toBeNull();
+          expect(bytesEqual(prefixTerm!.toBytes(), expected)).toBe(true);
+          if (tuple.length === depth) {
+            expect(prefixTerm).toBe(term);
+          }
+        }
+      }),
+      { numRuns: 1_000 },
     );
   });
 

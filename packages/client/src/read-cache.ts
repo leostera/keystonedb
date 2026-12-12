@@ -673,21 +673,33 @@ export class KeystoneReadCache<
     if (typeof this.table.tx !== "function") {
       throw new Error("Underlying table handle does not support tx()");
     }
-    const mutatedCacheKeys: string[] = [];
+    const mutatedCacheKeys = new Set<string>();
     for (const op of request.ops) {
       const { term } = normalizeKey(op.key);
       const cacheKey = this.buildCacheKey(term);
-      this.bumpGeneration(cacheKey);
-      mutatedCacheKeys.push(cacheKey);
+      mutatedCacheKeys.add(cacheKey);
     }
-    const result = await this.table.tx(request);
-    if (result.committed) {
+    for (const cacheKey of mutatedCacheKeys) {
+      this.bumpGeneration(cacheKey);
+    }
+    const evictAll = async (): Promise<void> => {
       await Promise.all(
-        mutatedCacheKeys.map(async (cacheKey) => {
+        Array.from(mutatedCacheKeys, async (cacheKey) => {
           this.bumpGeneration(cacheKey);
           await this.evictKey(cacheKey);
         }),
       );
+    };
+    let result: TxResult;
+    try {
+      result = await this.table.tx(request);
+    } catch (err) {
+      // Evict on uncertain transport/runtime failure so a committed write never serves stale cache.
+      await evictAll();
+      throw err;
+    }
+    if (result.committed) {
+      await evictAll();
     }
     return result;
   }

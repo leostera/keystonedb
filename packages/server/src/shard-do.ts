@@ -308,6 +308,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   private lastStatsReportAt = 0;
   private lastDrainerNotifyAt = Number.NEGATIVE_INFINITY;
   private dirtyOpsSinceReport = 0;
+  // Fast RAM guard for oversized single-group colocated shards: avoids hitting SQLite or
+  // durability_calls on repeated writes to the same unsplittable group; cleared as soon as
+  // any write lands in a different group or a split runs.
+  private knownSingleGroup: OrderedTerm | null = null;
   private activeSplit: Promise<{
     readonly notice: WireSplitNotice | null;
     readonly copyFailed: boolean;
@@ -335,6 +339,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             throw new Error(
               `KEYSTONE shard ${this.ctx.id.toString()} failed to copy split payload`,
             );
+          }
+          if (outcome.notice === null && this.core.meta().status === "active") {
+            // No-op split (e.g. shard shrank below 2 rows or held only 1 colocation group):
+            // advance split_epoch so future auto-splits are never locked out by
+            // DuplicateDurableCallError on `split:${table}:${epoch}`.
+            this.core.bumpSplitEpoch();
           }
           return outcome.notice !== null;
         },
@@ -466,12 +476,45 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const resolved = this.resolveTableName(table);
     const resolvedJurisdiction = this.resolveJurisdiction(jurisdiction);
     const parsedDepth = ColocationDepth.parseNullable(colocationDepth);
-    if (this.core.meta().status === "unused" && this.isRootShard(resolved, resolvedJurisdiction)) {
+    const status = this.core.meta().status;
+    if (status === "unused" && this.isRootShard(resolved, resolvedJurisdiction)) {
       this.core.initRoot(resolved, resolvedJurisdiction, parsedDepth);
-    } else if (parsedDepth !== null) {
+    } else if (parsedDepth !== null && status !== "unused" && !this.core.isUnsettledSnapshot()) {
       this.core.setColocationDepth(parsedDepth);
     }
     return resolved;
+  }
+
+  private noteWrittenKey(keyOrGroup: OrderedTerm): void {
+    if (this.knownSingleGroup === null) return;
+    const depth = this.core.colocationDepth();
+    if (depth === null) {
+      this.knownSingleGroup = null;
+      return;
+    }
+    const group = keyOrGroup.prefixOfDepth(depth);
+    if (group === null || !group.equals(this.knownSingleGroup)) {
+      this.knownSingleGroup = null;
+    }
+  }
+
+  private canAutoSplit(): boolean {
+    if (this.core.rowCount() < MIN_SPLIT_ROWS) {
+      return false;
+    }
+    const depth = this.core.colocationDepth();
+    if (depth === null) {
+      return true;
+    }
+    if (this.knownSingleGroup !== null) {
+      return false;
+    }
+    const sole = this.core.soleColocationGroup();
+    if (sole !== null) {
+      this.knownSingleGroup = sole;
+      return false;
+    }
+    return true;
   }
 
   private isWatchLogActive(nowMs: number): boolean {
@@ -516,7 +559,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     if (nowMs >= this.lastRpsSplitAt && nowMs - this.lastRpsSplitAt < this.config.splitCooldownMs) {
       return;
     }
-    if (this.core.rowCount() < MIN_SPLIT_ROWS) {
+    if (!this.canAutoSplit()) {
       return;
     }
     const resolvedTable = this.resolveTableName(table);
@@ -528,7 +571,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const overBytes = this.effectiveBytes() >= this.config.splitBytes;
     const overRows =
       this.config.splitRows !== null && this.core.rowCount() >= this.config.splitRows;
-    if ((overBytes || overRows) && this.core.rowCount() >= MIN_SPLIT_ROWS) {
+    if ((overBytes || overRows) && this.canAutoSplit()) {
       await this.scheduleSplit(table, "size");
     }
   }
@@ -653,6 +696,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWirePutResult(result);
       }
       if (result.ok && result.swapped) {
+        this.noteWrittenKey(term);
         if (this.watchHub.activeCount() > 0) {
           this.watchHub.broadcastEvent({
             version: result.version ?? this.core.versionClock(),
@@ -772,6 +816,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         }
         if (!res.swapped) continue;
         anySwapped = true;
+        const item = parsedItems[i];
+        if (item !== undefined) {
+          this.noteWrittenKey(item.key);
+        }
         if (res.expiresAtMs !== undefined) {
           minTtlDeadline =
             minTtlDeadline === null ? res.expiresAtMs : Math.min(minTtlDeadline, res.expiresAtMs);
@@ -855,6 +903,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWireTxResult(result);
       }
       if (result.ok && result.committed && parsedOps.length > 0) {
+        this.noteWrittenKey(parsedGroup);
         let minTtlDeadline: number | null = null;
         for (const op of parsedOps) {
           if (op.op === "put" && op.expiresAtMs !== undefined && op.expiresAtMs !== null) {
@@ -1522,6 +1571,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     }
     const run = this.runSplitOnce(explicitMid, trigger, table);
     this.activeSplit = run;
+    this.knownSingleGroup = null;
     try {
       return await run;
     } finally {

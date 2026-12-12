@@ -10,6 +10,7 @@ import {
   decodeTuple,
   encodeTuple,
   prefixRange,
+  sliceTuplePrefixBytes,
   strictlyAfter,
   type TupleKey,
 } from "./tuple.js";
@@ -116,14 +117,12 @@ export class OrderedTerm {
 
   // Return the canonical encoded prefix consisting of the first `depth` tuple elements,
   // or `null` if this tuple has fewer than `depth` elements.
+  // Walks self-delimiting wire tags directly in bytes with zero tuple decoding or re-encoding.
   prefixOfDepth(depth: number): OrderedTerm | null {
-    if (!Number.isSafeInteger(depth) || depth < 1) {
-      throw new RangeError(`prefixOfDepth depth must be a positive integer, got ${String(depth)}`);
-    }
-    const tuple = decodeTuple(this.#bytes);
-    if (tuple.length < depth) return null;
-    if (tuple.length === depth) return this;
-    return OrderedTerm.encode(tuple.slice(0, depth));
+    const sliced = sliceTuplePrefixBytes(this.#bytes, depth);
+    if (sliced === null) return null;
+    if (sliced === this.#bytes) return this;
+    return new OrderedTerm(sliced);
   }
 
   compare(other: OrderedTerm | Cursor): -1 | 0 | 1 {

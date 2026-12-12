@@ -357,6 +357,101 @@ export function encodeTuple(tuple: TupleKey): Uint8Array {
   return new Uint8Array(out);
 }
 
+function skipEscapedBytes(bytes: Uint8Array, offset: number): number {
+  let i = offset;
+  while (i < bytes.length) {
+    if (bytes[i] === ESCAPE_NUL) {
+      if (i + 1 < bytes.length && bytes[i + 1] === ESCAPE_NUL_FOLLOW) {
+        i += 2;
+        continue;
+      }
+      return i + 1;
+    }
+    i += 1;
+  }
+  throw new RangeError("Unterminated byte/string slice in KEYSTONE tuple");
+}
+
+function skipTupleItem(bytes: Uint8Array, offset: number, depth: number): number {
+  const tag = bytes[offset];
+  if (tag === undefined) {
+    throw new RangeError("Unexpected end of KEYSTONE tuple");
+  }
+  const next = offset + 1;
+
+  if (tag === TAG_NULL || tag === TAG_FALSE || tag === TAG_TRUE || tag === TAG_ZERO_BIGINT) {
+    return next;
+  }
+  if (tag === TAG_FLOAT64) {
+    const end = next + FLOAT64_BYTE_LENGTH;
+    if (end > bytes.length) throw new RangeError("Truncated float64 in KEYSTONE tuple");
+    return end;
+  }
+  if (tag === TAG_NEG_BIGINT_LONG) {
+    const invLen = bytes[next];
+    if (invLen === undefined) throw new RangeError("Truncated negative bigint length");
+    const len = MAX_BIGINT_BYTES - invLen;
+    if (len <= SHORT_BIGINT_MAX_BYTES) {
+      throw new RangeError("Non-canonical long negative bigint length");
+    }
+    const end = next + 1 + len;
+    if (end > bytes.length) throw new RangeError("Truncated negative bigint");
+    return end;
+  }
+  if (tag > TAG_NEG_BIGINT_LONG && tag < TAG_ZERO_BIGINT) {
+    const end = next + (TAG_ZERO_BIGINT - tag);
+    if (end > bytes.length) throw new RangeError("Truncated negative bigint");
+    return end;
+  }
+  if (tag > TAG_ZERO_BIGINT && tag < TAG_POS_BIGINT_LONG) {
+    const end = next + (tag - TAG_ZERO_BIGINT);
+    if (end > bytes.length) throw new RangeError("Truncated positive bigint");
+    return end;
+  }
+  if (tag === TAG_POS_BIGINT_LONG) {
+    const len = bytes[next];
+    if (len === undefined || len <= SHORT_BIGINT_MAX_BYTES) {
+      throw new RangeError("Non-canonical long positive bigint length");
+    }
+    const end = next + 1 + len;
+    if (end > bytes.length) throw new RangeError("Truncated positive bigint");
+    return end;
+  }
+  if (tag === TAG_BYTES || tag === TAG_STRING) {
+    return skipEscapedBytes(bytes, next);
+  }
+  if (tag === TAG_NESTED_START) {
+    if (depth >= MAX_NESTING_DEPTH) {
+      throw new RangeError(`KEYSTONE tuple nesting exceeds maximum depth (${MAX_NESTING_DEPTH})`);
+    }
+    let cursor = next;
+    while (cursor < bytes.length) {
+      if (bytes[cursor] === TAG_NESTED_END) {
+        return cursor + 1;
+      }
+      cursor = skipTupleItem(bytes, cursor, depth + 1);
+    }
+    throw new RangeError("Unterminated nested tuple");
+  }
+  throw new RangeError(`Unknown KEYSTONE tuple tag: 0x${tag.toString(16)}`);
+}
+
+// Slice the canonical wire bytes of the first `depth` tuple elements without decoding or
+// re-encoding tuple items. Returns `null` if the tuple has fewer than `depth` elements.
+export function sliceTuplePrefixBytes(bytes: Uint8Array, depth: number): Uint8Array | null {
+  if (!Number.isSafeInteger(depth) || depth < 1) {
+    throw new RangeError(
+      `sliceTuplePrefixBytes depth must be a positive integer, got ${String(depth)}`,
+    );
+  }
+  let offset = 0;
+  for (let i = 0; i < depth; i += 1) {
+    if (offset >= bytes.length) return null;
+    offset = skipTupleItem(bytes, offset, 0);
+  }
+  return offset === bytes.length ? bytes : bytes.slice(0, offset);
+}
+
 export function decodeTuple(bytes: Uint8Array): TupleKey {
   const items: TupleItem[] = [];
   let offset = 0;

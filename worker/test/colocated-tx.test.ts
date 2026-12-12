@@ -113,3 +113,74 @@ it("colocated tx(), expectedVersion CAS, group-aligned splits, and live watch ov
   }
   expect(mismatchErr).toBeDefined();
 });
+
+it("R7-BUG 1 & R7-BUG 3: single-group colocated shard does not burn split_epoch / lock out future splits, and unused child shards stay unused", async () => {
+  const keystone = env.KEYSTONE;
+  expect(keystone).toBeDefined();
+  if (keystone === undefined) return;
+
+  const table = "colocated-r7-single-group-lockout";
+  using db = keystone.open(table, { colocationDepth: 2 });
+
+  // Exceed KEYSTONE_SPLIT_THRESHOLD (4) with rows belonging to ONLY ONE colocation group ["h", "g1"].
+  for (let i = 0; i < 6; i += 1) {
+    const res = await db.put(["h", "g1", `k-${i}`], { i });
+    expect(res.swapped).toBe(true);
+  }
+
+  // Run any scheduled DO alarms on the root shard (previously this burned split:table:0 permanently!).
+  const rootStub = env.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(table));
+  await runInDurableObject(rootStub, async (_instance, state) => {
+    await state.storage.setAlarm(Date.now());
+  });
+  await runInDurableObject(rootStub, async (instance) => {
+    const shard = instance as KeystoneShardDO;
+    await shard.alarm();
+  });
+
+  // Still 1 shard (cannot split single group ["h", "g1"]).
+  const metaBefore = await runInDurableObject(rootStub, async (instance) => {
+    const shard = instance as KeystoneShardDO;
+    return shard.meta();
+  });
+  expect(metaBefore.rightShardId).toBeNull();
+
+  // Now add a SECOND colocation group ["h", "g2"] -> shard is now splittable AND over split threshold!
+  await db.put(["h", "g2", "k-0"], { g: 2 });
+
+  // Run the scheduled split alarm — MUST actually split instead of hitting DuplicateDurableCallError lockout!
+  await runInDurableObject(rootStub, async (instance) => {
+    const shard = instance as KeystoneShardDO;
+    await shard.alarm();
+  });
+
+  const metaAfter = await runInDurableObject(rootStub, async (instance) => {
+    const shard = instance as KeystoneShardDO;
+    return shard.meta();
+  });
+  expect(metaAfter.rightShardId).not.toBeNull();
+
+  // R7-BUG 3: Hitting a brand-new unused non-root shard DO with colocationDepth MUST NOT
+  // mutate its colocation_depth or throw KeystoneColocationError — tx() returns RETRY.
+  const unusedStub = env.KEYSTONE_SHARD.get(env.KEYSTONE_SHARD.newUniqueId());
+  const unusedTx = await runInDurableObject(unusedStub, async (instance) => {
+    const shard = instance as KeystoneShardDO;
+    return shard.tx(
+      new Uint8Array([0x50, 0x68, 0x00, 0x50, 0x67, 0x31, 0x00]),
+      [],
+      [],
+      table,
+      Date.now(),
+      null,
+      2,
+    );
+  });
+  expect(unusedTx).toEqual({ ok: false, code: "RETRY" });
+  const unusedDepth = await runInDurableObject(unusedStub, async (_instance, state) => {
+    const row = state.storage.sql
+      .exec("SELECT status, colocation_depth FROM keystone_meta WHERE id = 1")
+      .one();
+    return { status: row["status"], colocationDepth: row["colocation_depth"] };
+  });
+  expect(unusedDepth).toEqual({ status: "unused", colocationDepth: null });
+});

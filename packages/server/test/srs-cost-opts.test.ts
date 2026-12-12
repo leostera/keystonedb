@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { KeystoneClient } from "@keystonedb/client";
 import {
+  ColocationDepth,
   EncodedValue,
   LamportVersion,
   OrderedTerm,
@@ -350,5 +351,41 @@ describe("SRS cost-to-serve optimizations", () => {
       ok: true,
       found: true,
     });
+  });
+
+  test("hot colocated tx() with 0 watchers touches only keystone_kv (0 keystone_meta & 0 watch_log writes, 1 tx)", () => {
+    const host = createInstrumentedHost();
+    const core = new KeystoneShardCore(ShardId.parse("shard-tx"), host.sql, host.tx);
+    core.initRoot(TableName.parse("tx_cost"), null, ColocationDepth.parse(2));
+
+    const g = OrderedTerm.encode(["h", "h1"]);
+    const kOwner = OrderedTerm.encode(["h", "h1", "owner"]);
+    const kCounter = OrderedTerm.encode(["h", "h1", "qlen"]);
+    core.put(kOwner, EncodedValue.encode("active"), undefined, { recordWatchLog: false });
+    core.put(kCounter, EncodedValue.encode(0), undefined, { recordWatchLog: false });
+
+    // Hot writes #3..#52: 50 consecutive 3-key tx() commits must touch ONLY keystone_kv
+    // (0 keystone_meta writes, 0 keystone_watch_log writes, 1 SQLite tx each).
+    host.resetCounts();
+    for (let i = 0; i < 50; i += 1) {
+      const kMsg = OrderedTerm.encode(["h", "h1", "msg", i]);
+      const res = core.tx(
+        g,
+        [
+          { kind: "ifExists", key: kOwner },
+          { kind: "expected", key: kCounter, expected: EncodedValue.encode(i) },
+        ],
+        [
+          { op: "put", key: kMsg, value: EncodedValue.encode({ i }) },
+          { op: "put", key: kCounter, value: EncodedValue.encode(i + 1) },
+        ],
+        { recordWatchLog: false },
+      );
+      expect(res.ok && res.committed).toBe(true);
+    }
+
+    expect(host.txCount).toBe(50);
+    expect(host.writes.every((q) => /INTO keystone_kv\b/i.test(q))).toBe(true);
+    expect(host.writes).toHaveLength(100); // 2 put ops * 50 tx()s, 0 meta writes, 0 watch_log writes
   });
 });

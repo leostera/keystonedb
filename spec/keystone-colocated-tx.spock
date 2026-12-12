@@ -23,6 +23,7 @@ const MAX_CLOCK: Int;
 const ALIGN_SPLITS_TO_GROUPS: Bool;
 const TX_CHECK_BEFORE_WRITE: Bool;
 const CHECK_EXPIRY_ON_VERSION_CAS: Bool;
+const FLUSH_CLOCK_ON_RM: Bool;
 
 type ShardId = 0..2;
 type Key = 0..4;
@@ -49,15 +50,29 @@ struct ShardState {
     hi: Int,
     right: Option<Int>,
     clock: Int,
+    persisted_clock: Int,
     kv: Map<Key, Cell>,
 }
 
 struct World {
     shards: Map<ShardId, ShardState>,
     oracle: Map<Key, Cell>,
+    max_seen_ver: Map<Key, Int>,
     _torn_tx: Bool,
     _version_regressed: Bool,
     _cas_expiry_violation: Bool,
+}
+
+fn max_int(a: Int, b: Int) -> Int {
+    if a >= b { a } else { b }
+}
+
+fn max_kv_ver(kv: Map<Key, Cell>) -> Int {
+    let m0 = if kv[0].present { kv[0].ver } else { 0 };
+    let m1 = if kv[1].present { kv[1].ver } else { 0 };
+    let m2 = if kv[2].present { kv[2].ver } else { 0 };
+    let m3 = if kv[3].present { kv[3].ver } else { 0 };
+    max_int(max_int(m0, m1), max_int(m2, m3))
 }
 
 fn key_group(k: Int) -> Int {
@@ -95,6 +110,7 @@ impl World {
                         hi: 4,
                         right: None,
                         clock: 0,
+                        persisted_clock: 0,
                         kv: empty_kv(),
                     }
                 } else {
@@ -104,12 +120,14 @@ impl World {
                         hi: 0,
                         right: None,
                         clock: 0,
+                        persisted_clock: 0,
                         kv: empty_kv(),
                     }
                 }
                 for s: ShardId
             },
             oracle: empty_kv(),
+            max_seen_ver: { k -> 0 for k: Key },
             _torn_tx: false,
             _version_regressed: false,
             _cas_expiry_violation: false,
@@ -128,6 +146,7 @@ impl World {
         let next_s0 = ShardState {
             ..s0,
             status: Splitting { mid: mid, right: 1 },
+            persisted_clock: s0.clock,
         };
         let next_s1 = ShardState {
             status: Active,
@@ -135,6 +154,7 @@ impl World {
             hi: s0.hi,
             right: s0.right,
             clock: s0.clock,
+            persisted_clock: s0.clock,
             kv: {
                 k -> if k >= mid && k < s0.hi { s0.kv[k] } else { empty_cell() }
                 for k: Key
@@ -167,6 +187,7 @@ impl World {
             hi: mid,
             right: Some(right),
             clock: s0.clock,
+            persisted_clock: s0.clock,
             kv: {
                 k -> if k < mid { s0.kv[k] } else { empty_cell() }
                 for k: Key
@@ -233,8 +254,55 @@ impl World {
             ..self,
             shards: self.shards.update(s, next_sh),
             oracle: self.oracle.update(k, next_cell),
-            _version_regressed: self._version_regressed || next_v <= c.ver,
+            max_seen_ver: self.max_seen_ver.update(k, max_int(self.max_seen_ver[k], next_v)),
+            _version_regressed: self._version_regressed || next_v <= self.max_seen_ver[k],
             _cas_expiry_violation: self._cas_expiry_violation || !cell_live(c),
+        }
+    }
+
+    // Delete a live key on shard s; flushes persisted_clock when FLUSH_CLOCK_ON_RM is enabled.
+    action rm_key(self, s: ShardId, k: Key) -> World {
+        let sh = self.shards[s];
+        require sh.status != Unused;
+        require s == 0 || self.shards[0].right == Some(s);
+        require k >= sh.lo && k < sh.hi;
+        require match sh.status {
+            Splitting { mid, right: _ } => k < mid,
+            _ => true,
+        };
+        require sh.clock < MAX_CLOCK;
+        let c = sh.kv[k];
+        require cell_live(c);
+
+        let next_v = sh.clock + 1;
+        let next_persisted = if FLUSH_CLOCK_ON_RM { next_v } else { sh.persisted_clock };
+        let next_sh = ShardState {
+            ..sh,
+            clock: next_v,
+            persisted_clock: next_persisted,
+            kv: sh.kv.update(k, empty_cell()),
+        };
+        World {
+            ..self,
+            shards: self.shards.update(s, next_sh),
+            oracle: self.oracle.update(k, empty_cell()),
+            max_seen_ver: self.max_seen_ver.update(k, max_int(self.max_seen_ver[k], next_v)),
+            _version_regressed: self._version_regressed || next_v <= self.max_seen_ver[k],
+        }
+    }
+
+    // DO eviction + cold wake: recovers clock from max(persisted_clock, max version in keystone_kv).
+    action evict_shard(self, s: ShardId) -> World {
+        let sh = self.shards[s];
+        require sh.status != Unused;
+        let recovered = max_int(sh.persisted_clock, max_kv_ver(sh.kv));
+        let next_sh = ShardState {
+            ..sh,
+            clock: recovered,
+        };
+        World {
+            ..self,
+            shards: self.shards.update(s, next_sh),
         }
     }
 
@@ -286,7 +354,12 @@ impl World {
                 ..self,
                 shards: self.shards.update(s, next_sh),
                 oracle: self.oracle.update(k0, n0).update(k1, n1),
-                _version_regressed: self._version_regressed || v0 <= c0.ver || v1 <= c1.ver,
+                max_seen_ver: self.max_seen_ver
+                    .update(k0, max_int(self.max_seen_ver[k0], v0))
+                    .update(k1, max_int(self.max_seen_ver[k1], v1)),
+                _version_regressed: self._version_regressed
+                    || v0 <= self.max_seen_ver[k0]
+                    || v1 <= self.max_seen_ver[k1],
                 _cas_expiry_violation: self._cas_expiry_violation || (!require_k0_absent && !cell_live(c0)),
             }
         } else if !TX_CHECK_BEFORE_WRITE && ok0 && !ok1 {
@@ -313,6 +386,8 @@ impl World {
             any mid: Mid { self.split_begin(mid) },
             self.split_commit(),
             any s: ShardId, k: Key { self.expire_key(s, k) },
+            any s: ShardId, k: Key { self.rm_key(s, k) },
+            any s: ShardId { self.evict_shard(s) },
             any s: ShardId, k: Key, exp_ver: ExpVer, new_val: Val {
                 self.put_expected_version(s, k, exp_ver, new_val)
             },
@@ -372,6 +447,7 @@ model small {
     const ALIGN_SPLITS_TO_GROUPS = true;
     const TX_CHECK_BEFORE_WRITE = true;
     const CHECK_EXPIRY_ON_VERSION_CAS = true;
+    const FLUSH_CLOCK_ON_RM = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -400,4 +476,11 @@ model bug_expected_version_accepts_expired {
     ..small;
     const CHECK_EXPIRY_ON_VERSION_CAS = false;
     expect = invariant(World::no_cas_expiry_violation);
+}
+
+model bug_rm_eviction_regresses_version {
+    ..small;
+    const MAX_CLOCK = 4;
+    const FLUSH_CLOCK_ON_RM = false;
+    expect = invariant(World::version_monotonic);
 }
