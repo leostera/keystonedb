@@ -21,6 +21,8 @@ const MAX_VER: Int;
 const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT: Bool; // bug toggle: ifAbsent succeeds over expired row
 const EXPECTED_REJECTS_EXPIRED: Bool;           // bug toggle: expected CAS fails on expired row
 const SPLIT_SCHEDULES_RIGHT_ALARM: Bool;        // bug toggle: applySplitCopy schedules R's TTL alarm
+const SCHEDULE_ALARM_BEFORE_WRITE: Bool;        // bug toggle: arm reapTtl before committing keystone_kv
+const REARM_ON_ABORT_SPLIT: Bool;               // bug toggle: abortSplit re-arms reapTtl for [mid, hi) rows
 
 const SHARDS: Int = KEYS;
 
@@ -273,6 +275,36 @@ impl World {
         }
     }
 
+    // Alarm-scheduling storage fault during a TTL write (e.g. getAlarm/setAlarm fails).
+    // When SCHEDULE_ALARM_BEFORE_WRITE is true, the write aborts before modifying keystone_kv.
+    // When false, keystone_kv already committed while durability_alarms rolled back.
+    action put_ttl_alarm_fault(self, s: Shard, k: Key, v: Value, ttl: Int) -> World {
+        let sh = self.shards[s];
+        require sh.owns(k) && !sh.write_frozen(k);
+        require ttl >= 1 && sh.now + ttl <= MAX_TIME;
+        require sh.version_clock < MAX_VER;
+        if SCHEDULE_ALARM_BEFORE_WRITE {
+            self
+        } else {
+            let exp = sh.now + ttl;
+            let was_stored = k in sh.kv.keys();
+            let next_bytes = if was_stored { sh.kv_bytes } else { sh.kv_bytes + 1 };
+            Self {
+                ..self,
+                shards: self.shards.update(
+                    s,
+                    ShardState {
+                        ..sh,
+                        version_clock: sh.version_clock + 1,
+                        kv: sh.kv.update(k, Row { value: v, expires_at: Some(exp) }),
+                        kv_bytes: next_bytes,
+                        // Alarm transaction rolled back: existing alarm (if any) unchanged.
+                    },
+                ),
+            }
+        }
+    }
+
     // Alarm-driven reap of one expired key k on shard s.
     action reap_key(self, s: Shard, k: Key) -> World {
         let sh = self.shards[s];
@@ -282,8 +314,10 @@ impl World {
         let remaining = sh.kv.keys() - {k};
         let next_kv = { j -> sh.kv[j] for j in remaining };
         let next_ver = sh.version_clock + 1;
-        let has_remaining_ttl = exists x: Key { x in next_kv.keys() && next_kv[x].expires_at != None };
-        let next_alarm = if has_remaining_ttl { sh.reap_alarm } else { None };
+        let has_active_ttl = exists x: Key {
+            x in next_kv.keys() && !sh.write_frozen(x) && next_kv[x].expires_at != None
+        };
+        let next_alarm = if has_active_ttl { sh.reap_alarm } else { None };
         Self {
             ..self,
             shards: self.shards.update(
@@ -295,6 +329,45 @@ impl World {
                     kv_bytes: sh.kv_bytes - 1,
                     reap_alarm: next_alarm,
                     outbox_expires: sh.outbox_expires | {OutboxExpire { key: k, version: next_ver }},
+                },
+            ),
+        }
+    }
+
+    // Reap alarm fires while splitting when no unfrozen keys (< mid) have a TTL, clearing reap_alarm.
+    action reap_empty_while_splitting(self, s: Shard) -> World {
+        let sh = self.shards[s];
+        require sh.active && sh.splitting && sh.reap_alarm != None;
+        let has_unfrozen_ttl = exists x: Key {
+            x in sh.kv.keys() && !sh.write_frozen(x) && sh.kv[x].expires_at != None
+        };
+        require !has_unfrozen_ttl;
+        Self {
+            ..self,
+            shards: self.shards.update(s, ShardState { ..sh, reap_alarm: None }),
+        }
+    }
+
+    // Phase 2 failure: copy to R fails and L aborts the split, restoring [mid, hi) to active.
+    action abort_split(self, s: Shard) -> World {
+        let sh = self.shards[s];
+        require sh.active && sh.splitting;
+        let has_any_ttl = exists x: Key { x in sh.kv.keys() && sh.kv[x].expires_at != None };
+        let restored_alarm = if REARM_ON_ABORT_SPLIT && has_any_ttl {
+            min_opt(sh.reap_alarm, Some(0))
+        } else {
+            sh.reap_alarm
+        };
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    splitting: false,
+                    split_mid: None,
+                    split_right: None,
+                    reap_alarm: restored_alarm,
                 },
             ),
         }
@@ -344,9 +417,9 @@ impl World {
         let left_has_ttl = exists k: Key { k in left_kv.keys() && left_kv[k].expires_at != None };
         let right_has_ttl = exists k: Key { k in right_kv.keys() && right_kv[k].expires_at != None };
 
-        let left_alarm = if left_has_ttl { sh.reap_alarm } else { None };
+        let left_alarm = if left_has_ttl { min_opt(sh.reap_alarm, Some(0)) } else { None };
         let right_alarm = if right_has_ttl && SPLIT_SCHEDULES_RIGHT_ALARM {
-            sh.reap_alarm
+            min_opt(sh.reap_alarm, Some(0))
         } else {
             None
         };
@@ -388,11 +461,14 @@ impl World {
             any {
                 self.tick(s),
                 any k: Key, v: Value, ttl: 1..=MAX_TIME { self.put_ttl(s, k, v, ttl) },
+                any k: Key, v: Value, ttl: 1..=MAX_TIME { self.put_ttl_alarm_fault(s, k, v, ttl) },
                 any k: Key, v: Value { self.put_perm(s, k, v) },
                 any k: Key, v: Value, ttl: 1..=MAX_TIME { self.put_if_absent_ttl(s, k, v, ttl) },
                 any k: Key, ev: Value, nv: Value, ttl: 1..=MAX_TIME { self.put_expected_ttl(s, k, ev, nv, ttl) },
                 any k: Key { self.reap_key(s, k) },
+                self.reap_empty_while_splitting(s),
                 any r: Shard, mid: Bound { self.begin_split(s, r, mid) },
+                self.abort_split(s),
                 any rb: 0..=KEYS { self.commit_split(s, rb) },
             }
         }
@@ -417,6 +493,7 @@ impl World {
             !self.shards[s].active ||
             all k: Key {
                 !(k in self.shards[s].kv.keys()) ||
+                self.shards[s].write_frozen(k) ||
                 match self.shards[s].kv[k].expires_at {
                     None => true,
                     Some(exp) => match self.shards[s].reap_alarm {
@@ -441,11 +518,17 @@ impl World {
         all s: Shard {
             let sh = self.shards[s];
             (!sh.active ==> (!sh.splitting && !(exists k: Key { k in sh.kv.keys() }) && sh.kv_bytes == 0))
-            && (sh.active ==> (sh.lo < sh.hi && sh.hi <= KEYS))
+            && (sh.active ==> (sh.lo < sh.hi && sh.hi <= KEYS && sh.now >= 0))
             && (sh.splitting ==> match sh.split_mid {
                 None => false,
                 Some(mid) => sh.lo < mid && mid < sh.hi,
             })
+            && all k: Key {
+                !(k in sh.kv.keys()) || match sh.kv[k].expires_at {
+                    None => true,
+                    Some(e) => e >= 0,
+                }
+            }
         }
     }
 }
@@ -458,6 +541,8 @@ model small {
     const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT = true;
     const EXPECTED_REJECTS_EXPIRED = true;
     const SPLIT_SCHEDULES_RIGHT_ALARM = true;
+    const SCHEDULE_ALARM_BEFORE_WRITE = true;
+    const REARM_ON_ABORT_SPLIT = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -473,6 +558,8 @@ model unbounded {
     const IF_ABSENT_TREATS_EXPIRED_AS_ABSENT = true;
     const EXPECTED_REJECTS_EXPIRED = true;
     const SPLIT_SCHEDULES_RIGHT_ALARM = true;
+    const SCHEDULE_ALARM_BEFORE_WRITE = true;
+    const REARM_ON_ABORT_SPLIT = true;
     assumptions = [bounds_positive];
     init = World::init;
     next = World::next;
@@ -505,5 +592,17 @@ model bug_expected_accepts_expired {
 model bug_split_forgets_right_alarm {
     ..small;
     const SPLIT_SCHEDULES_RIGHT_ALARM = false;
+    expect = invariant(World::no_stranded_ttl_alarm);
+}
+
+model bug_ttl_alarm_fault_strands_row {
+    ..small;
+    const SCHEDULE_ALARM_BEFORE_WRITE = false;
+    expect = invariant(World::no_stranded_ttl_alarm);
+}
+
+model bug_abort_split_strands_ttl {
+    ..small;
+    const REARM_ON_ABORT_SPLIT = false;
     expect = invariant(World::no_stranded_ttl_alarm);
 }

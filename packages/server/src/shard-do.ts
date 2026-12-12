@@ -124,6 +124,7 @@ interface SplitJobPayload {
   readonly table: string;
   readonly trigger: SplitTrigger;
   readonly jurisdiction?: string | null;
+  readonly expectedEpoch?: number;
 }
 
 interface SerializedStatsReport {
@@ -300,6 +301,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   private readonly shard: DurabilityShard<OrderedTerm>;
   private readonly watchHub: ShardWatchHub;
   private scheduledTtlDeadlineMs: number | null = null;
+  private ttlReapInFlight = false;
   // Keep recording keystone_watch_log while sockets are connected or within WATCH_LOG_GRACE_MS
   // of a connect/disconnect so brief reconnects replay cleanly, while 0-watcher shards skip
   // watch_log writes completely.
@@ -326,7 +328,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     this.scheduler = new DurabilityScheduler({ context: this.ctx });
     this.jobs = new Durability({
       scheduler: this.scheduler,
-      retries: { maxAttempts: 5 },
+      retries: { maxAttempts: 8 },
+      methods: {
+        notifyRouter: { retries: { maxAttempts: 16 } },
+      },
       handlers: {
         split: async ({ payload }: DurableCall<SplitJobPayload>) => {
           // Ignore cloned Durability jobs after a verbatim SQLite snapshot restore on R.
@@ -334,7 +339,36 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             return false;
           }
           const table = this.resolveTableName(payload.table);
-          const outcome = await this.executeSplit(undefined, payload.trigger, table);
+          const metaBefore = this.core.meta();
+          const currentSplitEpoch = this.core.splitEpoch();
+          // Crash/fault recovery: commitSplit already succeeded on a prior attempt and advanced
+          // splitEpoch, but enqueueRouterNotice threw before returning. Retry only the router
+          // notice without starting a second split.
+          if (
+            payload.expectedEpoch !== undefined &&
+            currentSplitEpoch > payload.expectedEpoch &&
+            metaBefore.status === "active"
+          ) {
+            if (metaBefore.hi !== null && metaBefore.rightShardId !== null) {
+              const nowMs = Date.now();
+              const leftStats = this.core.nextStatsReport(
+                this.effectiveBytes(),
+                this.load.rps(nowMs),
+                nowMs,
+              );
+              await this.enqueueRouterNotice(
+                metaBefore.hi,
+                metaBefore.rightShardId,
+                table,
+                this.core.jurisdiction(),
+                leftStats,
+                undefined,
+                true,
+              );
+            }
+            return true;
+          }
+          const outcome = await this.executeSplit(undefined, payload.trigger, table, true);
           if (outcome.copyFailed) {
             throw new Error(
               `KEYSTONE shard ${this.ctx.id.toString()} failed to copy split payload`,
@@ -525,7 +559,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     return nowMs < this.watchActiveUntilMs;
   }
 
-  private persistedReapAlarmMs(): number | null {
+  private persistedReapAlarmMs(nowMs: number): number | null {
+    if (this.ttlReapInFlight) {
+      return null;
+    }
     try {
       const rows = this.ctx.storage.sql
         .exec(
@@ -533,7 +570,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         )
         .toArray();
       const raw = rows[0]?.["scheduled_at"];
-      return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+      // Never trust an already-due/overdue alarm row as covering a new write: it may be
+      // currently settling and about to be deleted by DurabilityAlarms.complete().
+      return typeof raw === "number" && Number.isFinite(raw) && raw > nowMs ? raw : null;
     } catch {
       return null;
     }
@@ -673,6 +712,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const encodedValue = EncodedValue.parse(value);
       const normalizedExpiresAt =
         expiresAtMs !== undefined && expiresAtMs !== null ? expiresAtMs : null;
+      // Arm the TTL reap alarm BEFORE committing keystone_kv so a storage/alarm failure
+      // can never strand a committed TTL row without a scheduled reap alarm.
+      if (normalizedExpiresAt !== null) {
+        await this.ensureTtlReapScheduled(normalizedExpiresAt);
+      }
       const recordWatchLog = this.isWatchLogActive(nowMs);
       const result = this.core.put(term, encodedValue, parsedExpected, {
         maxBytes: this.config.maxBytes,
@@ -777,6 +821,17 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
+      let preMinTtlDeadline: number | null = null;
+      for (let i = 0; i < parsedItems.length; i += 1) {
+        if (preMoved[i] !== null) continue;
+        const exp = parsedItems[i]?.expiresAtMs;
+        if (exp !== undefined && exp !== null) {
+          preMinTtlDeadline = preMinTtlDeadline === null ? exp : Math.min(preMinTtlDeadline, exp);
+        }
+      }
+      if (preMinTtlDeadline !== null) {
+        await this.ensureTtlReapScheduled(preMinTtlDeadline);
+      }
       const hasWatchers = this.watchHub.activeCount() > 0;
       const recordWatchLog = this.isWatchLogActive(nowMs);
       const results = this.core.batchPut(parsedItems, {
@@ -874,6 +929,18 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const parsedChecks = checks.map(fromWireTxCheck);
       const parsedOps = ops.map(fromWireTxOp);
+      let preMinTtlDeadline: number | null = null;
+      for (const op of parsedOps) {
+        if (op.op === "put" && op.expiresAtMs !== undefined && op.expiresAtMs !== null) {
+          preMinTtlDeadline =
+            preMinTtlDeadline === null
+              ? op.expiresAtMs
+              : Math.min(preMinTtlDeadline, op.expiresAtMs);
+        }
+      }
+      if (preMinTtlDeadline !== null) {
+        await this.ensureTtlReapScheduled(preMinTtlDeadline);
+      }
       const hasWatchers = this.watchHub.activeCount() > 0;
       const recordWatchLog = this.isWatchLogActive(nowMs);
 
@@ -1071,6 +1138,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           table,
           trigger,
           jurisdiction: this.core.jurisdiction(),
+          expectedEpoch: epoch,
         },
       });
     } catch (err) {
@@ -1244,7 +1312,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           socketEvents: [],
         },
       });
-      this.scheduledTtlDeadlineMs = this.core.nextTtlDeadlineMs();
+      this.scheduledTtlDeadlineMs = null;
+      const importedTtl = this.core.nextTtlDeadlineMs();
+      if (importedTtl !== null) {
+        await this.ensureTtlReapScheduled(importedTtl);
+      }
       return { ...outcome, claimedByRight: imported.claimedByRight };
     }
     return { ...outcome, claimedByRight: EMPTY_CLAIMED_BY_RIGHT };
@@ -1291,7 +1363,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         splitId: splitId ?? this.ctx.id.toString(),
         splitPoint,
       });
-      this.scheduledTtlDeadlineMs = this.core.nextTtlDeadlineMs();
+      this.scheduledTtlDeadlineMs = null;
+      const settledTtl = this.core.nextTtlDeadlineMs();
+      if (settledTtl !== null) {
+        await this.ensureTtlReapScheduled(settledTtl);
+      }
       return {
         settled: true,
         versionClock: result.versionClock,
@@ -1307,20 +1383,31 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
   private async ensureTtlReapScheduled(deadlineMs: number): Promise<void> {
     const coalesceMs = this.config.ttlAlarmCoalesceMs;
+    const nowMs = Date.now();
+    // Never trust a cached deadline that is already due/overdue: its alarm may have already
+    // fired or be settling, so re-check durable state.
+    if (this.scheduledTtlDeadlineMs !== null && this.scheduledTtlDeadlineMs <= nowMs) {
+      this.scheduledTtlDeadlineMs = null;
+    }
     if (this.scheduledTtlDeadlineMs === null) {
       // Cold / post-hibernation wake: inspect the already-armed durability_alarms row first.
-      // If an alarm is already pending within the coalesce window, hydrate RAM cache and skip
-      // both durability_alarms writes and synchronous AlarmManager CRDB updates.
-      const persisted = this.persistedReapAlarmMs();
+      // If an alarm is already pending in the future within the coalesce window, hydrate RAM
+      // cache and skip both durability_alarms writes and synchronous AlarmManager CRDB updates.
+      const persisted = this.persistedReapAlarmMs(nowMs);
       if (persisted !== null && persisted <= deadlineMs + coalesceMs) {
         this.scheduledTtlDeadlineMs = persisted;
         return;
       }
       const earliest = this.core.nextTtlDeadlineMs();
       const effectiveDeadline = earliest !== null ? Math.min(earliest, deadlineMs) : deadlineMs;
-      const target = Math.max(Date.now(), effectiveDeadline);
-      this.scheduledTtlDeadlineMs = target;
-      await this.alarms.reapTtl(target);
+      const target = Math.max(nowMs, effectiveDeadline);
+      try {
+        await this.alarms.reapTtl(target);
+        this.scheduledTtlDeadlineMs = target;
+      } catch (err) {
+        this.scheduledTtlDeadlineMs = null;
+        throw err;
+      }
       return;
     }
     // Never pull an already-armed alarm earlier by less than ttlAlarmCoalesceMs so TTL writes
@@ -1329,9 +1416,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     if (this.scheduledTtlDeadlineMs <= deadlineMs + coalesceMs) {
       return;
     }
-    const target = Math.max(Date.now(), deadlineMs);
-    this.scheduledTtlDeadlineMs = target;
-    await this.alarms.reapTtl(target);
+    const target = Math.max(nowMs, deadlineMs);
+    try {
+      await this.alarms.reapTtl(target);
+      this.scheduledTtlDeadlineMs = target;
+    } catch (err) {
+      this.scheduledTtlDeadlineMs = null;
+      throw err;
+    }
   }
 
   async reapExpired(nowMs?: number): Promise<{
@@ -1348,36 +1440,42 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     readonly hasMore: boolean;
   }> {
     const effectiveNow = nowMs ?? Date.now();
+    this.ttlReapInFlight = true;
     this.scheduledTtlDeadlineMs = null;
-    const recordWatchLog = this.isWatchLogActive(effectiveNow);
-    const outcome = this.core.reapExpired(effectiveNow, this.config.ttlReapBatchSize, {
-      watchLogMaxRows: this.config.watchLogMaxRows,
-      recordWatchLog,
-    });
-    if (this.watchHub.activeCount() > 0) {
-      for (const entry of outcome.reaped) {
-        this.watchHub.broadcastEvent(entry);
+    try {
+      const recordWatchLog = this.isWatchLogActive(effectiveNow);
+      const outcome = this.core.reapExpired(effectiveNow, this.config.ttlReapBatchSize, {
+        watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog,
+      });
+      if (this.watchHub.activeCount() > 0) {
+        for (const entry of outcome.reaped) {
+          this.watchHub.broadcastEvent(entry);
+        }
       }
-    }
-    if (outcome.reaped.length > 0) {
-      const table = this.core.tableName();
-      if (this.core.outboxEnabled()) {
-        this.maybeNotifyOutboxDrainer(effectiveNow, table, false);
+      if (outcome.reaped.length > 0) {
+        const table = this.core.tableName();
+        if (this.core.outboxEnabled()) {
+          this.maybeNotifyOutboxDrainer(effectiveNow, table, false);
+        }
+        this.maybeScheduleStatsReport(effectiveNow, table);
       }
-      this.maybeScheduleStatsReport(effectiveNow, table);
+      if (outcome.hasMore) {
+        await this.alarms.reapTtl(effectiveNow);
+        this.scheduledTtlDeadlineMs = effectiveNow;
+      } else if (outcome.nextDeadlineMs !== null) {
+        const nextTarget = Math.max(effectiveNow, outcome.nextDeadlineMs);
+        await this.alarms.reapTtl(nextTarget);
+        this.scheduledTtlDeadlineMs = nextTarget;
+      }
+      return {
+        reapedCount: outcome.reaped.length,
+        nextDeadlineMs: outcome.nextDeadlineMs,
+        hasMore: outcome.hasMore,
+      };
+    } finally {
+      this.ttlReapInFlight = false;
     }
-    if (outcome.hasMore) {
-      this.scheduledTtlDeadlineMs = effectiveNow;
-      await this.alarms.reapTtl(effectiveNow);
-    } else if (outcome.nextDeadlineMs !== null) {
-      this.scheduledTtlDeadlineMs = outcome.nextDeadlineMs;
-      await this.alarms.reapTtl(Math.max(effectiveNow, outcome.nextDeadlineMs));
-    }
-    return {
-      reapedCount: outcome.reaped.length,
-      nextDeadlineMs: outcome.nextDeadlineMs,
-      hasMore: outcome.hasMore,
-    };
   }
 
   // Hibernatable WebSocket endpoint for split-safe key/prefix subscriptions.
@@ -1565,11 +1663,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     explicitMid: Uint8Array | undefined,
     trigger: SplitTrigger,
     table?: string,
+    throwOnNoticeFailure = false,
   ): Promise<{ readonly notice: WireSplitNotice | null; readonly copyFailed: boolean }> {
     if (this.activeSplit !== null) {
       return this.activeSplit;
     }
-    const run = this.runSplitOnce(explicitMid, trigger, table);
+    const run = this.runSplitOnce(explicitMid, trigger, table, throwOnNoticeFailure);
     this.activeSplit = run;
     this.knownSingleGroup = null;
     try {
@@ -1585,6 +1684,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     explicitMid: Uint8Array | undefined,
     trigger: SplitTrigger,
     table?: string,
+    throwOnNoticeFailure = false,
   ): Promise<{ readonly notice: WireSplitNotice | null; readonly copyFailed: boolean }> {
     if (this.core.isUnsettledSnapshot()) {
       return { notice: null, copyFailed: false };
@@ -1642,6 +1742,17 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     if (!copied.ok) {
       this.core.abortSplit(rightShardId);
       this.shard.abortSplit(rightShardId);
+      // If reapTtl fired during splitting and cleared its alarm because all remaining TTL rows
+      // were in the frozen [mid, hi) half, re-arm it now that [mid, hi) is active again.
+      this.scheduledTtlDeadlineMs = null;
+      const restoredTtl = this.core.nextTtlDeadlineMs();
+      if (restoredTtl !== null) {
+        try {
+          await this.ensureTtlReapScheduled(restoredTtl);
+        } catch {
+          // Best-effort during abort; split retry / next write will reconcile.
+        }
+      }
       return { notice: null, copyFailed: true };
     }
 
@@ -1659,7 +1770,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         splitPoint: notice.splitKey,
         claimedByRight: copied.claimedByRight,
       });
-      this.scheduledTtlDeadlineMs = this.core.nextTtlDeadlineMs();
+      this.scheduledTtlDeadlineMs = null;
+      const leftTtl = this.core.nextTtlDeadlineMs();
+      if (leftTtl !== null) {
+        try {
+          await this.ensureTtlReapScheduled(leftTtl);
+        } catch {
+          // commitLeft already reconciled durability_alarms for surviving left rows.
+        }
+      }
       this.load.resetHotKeys();
       const leftStats = this.core.nextStatsReport(
         this.effectiveBytes(),
@@ -1694,6 +1813,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         jurisdiction,
         leftStats,
         rightStats,
+        throwOnNoticeFailure,
       );
       return {
         notice: toWireSplitNotice({
@@ -1714,7 +1834,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     table: string,
     jurisdiction: Jurisdiction | null,
     leftStats: ShardStatsReport,
-    rightStats: ShardStatsReport,
+    rightStats?: ShardStatsReport,
+    throwOnError = false,
   ): Promise<void> {
     try {
       await this.jobs.notifyRouter({
@@ -1726,12 +1847,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           splitKeyHex: splitKey.toHex(),
           rightShardId,
           leftStats: serializeStatsReport(leftStats),
-          rightStats: serializeStatsReport(rightStats),
+          ...(rightStats !== undefined ? { rightStats: serializeStatsReport(rightStats) } : {}),
         },
       });
     } catch (err) {
-      if (err instanceof DuplicateDurableCallError) return;
-      // Router notifications are best-effort; MOVED responses heal stale caches.
+      if (err instanceof DuplicateDurableCallError || err instanceof DuplicateDurablePayloadError) {
+        return;
+      }
+      if (throwOnError) throw err;
+      // Manual split callers still receive the notice directly; MOVED & reportStats self-heal.
     }
   }
 

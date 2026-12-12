@@ -92,12 +92,15 @@ export class KeystoneRouterCore {
   // Ephemeral shard telemetry lives in DO RAM so frequent stats reports never trigger
   // SQLite WAL commits / 5-follower SRS replication on the global router DO.
   private readonly shardStats = new Map<ShardId, CachedShardStats>();
+  // RAM cache of shard IDs already confirmed present in keystone_routes (0 SQLite ops on steady state).
+  private readonly knownRouteShardIds = new Set<ShardId>();
 
   constructor(rootShardId: ShardId, sql: KeystoneSqlStorage, tx: KeystoneTransactionHost) {
     this.rootShardId = rootShardId;
     this.sql = sql;
     this.tx = tx;
     this.initSchema(rootShardId);
+    this.knownRouteShardIds.add(rootShardId);
   }
 
   private initSchema(rootShardId: ShardId): void {
@@ -144,8 +147,26 @@ export class KeystoneRouterCore {
     return true;
   }
 
-  // Monotonic telemetry update from a leaf shard (RAM-only: 0 SQLite / SRS writes).
+  // Monotonic telemetry update from a leaf shard (RAM-only on steady state: 0 SQLite / SRS writes).
+  // If a child shard reports stats before/without its SplitNotice arriving, self-heal its grow-only
+  // route entry so Router snapshots and outbox drainers never permanently miss a split sibling.
   reportStats(report: ShardStatsReport): boolean {
+    if (!report.lo.isEmpty() && !this.knownRouteShardIds.has(report.shardId)) {
+      const splitKeyBytes = report.lo.toBytes();
+      const existing = this.sql
+        .exec("SELECT shard_id FROM keystone_routes WHERE split_key = ?", splitKeyBytes)
+        .toArray();
+      if (existing[0] === undefined) {
+        this.tx.transactionSync(() => {
+          this.sql.exec(
+            "INSERT OR IGNORE INTO keystone_routes (split_key, shard_id) VALUES (?, ?)",
+            splitKeyBytes,
+            report.shardId,
+          );
+        });
+      }
+      this.knownRouteShardIds.add(report.shardId);
+    }
     const applied = this.upsertStatsInMemory(report);
     KEYSTONE_TRACE.emit("keystone-router", "router_apply_stats", {
       shardId: report.shardId,
@@ -173,6 +194,7 @@ export class KeystoneRouterCore {
       }
       return false;
     });
+    this.knownRouteShardIds.add(notice.rightShardId);
     if (notice.leftStats !== undefined) {
       this.upsertStatsInMemory(notice.leftStats);
     }

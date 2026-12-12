@@ -208,8 +208,15 @@ impl World {
         } else {
             self._max_stats
         };
+        // Self-heal missing child routes when a shard's stats report arrives before/without SplitNotice.
+        let next_router = if report.stats.lo < KEYS && !(report.stats.lo in self.router.keys()) {
+            self.router.update(report.stats.lo, report.shard)
+        } else {
+            self.router
+        };
         Self {
             ..self,
+            router: next_router,
             router_stats: next_router_stats,
             _max_stats: next_max_stats,
         }
