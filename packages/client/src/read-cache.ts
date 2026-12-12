@@ -31,6 +31,7 @@ export interface ReadCacheEntry {
   readonly value: JsonValue;
   readonly storedAtMs: number;
   readonly expiresAtMs: number;
+  readonly keyExpiresAtMs?: number;
 }
 
 export interface ReadCacheStore {
@@ -93,6 +94,7 @@ export class MemoryReadCacheStore implements ReadCacheStore {
       value: structuredClone(entry.value),
       storedAtMs: entry.storedAtMs,
       expiresAtMs: entry.expiresAtMs,
+      ...(entry.keyExpiresAtMs !== undefined ? { keyExpiresAtMs: entry.keyExpiresAtMs } : {}),
     };
   }
 
@@ -112,6 +114,7 @@ export class MemoryReadCacheStore implements ReadCacheStore {
       value: structuredClone(entry.value),
       storedAtMs: entry.storedAtMs,
       expiresAtMs: entry.expiresAtMs,
+      ...(entry.keyExpiresAtMs !== undefined ? { keyExpiresAtMs: entry.keyExpiresAtMs } : {}),
     });
   }
 
@@ -166,16 +169,24 @@ function parseEnvelope(decoded: JsonValue): ReadCacheEntry | null {
   const value = decoded["v"];
   const storedAtMs = decoded["s"];
   const expiresAtMs = decoded["e"];
+  const keyExpiresAtMs = decoded["ke"];
   if (
     value === undefined ||
     typeof storedAtMs !== "number" ||
     !Number.isFinite(storedAtMs) ||
     typeof expiresAtMs !== "number" ||
-    !Number.isFinite(expiresAtMs)
+    !Number.isFinite(expiresAtMs) ||
+    (keyExpiresAtMs !== undefined &&
+      (typeof keyExpiresAtMs !== "number" || !Number.isFinite(keyExpiresAtMs)))
   ) {
     return null;
   }
-  return { value, storedAtMs, expiresAtMs };
+  return {
+    value,
+    storedAtMs,
+    expiresAtMs,
+    ...(keyExpiresAtMs !== undefined ? { keyExpiresAtMs } : {}),
+  };
 }
 
 function normalizeOrigin(origin: string | undefined): string {
@@ -245,6 +256,7 @@ export class WorkersCacheStore implements ReadCacheStore {
       v: entry.value,
       s: entry.storedAtMs,
       e: entry.expiresAtMs,
+      ...(entry.keyExpiresAtMs !== undefined ? { ke: entry.keyExpiresAtMs } : {}),
     });
     const response = new Response(new Uint8Array(body), {
       status: 200,
@@ -339,6 +351,7 @@ export class KeystoneReadCache<
   private readonly now: () => number;
   private readonly traceColo: number;
   private readonly generations = new Map<string, number>();
+  private readonly inFlightRefs = new Map<string, number>();
   private readonly swrInFlight = new Set<string>();
 
   constructor(
@@ -382,10 +395,54 @@ export class KeystoneReadCache<
     return this.generations.get(cacheKey) ?? 0;
   }
 
+  private acquireInFlight(cacheKey: string): number {
+    this.inFlightRefs.set(cacheKey, (this.inFlightRefs.get(cacheKey) ?? 0) + 1);
+    return this.getGeneration(cacheKey);
+  }
+
+  private releaseInFlight(cacheKey: string): void {
+    const remaining = (this.inFlightRefs.get(cacheKey) ?? 0) - 1;
+    if (remaining <= 0) {
+      this.inFlightRefs.delete(cacheKey);
+      this.generations.delete(cacheKey);
+    } else {
+      this.inFlightRefs.set(cacheKey, remaining);
+    }
+  }
+
   private bumpGeneration(cacheKey: string): number {
+    // Only need to bump generation when a concurrent read/SWR/write holds a ref on this key,
+    // keeping `generations` strictly bounded by in-flight concurrency instead of growing forever.
+    if (!this.inFlightRefs.has(cacheKey)) {
+      return 0;
+    }
     const next = this.getGeneration(cacheKey) + 1;
     this.generations.set(cacheKey, next);
     return next;
+  }
+
+  private buildCacheEntry(
+    value: JsonValue,
+    storedAtMs: number,
+    keyExpiresAtMs?: number,
+  ): { readonly entry: ReadCacheEntry; readonly ttlMs: number } | null {
+    const cacheExpiresAtMs =
+      keyExpiresAtMs !== undefined
+        ? Math.min(storedAtMs + this.ttlMs, keyExpiresAtMs)
+        : storedAtMs + this.ttlMs;
+    const effectiveTtlMs = cacheExpiresAtMs - storedAtMs;
+    if (effectiveTtlMs <= 0) {
+      return null;
+    }
+    return {
+      entry: {
+        value,
+        storedAtMs,
+        expiresAtMs: cacheExpiresAtMs,
+        ...(keyExpiresAtMs !== undefined ? { keyExpiresAtMs } : {}),
+      },
+      ttlMs: effectiveTtlMs,
+    };
   }
 
   private shouldTriggerSwr(entry: ReadCacheEntry, nowMs: number): boolean {
@@ -439,15 +496,12 @@ export class KeystoneReadCache<
       });
       if (cacheable) {
         const refreshedAtMs = this.now();
-        await this.storeEntry(
-          cacheKey,
-          {
-            value: result.value,
-            storedAtMs: refreshedAtMs,
-            expiresAtMs: refreshedAtMs + this.ttlMs,
-          },
-          this.ttlMs,
-        );
+        const built = this.buildCacheEntry(result.value, refreshedAtMs, result.expiresAtMs);
+        if (built !== null) {
+          await this.storeEntry(cacheKey, built.entry, built.ttlMs);
+        } else {
+          await this.evictKey(cacheKey);
+        }
       } else {
         await this.evictKey(cacheKey);
       }
@@ -455,13 +509,14 @@ export class KeystoneReadCache<
       // SWR refresh is best-effort; transient origin errors leave the entry to expire at TTL.
     } finally {
       this.swrInFlight.delete(cacheKey);
+      this.releaseInFlight(cacheKey);
     }
   }
 
   private scheduleSwrRefresh(tuple: TupleKey, term: OrderedTerm, cacheKey: string): void {
     if (this.swrInFlight.has(cacheKey)) return;
     this.swrInFlight.add(cacheKey);
-    const generation = this.getGeneration(cacheKey);
+    const generation = this.acquireInFlight(cacheKey);
     const refreshPromise = this.runSwrRefresh(tuple, term, cacheKey, generation);
     if (this.waitUntil !== undefined) {
       this.waitUntil(refreshPromise);
@@ -474,67 +529,74 @@ export class KeystoneReadCache<
     const { term, tuple } = normalizeKey(key);
     const cacheKey = this.buildCacheKey(term);
     const nowMs = this.now();
-    const generation = this.getGeneration(cacheKey);
+    const generation = this.acquireInFlight(cacheKey);
 
-    if (this.l1 !== undefined) {
-      const l1Hit = await this.l1.get(cacheKey, nowMs);
-      if (l1Hit !== null && nowMs < l1Hit.expiresAtMs) {
-        KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
-          colo: this.traceColo,
-          key: term.toBytes(),
-          hit: true,
-          tier: "l1",
-        });
-        if (this.shouldTriggerSwr(l1Hit, nowMs)) {
-          this.scheduleSwrRefresh(tuple, term, cacheKey);
+    try {
+      if (this.l1 !== undefined) {
+        const l1Hit = await this.l1.get(cacheKey, nowMs);
+        if (l1Hit !== null && nowMs < l1Hit.expiresAtMs) {
+          KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
+            colo: this.traceColo,
+            key: term.toBytes(),
+            hit: true,
+            tier: "l1",
+          });
+          if (this.shouldTriggerSwr(l1Hit, nowMs)) {
+            this.scheduleSwrRefresh(tuple, term, cacheKey);
+          }
+          return {
+            found: true,
+            value: structuredClone(l1Hit.value),
+            ...(l1Hit.keyExpiresAtMs !== undefined ? { expiresAtMs: l1Hit.keyExpiresAtMs } : {}),
+          };
         }
-        return { found: true, value: structuredClone(l1Hit.value) };
       }
-    }
 
-    if (this.l2 !== undefined) {
-      const l2Hit = await this.l2.get(cacheKey, nowMs);
-      if (l2Hit !== null && nowMs < l2Hit.expiresAtMs) {
-        if (this.l1 !== undefined && this.getGeneration(cacheKey) === generation) {
-          await this.l1.set(cacheKey, l2Hit, Math.max(1, l2Hit.expiresAtMs - nowMs));
+      if (this.l2 !== undefined) {
+        const l2Hit = await this.l2.get(cacheKey, nowMs);
+        if (l2Hit !== null && nowMs < l2Hit.expiresAtMs) {
+          if (this.l1 !== undefined && this.getGeneration(cacheKey) === generation) {
+            await this.l1.set(cacheKey, l2Hit, Math.max(1, l2Hit.expiresAtMs - nowMs));
+          }
+          KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
+            colo: this.traceColo,
+            key: term.toBytes(),
+            hit: true,
+            tier: "l2",
+          });
+          if (this.shouldTriggerSwr(l2Hit, nowMs)) {
+            this.scheduleSwrRefresh(tuple, term, cacheKey);
+          }
+          return {
+            found: true,
+            value: structuredClone(l2Hit.value),
+            ...(l2Hit.keyExpiresAtMs !== undefined ? { expiresAtMs: l2Hit.keyExpiresAtMs } : {}),
+          };
         }
-        KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
-          colo: this.traceColo,
-          key: term.toBytes(),
-          hit: true,
-          tier: "l2",
-        });
-        if (this.shouldTriggerSwr(l2Hit, nowMs)) {
-          this.scheduleSwrRefresh(tuple, term, cacheKey);
-        }
-        return { found: true, value: structuredClone(l2Hit.value) };
       }
+
+      const result = await this.table.get(tuple);
+      const cacheable = result.found && this.shouldCache(result.value);
+      KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
+        colo: this.traceColo,
+        key: term.toBytes(),
+        hit: false,
+        found: result.found,
+        cacheable,
+      });
+
+      if (cacheable && this.getGeneration(cacheKey) === generation) {
+        const storedAtMs = this.now();
+        const built = this.buildCacheEntry(result.value, storedAtMs, result.expiresAtMs);
+        if (built !== null) {
+          await this.storeEntry(cacheKey, built.entry, built.ttlMs);
+        }
+      }
+
+      return result;
+    } finally {
+      this.releaseInFlight(cacheKey);
     }
-
-    const result = await this.table.get(tuple);
-    const cacheable = result.found && this.shouldCache(result.value);
-    KEYSTONE_TRACE.emit("keystone-read-cache", "get", {
-      colo: this.traceColo,
-      key: term.toBytes(),
-      hit: false,
-      found: result.found,
-      cacheable,
-    });
-
-    if (cacheable && this.getGeneration(cacheKey) === generation) {
-      const storedAtMs = this.now();
-      await this.storeEntry(
-        cacheKey,
-        {
-          value: result.value,
-          storedAtMs,
-          expiresAtMs: storedAtMs + this.ttlMs,
-        },
-        this.ttlMs,
-      );
-    }
-
-    return result;
   }
 
   async put(

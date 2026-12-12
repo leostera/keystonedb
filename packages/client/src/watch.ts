@@ -8,7 +8,6 @@ import {
   OrderedTerm,
   ShardId,
   decodeTuple,
-  nextBytePrefix,
   type JsonValue,
   type TupleKey,
   type WatchEvent,
@@ -187,10 +186,10 @@ export function resolvePrefixBounds(prefix: TupleKey | OrderedTerm): {
   if (term.isEmpty()) {
     return { prefix: term, endBound: null };
   }
-  const endBytes = nextBytePrefix(term.toBytes());
+  const range = Cursor.prefixRange(term);
   return {
     prefix: term,
-    endBound: endBytes !== null ? Cursor.fromBytes(endBytes) : null,
+    endBound: range.end,
   };
 }
 

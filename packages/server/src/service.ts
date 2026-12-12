@@ -23,6 +23,7 @@ import {
 import {
   fromWireRouterTableStats,
   Jurisdiction,
+  LamportVersion,
   OutboxSeq,
   ScanCursor,
   ScanCursorToken,
@@ -240,6 +241,7 @@ export class KeystoneTable extends RpcTarget {
               headers: { Upgrade: "websocket" },
             });
             if (response.webSocket === null) {
+              await response.body?.cancel();
               throw new Error(`Shard ${shardId} did not upgrade watch connection to WebSocket`);
             }
             return response.webSocket;
@@ -309,7 +311,7 @@ export class KeystoneTable extends RpcTarget {
       url.searchParams.set("endHex", bounds.endBound.toHex());
     }
     if (options?.afterVersion !== undefined) {
-      url.searchParams.set("afterVersion", String(options.afterVersion));
+      url.searchParams.set("afterVersion", String(LamportVersion.parse(options.afterVersion)));
     }
     return this.shardNs
       .get(this.shardNs.idFromString(targetShardId))

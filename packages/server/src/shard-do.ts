@@ -1269,13 +1269,17 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       return new Response("Shard not ready", { status: 503 });
     }
 
+    const meta = this.core.meta();
+    if (prefixEnd !== null && prefixEnd.lte(meta.lo)) {
+      return new Response("Watch range does not overlap shard bounds", { status: 400 });
+    }
+
     const pair = new WebSocketPair();
     const clientSocket = pair[0];
     const serverSocket = pair[1];
     this.ctx.acceptWebSocket(serverSocket, [WATCH_SOCKET_TAG]);
 
     const shardId = this.ctx.id.toString();
-    const meta = this.core.meta();
     const moved = this.core.movedFor(prefixStart);
     if (moved !== null) {
       this.watchHub.sendFrame(serverSocket, {
@@ -1578,24 +1582,30 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       try {
         const snapshot = await storage.snapshot();
         const restoreStub = shardNs.get(rightId);
+        let restoreAttempted = true;
         try {
-          await restoreStub.restoreFromSnapshot(snapshot, table);
+          const accepted = await restoreStub.restoreFromSnapshot(snapshot, table);
+          if (!accepted) {
+            restoreAttempted = false;
+          }
         } catch {
           // ctx.abort() closes the restore RPC so R wakes on the restored snapshot.
         }
-        const settleStub = shardNs.get(rightId);
-        const settled = await settleStub.settleSnapshot(
-          table,
-          payload.lo.toBytes(),
-          splitId,
-          hadActiveWatchers,
-        );
-        if (settled.settled) {
-          return {
-            ok: true,
-            rightInitVersion: LamportVersion.parse(settled.versionClock),
-            claimedByRight: settled.claimedByRight,
-          };
+        if (restoreAttempted) {
+          const settleStub = shardNs.get(rightId);
+          const settled = await settleStub.settleSnapshot(
+            table,
+            payload.lo.toBytes(),
+            splitId,
+            hadActiveWatchers,
+          );
+          if (settled.settled) {
+            return {
+              ok: true,
+              rightInitVersion: LamportVersion.parse(settled.versionClock),
+              claimedByRight: settled.claimedByRight,
+            };
+          }
         }
       } catch {
         // Local workerd does not implement snapshots yet; fall back to logical copy.

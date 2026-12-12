@@ -70,7 +70,12 @@ export abstract class KeystoneOutboxDrainerDO<Env = unknown> extends DurableObje
           // schedules a fresh durable follow-up instead of coalescing onto the active run.
           this.bumpGeneration(table, jurisdiction);
           const indexed = this.openIndexedTable(table, jurisdiction);
-          const result = await indexed.drainOutbox(payload.batchSize);
+          let result: DrainOutboxResult;
+          try {
+            result = await indexed.drainOutbox(payload.batchSize);
+          } finally {
+            this.disposeHandle(indexed);
+          }
           // Self-continue immediately when a full batch was processed so backlog drains promptly.
           if (result.eventsProcessed >= payload.batchSize) {
             await this.enqueueDrain(table, jurisdiction, payload.batchSize, 0);
@@ -119,11 +124,23 @@ export abstract class KeystoneOutboxDrainerDO<Env = unknown> extends DurableObje
     const parsedTable = TableName.parse(table);
     const parsedJurisdiction = Jurisdiction.parseNullable(jurisdiction);
     const indexed = this.openIndexedTable(parsedTable, parsedJurisdiction);
-    return indexed.drainOutbox(batchSize ?? this.drainBatchSize());
+    try {
+      return await indexed.drainOutbox(batchSize ?? this.drainBatchSize());
+    } finally {
+      this.disposeHandle(indexed);
+    }
   }
 
   override async alarm(info?: AlarmInvocationInfo): Promise<void> {
     await this.jobs.alarm(info);
+  }
+
+  private disposeHandle(handle: unknown): void {
+    if (typeof handle !== "object" || handle === null) return;
+    const disposeFn: unknown = Reflect.get(handle, Symbol.dispose);
+    if (typeof disposeFn === "function") {
+      Reflect.apply(disposeFn, handle, []);
+    }
   }
 
   private scopeKey(table: TableName, jurisdiction: Jurisdiction | null): string {

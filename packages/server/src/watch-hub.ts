@@ -15,7 +15,7 @@ import {
   OrderedTerm,
   ShardId,
   decodeTuple,
-  nextBytePrefix,
+  prefixRange,
   type TupleKey,
   type WatchLogEntry,
   type WatchServerFrame,
@@ -64,7 +64,7 @@ function classifyTuplePrefixDepth(prefix: OrderedTerm, end: Cursor | null): numb
   }
   try {
     const decoded = decodeTuple(prefix.toBytes());
-    const expectedEnd = nextBytePrefix(prefix.toBytes());
+    const expectedEnd = prefixRange(decoded).end;
     if (expectedEnd === null) {
       return end === null ? decoded.length : null;
     }
@@ -110,6 +110,11 @@ export class ShardWatchHub {
   activeCount(): number {
     this.ensureHydrated();
     return this.bySocket.size;
+  }
+
+  rawWatcherCount(): number {
+    this.ensureHydrated();
+    return this.rawWatchers.size;
   }
 
   sendFrame(ws: WebSocket, frame: WatchServerFrame): boolean {

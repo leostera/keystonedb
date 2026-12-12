@@ -155,9 +155,8 @@ function isJsonObject(value: JsonValue | undefined): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseTupleKeyFromJson(value: JsonValue | undefined): TupleKey | null {
-  if (!Array.isArray(value)) return null;
-  const out: Array<string | number | boolean | null> = [];
+function parseLegacyTupleArray(value: readonly JsonValue[]): TupleKey | null {
+  const out: Array<string | number | boolean | null | TupleKey> = [];
   for (const item of value) {
     if (
       item === null ||
@@ -166,6 +165,10 @@ function parseTupleKeyFromJson(value: JsonValue | undefined): TupleKey | null {
       typeof item === "boolean"
     ) {
       out.push(item);
+    } else if (Array.isArray(item)) {
+      const nested = parseLegacyTupleArray(item);
+      if (nested === null) return null;
+      out.push(nested);
     } else {
       return null;
     }
@@ -173,25 +176,24 @@ function parseTupleKeyFromJson(value: JsonValue | undefined): TupleKey | null {
   return out;
 }
 
-function tupleKeyToJson(key: TupleKey): JsonValue[] {
-  const out: JsonValue[] = [];
-  for (const item of key) {
-    if (
-      item === null ||
-      typeof item === "string" ||
-      typeof item === "number" ||
-      typeof item === "boolean"
-    ) {
-      out.push(item);
-    } else if (typeof item === "bigint") {
-      out.push(item.toString());
-    } else if (item instanceof Uint8Array) {
-      out.push(OrderedTerm.parse(item).toHex());
-    } else {
-      out.push(tupleKeyToJson(item));
+function parseTupleKeyFromJson(value: JsonValue | undefined): TupleKey | null {
+  // Lossless canonical tuple hex format (preserves bigint, Uint8Array, and nested tuples).
+  if (typeof value === "string") {
+    try {
+      return OrderedTerm.fromHex(value).decode();
+    } catch {
+      return null;
     }
   }
-  return out;
+  // Backwards-compatible parser for legacy JSON-array fence/entry records.
+  if (Array.isArray(value)) {
+    return parseLegacyTupleArray(value);
+  }
+  return null;
+}
+
+function tupleKeyToJson(key: TupleKey): string {
+  return OrderedTerm.encode(key).toHex();
 }
 
 function parseFenceRecord(value: JsonValue | undefined): FenceRecord | null {
@@ -551,6 +553,19 @@ export class KeystoneIndexedTable<
       typeof options === "number" ? options : (options.batchSize ?? DEFAULT_OUTBOX_BATCH_SIZE);
     const maxEvents =
       typeof options === "number" ? options : (options.maxEvents ?? Number.POSITIVE_INFINITY);
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0) {
+      throw new RangeError(
+        `drainOutbox batchSize must be a positive safe integer, got ${batchSize}`,
+      );
+    }
+    if (
+      maxEvents !== Number.POSITIVE_INFINITY &&
+      (!Number.isSafeInteger(maxEvents) || maxEvents <= 0)
+    ) {
+      throw new RangeError(
+        `drainOutbox maxEvents must be a positive safe integer, got ${maxEvents}`,
+      );
+    }
     const shardIds = await this.listShards();
     let shardsVisited = 0;
     let eventsProcessed = 0;
@@ -703,5 +718,19 @@ export class KeystoneIndexedTable<
       throw new Error("Index table does not support count()");
     }
     return table.count([ENTRY_PREFIX, ...prefix]);
+  }
+
+  [Symbol.dispose](): void {
+    const disposeIfSupported = (target: unknown): void => {
+      if (typeof target !== "object" || target === null) return;
+      const disposeFn: unknown = Reflect.get(target, Symbol.dispose);
+      if (typeof disposeFn === "function") {
+        Reflect.apply(disposeFn, target, []);
+      }
+    };
+    disposeIfSupported(this.primary);
+    for (const indexTable of this.indexTables.values()) {
+      disposeIfSupported(indexTable);
+    }
   }
 }

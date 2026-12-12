@@ -534,6 +534,7 @@ export class KeystoneShardCore {
     if (afterVersion < compactedThrough) {
       return { compacted: true, currentVersion };
     }
+    const fetchLimit = limit + 1;
     const rows =
       prefixEnd === null
         ? this.sql
@@ -545,7 +546,7 @@ export class KeystoneShardCore {
                LIMIT ?`,
               afterVersion,
               prefixStart.toBytes(),
-              limit,
+              fetchLimit,
             )
             .toArray()
         : this.sql
@@ -558,9 +559,14 @@ export class KeystoneShardCore {
               afterVersion,
               prefixStart.toBytes(),
               prefixEnd.toBytes(),
-              limit,
+              fetchLimit,
             )
             .toArray();
+    // If more retained events match than `limit` allows (e.g. during batch-trim slack),
+    // trigger a clean resync instead of silently truncating the tail of the replay window.
+    if (rows.length > limit) {
+      return { compacted: true, currentVersion };
+    }
     const events: WatchLogEntry[] = rows.map((row) => ({
       version: LamportVersion.parse(toNumber(row["version"])),
       key: toTerm(row["key"]),
@@ -729,6 +735,9 @@ export class KeystoneShardCore {
   ackOutbox(seqs: readonly OutboxSeq[]): number {
     if (seqs.length === 0) return 0;
     return this.runMutatingTx(() => {
+      // Hydrate BEFORE deleting outbox rows so a cold shard recovers MAX(keystone_outbox.version)
+      // and flushes it durably into keystone_meta.version_clock in this transaction.
+      this.hydrateHotMeta();
       let deleted = 0;
       for (const seq of seqs) {
         const exists = this.sql
@@ -1902,7 +1911,9 @@ export class KeystoneShardCore {
     const payload = this.runMutatingTx((): SplitCopyPayload | null => {
       const meta = this.meta();
       if (meta.status !== "active") return null;
-      // Flush any buffered in-memory kv_bytes / version_clock before freezing and snapshotting.
+      // Hydrate and flush kv_bytes / version_clock before freezing and snapshotting so a cold
+      // shard recovers any unflushed Lamport versions from outbox/watch_log before splitting.
+      this.hydrateHotMeta();
       this.flushHotMetaInTx();
 
       const mid = explicitMid ?? this.pickByteMedianSplitKey();
@@ -2132,7 +2143,8 @@ export class KeystoneShardCore {
           `UPDATE keystone_meta
            SET status = 'active', lo = ?, split_mid = NULL, split_right_id = NULL,
                split_from_id = NULL, split_epoch = 0, stats_seq = 0,
-               watch_compacted_through = version_clock,
+               version_clock = MAX(version_clock, COALESCE((SELECT MAX(version) FROM keystone_outbox), 0)),
+               watch_compacted_through = MAX(version_clock, COALESCE((SELECT MAX(version) FROM keystone_outbox), 0)),
                table_name = COALESCE(?, table_name)
            WHERE id = 1`,
           splitMidBytes,
@@ -2192,6 +2204,7 @@ export class KeystoneShardCore {
       }
       const { mid, rightShardId } = meta.split;
       const midBytes = mid.toBytes();
+      this.hydrateHotMeta();
       this.sql.exec("DELETE FROM keystone_kv WHERE key >= ?", midBytes);
       this.sql.exec("DELETE FROM keystone_outbox WHERE key >= ?", midBytes);
       this.flushHotMetaInTx();
@@ -2229,6 +2242,7 @@ export class KeystoneShardCore {
       if (expectedRightShardId !== undefined && meta.split?.rightShardId !== expectedRightShardId) {
         return false;
       }
+      this.hydrateHotMeta();
       this.flushHotMetaInTx();
       this.sql.exec(
         `UPDATE keystone_meta
