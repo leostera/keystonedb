@@ -520,7 +520,18 @@ export class KeystoneWatchStream implements AsyncIterable<WatchEvent>, AsyncDisp
         if (prevVer !== undefined && frame.version <= prevVer) {
           return undefined;
         }
+        // Keep insertion order fresh and bound per-key dedup map so long-lived root/prefix
+        // streams cannot grow memory unboundedly.
+        if (prevVer !== undefined) {
+          this.lastDeliveredVersionByKey.delete(frame.keyHex);
+        }
         this.lastDeliveredVersionByKey.set(frame.keyHex, frame.version);
+        if (this.lastDeliveredVersionByKey.size > 65_536) {
+          const oldest = this.lastDeliveredVersionByKey.keys().next().value;
+          if (oldest !== undefined) {
+            this.lastDeliveredVersionByKey.delete(oldest);
+          }
+        }
         const keyTerm = OrderedTerm.fromHex(frame.keyHex);
         const key = decodeKeyTerm(keyTerm);
         if (frame.op === "put") {

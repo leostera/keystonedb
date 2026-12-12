@@ -308,7 +308,6 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
   constructor(ctx: DurableObjectState, env: KeystoneShardEnv) {
     super(ctx, env);
-    KeystoneShardCore.migrate(this.ctx.storage);
     this.config = resolveShardConfig(env);
     this.load = new ShardLoadTracker(this.config.rpsWindowSeconds);
     const sql: KeystoneSqlStorage = this.ctx.storage.sql;
@@ -680,16 +679,34 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
       }));
 
-      for (const item of parsedItems) {
-        this.load.record(nowMs, item.key);
+      // Fast read-only routing check BEFORE load tracking and queue-lateness shedding
+      // so stale clients targeting moved keys immediately receive MOVED without polluting
+      // this shard's RPS/hot-key tracker.
+      const preMoved = parsedItems.map((item) => this.core.movedFor(item.key));
+      const allMoved = preMoved.every((m) => m !== null);
+      if (allMoved) {
+        return preMoved.map((m) => {
+          if (m === null) {
+            throw new Error("batchPut() invariant violation: expected MOVED result");
+          }
+          return toWirePutResult(m);
+        });
+      }
+
+      for (let i = 0; i < parsedItems.length; i += 1) {
+        const item = parsedItems[i];
+        if (item !== undefined && preMoved[i] === null) {
+          this.load.record(nowMs, item.key);
+        }
       }
       if (this.isLate(issuedAt, nowMs)) {
         await this.maybeScheduleRpsSplit(nowMs, table);
         const overloaded = overloadedResponse("QUEUE_LATENESS");
-        return parsedItems.map(() => overloaded);
+        return preMoved.map((m) => (m !== null ? toWirePutResult(m) : overloaded));
       }
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction);
+      const hasWatchers = this.watchHub.activeCount() > 0;
       const recordWatchLog = this.isWatchLogActive(nowMs);
       const results = this.core.batchPut(parsedItems, {
         maxBytes: this.config.maxBytes,
@@ -699,9 +716,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         recordWatchLog,
         nowMs,
         retryAfterMs: retryAfterDelayMs(),
+        ...(hasWatchers
+          ? {
+              onCommittedEvent: (event) => {
+                this.watchHub.broadcastEvent(event);
+              },
+            }
+          : {}),
       });
 
-      const hasWatchers = this.watchHub.activeCount() > 0;
       let minTtlDeadline: number | null = null;
       let anySwapped = false;
       let anyOutbox = false;
@@ -710,8 +733,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
       for (let i = 0; i < results.length; i += 1) {
         const res = results[i];
-        const item = parsedItems[i];
-        if (res === undefined || item === undefined) continue;
+        if (res === undefined) continue;
         if (!res.ok) {
           if (res.code === "OVERLOADED") {
             if (res.reason === "OUTBOX_BACKPRESSURE") {
@@ -730,15 +752,6 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         if (res.expiresAtMs !== undefined) {
           minTtlDeadline =
             minTtlDeadline === null ? res.expiresAtMs : Math.min(minTtlDeadline, res.expiresAtMs);
-        }
-        if (hasWatchers) {
-          this.watchHub.broadcastEvent({
-            version: res.version ?? this.core.versionClock(),
-            key: item.key,
-            op: "put",
-            value: item.value,
-            expiresAtMs: res.expiresAtMs ?? null,
-          });
         }
       }
 
@@ -1041,6 +1054,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     table: string,
     splitId?: string,
     durabilitySlice?: RightShardSlice,
+    hadActiveWatchers?: boolean,
   ): Promise<{
     readonly applied: boolean;
     readonly matches: boolean;
@@ -1050,6 +1064,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const decoded = fromWireSplitCopyPayload(payload);
     const outcome = this.core.applySplitCopy(decoded, table);
     if (outcome.applied || outcome.matches) {
+      if (hadActiveWatchers === true) {
+        // Keep keystone_watch_log active on R during the split handoff grace window so writes
+        // landing on R before watchers reconnect never trigger spurious resync_required.
+        this.watchActiveUntilMs = Math.max(
+          this.watchActiveUntilMs,
+          Date.now() + WATCH_LOG_GRACE_MS,
+        );
+      }
       const imported = await this.shard.importRightSlice({
         splitId: splitId ?? this.ctx.id.toString(),
         splitPoint: decoded.lo,
@@ -1088,6 +1110,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     table: string,
     expectedLo?: Uint8Array,
     splitId?: string,
+    hadActiveWatchers?: boolean,
   ): Promise<{
     readonly settled: boolean;
     readonly versionClock: number;
@@ -1096,6 +1119,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const parsedLo = expectedLo !== undefined ? OrderedTerm.parse(expectedLo) : undefined;
     const result = this.core.settleFromSnapshot(parsedLo, table, { skipDurabilitySettle: true });
     if (result.settled) {
+      if (hadActiveWatchers === true) {
+        this.watchActiveUntilMs = Math.max(
+          this.watchActiveUntilMs,
+          Date.now() + WATCH_LOG_GRACE_MS,
+        );
+      }
       const splitPoint = result.splitKey ?? parsedLo ?? OrderedTerm.EMPTY;
       const shardSettled = await this.shard.settleRight({
         splitId: splitId ?? this.ctx.id.toString(),
@@ -1538,6 +1567,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     readonly rightInitVersion: LamportVersion | null;
     readonly claimedByRight: ClaimedByRight;
   }> {
+    const hadActiveWatchers = this.isWatchLogActive(Date.now());
     const storage = asSnapshotStorage(this.ctx.storage);
     if (storage.snapshot !== undefined) {
       try {
@@ -1549,7 +1579,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           // ctx.abort() closes the restore RPC so R wakes on the restored snapshot.
         }
         const settleStub = shardNs.get(rightId);
-        const settled = await settleStub.settleSnapshot(table, payload.lo.toBytes(), splitId);
+        const settled = await settleStub.settleSnapshot(
+          table,
+          payload.lo.toBytes(),
+          splitId,
+          hadActiveWatchers,
+        );
         if (settled.settled) {
           return {
             ok: true,
@@ -1570,6 +1605,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         table,
         splitId,
         durabilitySlice,
+        hadActiveWatchers,
       );
       if (outcome.applied || outcome.matches) {
         return {

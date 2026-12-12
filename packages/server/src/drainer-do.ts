@@ -44,12 +44,21 @@ export abstract class KeystoneOutboxDrainerDO<Env = unknown> extends DurableObje
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS keystone_drainer_state (
-        scope TEXT PRIMARY KEY,
-        generation INTEGER NOT NULL DEFAULT 0
-      ) WITHOUT ROWID;
-    `);
+    // Read-only fast path so cold wakes don't take a SQLite write lock when table exists.
+    const hasStateTable =
+      this.ctx.storage.sql
+        .exec(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keystone_drainer_state' LIMIT 1",
+        )
+        .toArray().length > 0;
+    if (!hasStateTable) {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS keystone_drainer_state (
+          scope TEXT PRIMARY KEY,
+          generation INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
+      `);
+    }
     this.jobs = new Durability({
       context: this.ctx,
       retries: { maxAttempts: this.maxDrainAttempts() },

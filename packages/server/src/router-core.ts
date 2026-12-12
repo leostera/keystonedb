@@ -57,10 +57,18 @@ interface CachedShardStats {
 function isNewerReport(
   incomingEpoch: StatsEpoch,
   incomingSeq: StatsSeq,
+  incomingUpdatedAtMs: number,
   storedEpoch: StatsEpoch,
   storedSeq: StatsSeq,
+  storedUpdatedAtMs: number,
 ): boolean {
-  return incomingEpoch > storedEpoch || (incomingEpoch === storedEpoch && incomingSeq > storedSeq);
+  if (incomingEpoch !== storedEpoch) return incomingEpoch > storedEpoch;
+  // Compare (updatedAtMs, seq) within an epoch so a shard that hibernates and wakes cold
+  // with RAM stats_seq reset to 1 still supersedes older reports without persisting stats_seq.
+  if (incomingUpdatedAtMs !== storedUpdatedAtMs) {
+    return incomingUpdatedAtMs > storedUpdatedAtMs;
+  }
+  return incomingSeq > storedSeq;
 }
 
 export class KeystoneRouterCore {
@@ -113,7 +121,14 @@ export class KeystoneRouterCore {
     const existing = this.shardStats.get(report.shardId);
     if (
       existing !== undefined &&
-      !isNewerReport(report.epoch, report.seq, existing.epoch, existing.seq)
+      !isNewerReport(
+        report.epoch,
+        report.seq,
+        report.updatedAtMs,
+        existing.epoch,
+        existing.seq,
+        existing.updatedAtMs,
+      )
     ) {
       return false;
     }

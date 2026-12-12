@@ -432,9 +432,19 @@ export class KeystoneClient {
           : opts?.expected !== undefined
             ? EncodedValue.encode(opts.expected).toBytes()
             : undefined;
+      const retryOptions: PutOptions | undefined =
+        opts === undefined
+          ? undefined
+          : {
+              ...(opts.ifAbsent === true ? { ifAbsent: true as const } : {}),
+              ...(opts.expected !== undefined ? { expected: opts.expected } : {}),
+              ...(opts.recordOutbox !== undefined ? { recordOutbox: opts.recordOutbox } : {}),
+              ...(resolvedExpiresAtMs !== null ? { expiresAtMs: resolvedExpiresAtMs } : {}),
+            };
       return {
         item,
         term,
+        retryOptions,
         wire: {
           key: term.toBytes(),
           value: EncodedValue.encode(item.value).toBytes(),
@@ -515,11 +525,29 @@ export class KeystoneClient {
     );
 
     if (retryIndices.length > 0) {
+      // Group retries by canonical key so duplicate keys in the same batch execute strictly
+      // in original batch order while distinct keys still retry concurrently.
+      retryIndices.sort((a, b) => a - b);
+      const retriesByKey = new Map<string, number[]>();
+      for (const idx of retryIndices) {
+        const entry = prepared[idx];
+        if (entry === undefined) continue;
+        const keyHex = entry.term.toHex();
+        let group = retriesByKey.get(keyHex);
+        if (group === undefined) {
+          group = [];
+          retriesByKey.set(keyHex, group);
+        }
+        group.push(idx);
+      }
       await Promise.all(
-        retryIndices.map(async (idx) => {
-          const entry = prepared[idx];
-          if (entry === undefined) return;
-          results[idx] = await this.put(entry.item.key, entry.item.value, entry.item.options);
+        [...retriesByKey.values()].map(async (group) => {
+          for (const idx of group) {
+            const entry = prepared[idx];
+            if (entry === undefined) continue;
+            // Use pre-resolved expiresAtMs (never re-evaluating ttlMs) so retries cannot extend leases.
+            results[idx] = await this.put(entry.item.key, entry.item.value, entry.retryOptions);
+          }
         }),
       );
     }

@@ -54,6 +54,9 @@ const DEFAULT_SIZE_RETRY_AFTER_MS = 1_000;
 // Flush in-memory keystone_meta counters (kv_bytes, version_clock) to SQLite periodically
 // and on all structural transitions so hot puts touch only keystone_kv (1 dirty 4 KB page).
 const META_FLUSH_INTERVAL = 256;
+// Also flush keystone_meta when cumulative absolute kv_bytes delta hits 256 KiB so large
+// writes never accumulate unbounded kv_bytes crash drift before the 256-write threshold.
+const META_FLUSH_BYTE_DELTA = 256 * 1024;
 // Batch-trim keystone_watch_log when cap > 64 to avoid per-write COUNT(*) + DELETE churn.
 const WATCH_LOG_TRIM_SLACK = 64;
 
@@ -85,6 +88,7 @@ export interface CoreBatchPutOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly onCommittedEvent?: (event: WatchLogEntry) => void;
 }
 
 export interface CoreRmOptions {
@@ -203,6 +207,7 @@ export class KeystoneShardCore {
   private cachedStatsSeq = 0;
   private cachedWatchLogCount: number | null = null;
   private unflushedMetaWrites = 0;
+  private unflushedMetaBytes = 0;
   // True once we have persisted a watch_compacted_through fence during an idle (0-watcher) period.
   private watchGapPersisted = false;
 
@@ -246,7 +251,19 @@ export class KeystoneShardCore {
     this.hotMetaLoaded = false;
     this.cachedWatchLogCount = null;
     this.unflushedMetaWrites = 0;
+    this.unflushedMetaBytes = 0;
     this.watchGapPersisted = false;
+  }
+
+  // Runs a mutating SQLite transaction and invalidates in-memory hot-meta caches if
+  // the transaction rolls back so RAM caches can never diverge from SQLite state.
+  private runMutatingTx<T>(fn: () => T): T {
+    try {
+      return this.tx.transactionSync(fn);
+    } catch (err) {
+      this.invalidateHotMeta();
+      throw err;
+    }
   }
 
   private hydrateHotMeta(): void {
@@ -285,6 +302,7 @@ export class KeystoneShardCore {
     this.cachedJurisdiction = Jurisdiction.parseNullable(toStringOrNull(row["jurisdiction"]));
     this.cachedStatsSeq = toNumber(row["stats_seq"]);
     this.unflushedMetaWrites = 0;
+    this.unflushedMetaBytes = 0;
     this.watchGapPersisted = false;
     this.hotMetaLoaded = true;
   }
@@ -302,12 +320,15 @@ export class KeystoneShardCore {
       this.cachedWatchCompactedThrough,
     );
     this.unflushedMetaWrites = 0;
+    this.unflushedMetaBytes = 0;
   }
 
   // Persist pending in-memory hot metadata counters (kv_bytes, version_clock, compaction fence).
   flushMeta(): void {
-    if (!this.hotMetaLoaded || this.unflushedMetaWrites === 0) return;
-    this.tx.transactionSync(() => {
+    if (!this.hotMetaLoaded || (this.unflushedMetaWrites === 0 && this.unflushedMetaBytes === 0)) {
+      return;
+    }
+    this.runMutatingTx(() => {
       this.flushHotMetaInTx();
     });
   }
@@ -316,8 +337,8 @@ export class KeystoneShardCore {
   // cleanly in watch_compacted_through before watch-log recording resumes.
   markWatchActive(): void {
     this.hydrateHotMeta();
-    if (this.watchGapPersisted || this.unflushedMetaWrites > 0) {
-      this.tx.transactionSync(() => {
+    if (this.watchGapPersisted || this.unflushedMetaWrites > 0 || this.unflushedMetaBytes > 0) {
+      this.runMutatingTx(() => {
         if (this.watchGapPersisted && this.cachedVersionClock > this.cachedWatchCompactedThrough) {
           this.cachedWatchCompactedThrough = this.cachedVersionClock;
         }
@@ -421,12 +442,22 @@ export class KeystoneShardCore {
   }
 
   // Earliest pending TTL expiration timestamp on this shard, or null if no TTL keys exist.
-  nextTtlDeadlineMs(): number | null {
-    const row = this.sql
-      .exec(
-        "SELECT MIN(expires_at_ms) AS next_exp FROM keystone_kv WHERE expires_at_ms IS NOT NULL",
-      )
-      .one();
+  // When `exclusiveUpperBound` is provided (e.g. split.mid during a split), frozen keys
+  // >= exclusiveUpperBound are excluded so reapTtl never spin-loops on frozen expired keys.
+  nextTtlDeadlineMs(exclusiveUpperBound?: OrderedTerm): number | null {
+    const row =
+      exclusiveUpperBound !== undefined
+        ? this.sql
+            .exec(
+              "SELECT MIN(expires_at_ms) AS next_exp FROM keystone_kv WHERE expires_at_ms IS NOT NULL AND key < ?",
+              exclusiveUpperBound.toBytes(),
+            )
+            .one()
+        : this.sql
+            .exec(
+              "SELECT MIN(expires_at_ms) AS next_exp FROM keystone_kv WHERE expires_at_ms IS NOT NULL",
+            )
+            .one();
     return toNullableNumber(row["next_exp"]);
   }
 
@@ -554,15 +585,17 @@ export class KeystoneShardCore {
     }
     const now = this.effectiveNowMs(nowMs);
     const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
-    const outcome = this.tx.transactionSync((): CoreReapResult => {
+    const outcome = this.runMutatingTx((): CoreReapResult => {
       const meta = this.meta();
       if (meta.status === "unused") {
         return { reaped: [], nextDeadlineMs: null, hasMore: false };
       }
 
+      const activeUpperBound =
+        meta.status === "splitting" && meta.split !== null ? meta.split.mid : undefined;
       const fetchLimit = limit + 1;
       const rows =
-        meta.status === "splitting" && meta.split !== null
+        activeUpperBound !== undefined
           ? this.sql
               .exec(
                 `SELECT key, value FROM keystone_kv
@@ -570,7 +603,7 @@ export class KeystoneShardCore {
                  ORDER BY expires_at_ms ASC, key ASC
                  LIMIT ?`,
                 now,
-                meta.split.mid.toBytes(),
+                activeUpperBound.toBytes(),
                 fetchLimit,
               )
               .toArray()
@@ -588,7 +621,11 @@ export class KeystoneShardCore {
       const hasMore = rows.length > limit;
       const batch = hasMore ? rows.slice(0, limit) : rows;
       if (batch.length === 0) {
-        return { reaped: [], nextDeadlineMs: this.nextTtlDeadlineMs(), hasMore: false };
+        return {
+          reaped: [],
+          nextDeadlineMs: this.nextTtlDeadlineMs(activeUpperBound),
+          hasMore: false,
+        };
       }
 
       this.hydrateHotMeta();
@@ -635,7 +672,7 @@ export class KeystoneShardCore {
       this.flushHotMetaInTx();
       return {
         reaped,
-        nextDeadlineMs: this.nextTtlDeadlineMs(),
+        nextDeadlineMs: this.nextTtlDeadlineMs(activeUpperBound),
         hasMore,
       };
     });
@@ -658,8 +695,8 @@ export class KeystoneShardCore {
   enableOutbox(): void {
     this.hydrateHotMeta();
     if (this.cachedOutboxEnabled) return;
-    this.cachedOutboxEnabled = true;
-    this.tx.transactionSync(() => {
+    this.runMutatingTx(() => {
+      this.cachedOutboxEnabled = true;
       this.flushHotMetaInTx();
     });
   }
@@ -691,7 +728,7 @@ export class KeystoneShardCore {
 
   ackOutbox(seqs: readonly OutboxSeq[]): number {
     if (seqs.length === 0) return 0;
-    return this.tx.transactionSync(() => {
+    return this.runMutatingTx(() => {
       let deleted = 0;
       for (const seq of seqs) {
         const exists = this.sql
@@ -701,6 +738,11 @@ export class KeystoneShardCore {
           this.sql.exec("DELETE FROM keystone_outbox WHERE seq = ?", seq);
           deleted += 1;
         }
+      }
+      // Persist buffered version_clock before deleting outbox rows so DO eviction can never
+      // regress Lamport versions below already-acked secondary index writes.
+      if (deleted > 0) {
+        this.flushHotMetaInTx();
       }
       return deleted;
     });
@@ -722,7 +764,7 @@ export class KeystoneShardCore {
       rps,
       epoch: this.splitEpoch(),
       seq: StatsSeq.parse(this.cachedStatsSeq),
-      updatedAtMs,
+      updatedAtMs: this.effectiveNowMs(updatedAtMs),
     };
   }
 
@@ -804,7 +846,7 @@ export class KeystoneShardCore {
     if (jurisdiction === null) return;
     this.hydrateHotMeta();
     if (this.cachedJurisdiction !== null) return;
-    this.tx.transactionSync(() => {
+    this.runMutatingTx(() => {
       this.sql.exec(
         "UPDATE keystone_meta SET jurisdiction = COALESCE(jurisdiction, ?) WHERE id = 1",
         jurisdiction,
@@ -823,7 +865,7 @@ export class KeystoneShardCore {
   setTableName(table: TableName): void {
     this.hydrateHotMeta();
     if (this.cachedTableName === table) return;
-    this.tx.transactionSync(() => {
+    this.runMutatingTx(() => {
       this.sql.exec("UPDATE keystone_meta SET table_name = ? WHERE id = 1", table);
     });
     this.cachedTableName = table;
@@ -839,7 +881,7 @@ export class KeystoneShardCore {
     if (current.status !== "unused" && !needsTable && !needsJurisdiction) {
       return;
     }
-    this.tx.transactionSync(() => {
+    this.runMutatingTx(() => {
       if (current.status !== "unused") {
         if (needsTable) {
           this.sql.exec(
@@ -945,7 +987,7 @@ export class KeystoneShardCore {
         ? options.expiresAtMs
         : null;
     const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
-    const result = this.tx.transactionSync((): ShardPutResult => {
+    const result = this.runMutatingTx((): ShardPutResult => {
       const meta = this.meta();
       if (meta.status === "unused") {
         return { ok: false, code: "RETRY" };
@@ -1041,7 +1083,13 @@ export class KeystoneShardCore {
         recordWatchLog,
       );
       this.unflushedMetaWrites += 1;
-      if (outboxFlipped || watchRequestedFlush || this.unflushedMetaWrites >= META_FLUSH_INTERVAL) {
+      this.unflushedMetaBytes += Math.abs(deltaBytes);
+      if (
+        outboxFlipped ||
+        watchRequestedFlush ||
+        this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
+        this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
+      ) {
         this.flushHotMetaInTx();
       }
       return {
@@ -1083,7 +1131,9 @@ export class KeystoneShardCore {
     const now = this.effectiveNowMs(options?.nowMs);
     const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
     const recordWatchLog = options?.recordWatchLog ?? true;
-    const results = this.tx.transactionSync((): ShardPutResult[] => {
+    const committedEvents: WatchLogEntry[] | null =
+      options?.onCommittedEvent !== undefined ? [] : null;
+    const results = this.runMutatingTx((): ShardPutResult[] => {
       const meta = this.meta();
       if (meta.status === "unused") {
         return items.map(() => ({ ok: false, code: "RETRY" as const }));
@@ -1204,8 +1254,18 @@ export class KeystoneShardCore {
           recordWatchLog,
         );
         this.unflushedMetaWrites += 1;
+        this.unflushedMetaBytes += Math.abs(deltaBytes);
         if (outboxFlipped || watchRequestedFlush) {
           needsFlush = true;
+        }
+        if (committedEvents !== null) {
+          committedEvents.push({
+            version: nextVersion,
+            key: item.key,
+            op: "put",
+            value: item.value,
+            expiresAtMs,
+          });
         }
         out.push({
           ok: true,
@@ -1217,11 +1277,21 @@ export class KeystoneShardCore {
         });
       }
 
-      if (needsFlush || this.unflushedMetaWrites >= META_FLUSH_INTERVAL) {
+      if (
+        needsFlush ||
+        this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
+        this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
+      ) {
         this.flushHotMetaInTx();
       }
       return out;
     });
+
+    if (committedEvents !== null && options?.onCommittedEvent !== undefined) {
+      for (const ev of committedEvents) {
+        options.onCommittedEvent(ev);
+      }
+    }
 
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
@@ -1249,7 +1319,7 @@ export class KeystoneShardCore {
     const keyBytes = key.toBytes();
     const now = this.effectiveNowMs(options?.nowMs);
     const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
-    const result = this.tx.transactionSync((): ShardRmResult => {
+    const result = this.runMutatingTx((): ShardRmResult => {
       const meta = this.meta();
       if (meta.status === "unused") {
         return { ok: false, code: "RETRY" };
@@ -1321,7 +1391,13 @@ export class KeystoneShardCore {
         recordWatchLog,
       );
       this.unflushedMetaWrites += 1;
-      if (outboxFlipped || watchRequestedFlush || this.unflushedMetaWrites >= META_FLUSH_INTERVAL) {
+      this.unflushedMetaBytes += removedBytes;
+      if (
+        outboxFlipped ||
+        watchRequestedFlush ||
+        this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
+        this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
+      ) {
         this.flushHotMetaInTx();
       }
       return {
@@ -1811,7 +1887,7 @@ export class KeystoneShardCore {
 
   // Split step 1: persist split intent, freeze [mid, hi), and capture right-half payload.
   beginSplit(rightShardId: ShardId, explicitMid?: OrderedTerm): SplitCopyPayload | null {
-    const payload = this.tx.transactionSync((): SplitCopyPayload | null => {
+    const payload = this.runMutatingTx((): SplitCopyPayload | null => {
       const meta = this.meta();
       if (meta.status !== "active") return null;
       // Flush any buffered in-memory kv_bytes / version_clock before freezing and snapshotting.
@@ -1905,7 +1981,7 @@ export class KeystoneShardCore {
     readonly matches: boolean;
     readonly versionClock: LamportVersion;
   } {
-    const outcome = this.tx.transactionSync(() => {
+    const outcome = this.runMutatingTx(() => {
       const meta = this.meta();
       const incomingJurisdiction = payload.jurisdiction ?? null;
       if (meta.status !== "unused") {
@@ -1992,7 +2068,7 @@ export class KeystoneShardCore {
     readonly versionClock: LamportVersion;
     readonly splitKey: OrderedTerm | null;
   } {
-    const outcome = this.tx.transactionSync(
+    const outcome = this.runMutatingTx(
       (): {
         settled: boolean;
         emitted: boolean;
@@ -2089,7 +2165,7 @@ export class KeystoneShardCore {
   // Split step 3 (cutover on L): shrink [lo, mid), link right -> R, drop keys >= mid.
   // Rejects unsettled snapshots (`split_from_id !== this.shardId`) and mismatched rightShardId.
   commitSplit(expectedRightShardId?: ShardId): SplitNotice | null {
-    const notice = this.tx.transactionSync((): SplitNotice | null => {
+    const notice = this.runMutatingTx((): SplitNotice | null => {
       const row = this.sql.exec("SELECT split_from_id FROM keystone_meta WHERE id = 1").one();
       const splitFromId = toStringOrNull(row["split_from_id"]);
       const meta = this.meta();
@@ -2133,7 +2209,7 @@ export class KeystoneShardCore {
 
   // Failed split recovery: cancel Splitting back to Active, unfreezing [mid, hi).
   abortSplit(expectedRightShardId?: ShardId): boolean {
-    const aborted = this.tx.transactionSync(() => {
+    const aborted = this.runMutatingTx(() => {
       const row = this.sql.exec("SELECT split_from_id FROM keystone_meta WHERE id = 1").one();
       const splitFromId = toStringOrNull(row["split_from_id"]);
       const meta = this.meta();

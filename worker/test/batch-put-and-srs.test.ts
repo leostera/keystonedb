@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { iterateWatch } from "@keystonedb/client";
 import {
   KeystoneRouterCore,
   KeystoneShardDO,
@@ -95,6 +96,53 @@ describe("SRS optimizations E2E in workerd (batchPut + RAM router stats + 0-watc
       await runInDurableObject(rightStub, async (_instance, state) => {
         await state.storage.deleteAlarm();
       });
+    }
+  });
+
+  it("R3-BUG 1 & R3-BUG 9: live watch receives ALL batchPut events (outbox off) and survives split handoff with concurrent R writes", async () => {
+    const tableName = `batch-watch-r3-${crypto.randomUUID()}`;
+    const typedEnv = env as KeystoneServiceEnv;
+    const db = new KeystoneTable(typedEnv, tableName);
+
+    const handle = await db.subscribe(["item"]);
+    const iter = iterateWatch(handle)[Symbol.asyncIterator]();
+
+    try {
+      // Outbox is OFF: batchPut of 3 keys must deliver ALL 3 watch events (not drop items 2 & 3!).
+      await db.batchPut([
+        { key: ["item", 1], value: { n: 1 } },
+        { key: ["item", 2], value: { n: 2 } },
+        { key: ["item", 3], value: { n: 3 } },
+      ]);
+
+      const received: number[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const next = await iter.next();
+        expect(next.done).toBe(false);
+        if (!next.done && next.value.type === "put") {
+          received.push(Number(next.value.key[1]));
+        }
+      }
+      expect(received).toEqual([1, 2, 3]);
+
+      // Split root -> right while watcher is active; write to right half immediately after split
+      // and verify watcher gets the right-half event without spurious resync_required!
+      const rootStub = typedEnv.KEYSTONE_SHARD.getByName(KeystoneShardDO.rootName(tableName));
+      const notice = await rootStub.splitNow(undefined, tableName);
+      expect(notice).not.toBeNull();
+
+      await db.put(["item", 99], { n: 99 });
+      const postSplit = await iter.next();
+      expect(postSplit.done).toBe(false);
+      if (!postSplit.done) {
+        expect(postSplit.value.type).toBe("put");
+        if (postSplit.value.type === "put") {
+          expect(postSplit.value.key).toEqual(["item", 99]);
+          expect(postSplit.value.value).toEqual({ n: 99 });
+        }
+      }
+    } finally {
+      handle.close();
     }
   });
 });
