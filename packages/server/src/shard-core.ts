@@ -32,9 +32,11 @@ import {
   type OutboxOp,
   type ScanDirection,
   type ShardCountRangeResult,
+  type ShardDropResult,
   type ShardGetResult,
   type ShardMeta,
   type ShardPutResult,
+  type ShardRmRangeResult,
   type ShardRmResult,
   type ShardScanPageResult,
   type ShardStatsReport,
@@ -108,6 +110,32 @@ export interface CoreRmOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+}
+
+export interface CoreBatchRmItem {
+  readonly key: OrderedTerm;
+  readonly expected?: EncodedValue;
+  readonly expectedVersion?: LamportVersion;
+  readonly recordOutbox?: boolean;
+}
+
+export interface CoreBatchRmOptions {
+  readonly retryAfterMs?: number;
+  readonly maxOutboxRows?: number;
+  readonly nowMs?: number;
+  readonly watchLogMaxRows?: number;
+  readonly recordWatchLog?: boolean;
+  readonly onCommittedEvent?: (event: WatchLogEntry) => void;
+}
+
+export interface CoreRmRangeOptions {
+  readonly recordOutbox?: boolean;
+  readonly maxOutboxRows?: number;
+  readonly retryAfterMs?: number;
+  readonly nowMs?: number;
+  readonly watchLogMaxRows?: number;
+  readonly recordWatchLog?: boolean;
+  readonly onCommittedEvent?: (event: WatchLogEntry) => void;
 }
 
 export interface CoreTxOptions {
@@ -1725,6 +1753,519 @@ export class KeystoneShardCore {
       }
     }
     return result;
+  }
+
+  // Coalesced batch point read: deduplicates repeated keys inside one shard RPC with 0 SQLite writes.
+  batchGet(keys: readonly OrderedTerm[], nowMs?: number): readonly ShardGetResult[] {
+    if (keys.length === 0) return [];
+    const meta = this.meta();
+    if (meta.status === "unused") {
+      throw new KeystoneUninitializedShardError(this.shardId, "batchGet");
+    }
+    const now = this.effectiveNowMs(nowMs);
+    const seen = new Map<string, ShardGetResult>();
+    const out: ShardGetResult[] = [];
+    for (const key of keys) {
+      if (key.lt(meta.lo)) {
+        throw new KeystoneKeyOutOfRangeError(this.shardId);
+      }
+      const moved = this.movedIfPastHi(key, meta);
+      if (moved !== null) {
+        out.push(moved);
+        continue;
+      }
+      const hex = key.toHex();
+      const cached = seen.get(hex);
+      if (cached !== undefined) {
+        out.push(cached);
+        continue;
+      }
+      const rows = this.sql
+        .exec(
+          "SELECT key, value, version, expires_at_ms FROM keystone_kv WHERE key = ?",
+          key.toBytes(),
+        )
+        .toArray();
+      const row = rows[0];
+      let res: ShardGetResult;
+      if (row === undefined) {
+        res = { ok: true, found: false };
+      } else {
+        const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+        if (expiresAtMs !== null && expiresAtMs <= now) {
+          res = { ok: true, found: false };
+        } else {
+          res = {
+            ok: true,
+            found: true,
+            value: toEncodedValue(row["value"]),
+            version: LamportVersion.parse(toNumber(row["version"])),
+            ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+          };
+        }
+      }
+      seen.set(hex, res);
+      out.push(res);
+    }
+    return out;
+  }
+
+  // Coalesced batch delete: executes all deletes in a single SQLite transaction, preserving
+  // duplicate-key order, CAS predicates, split freeze, outbox backpressure, and ABA-safe versions.
+  batchRm(
+    items: readonly CoreBatchRmItem[],
+    options?: CoreBatchRmOptions,
+  ): readonly ShardRmResult[] {
+    if (items.length === 0) return [];
+    const now = this.effectiveNowMs(options?.nowMs);
+    const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
+    const recordWatchLog = options?.recordWatchLog ?? true;
+    const committedEvents: WatchLogEntry[] | null =
+      options?.onCommittedEvent !== undefined ? [] : null;
+
+    const results = this.runMutatingTx((): ShardRmResult[] => {
+      const meta = this.meta();
+      if (meta.status === "unused") {
+        return items.map(() => ({ ok: false, code: "RETRY" as const }));
+      }
+      this.hydrateHotMeta();
+
+      const out: ShardRmResult[] = [];
+      const blockedKeys = new Map<string, ShardRmResult>();
+      let needsFlush = false;
+      let anyWatchRequestedFlush = false;
+      let anyDeletedUnlogged = false;
+      let cachedOutboxCnt: number | null = null;
+
+      for (const item of items) {
+        if (item.key.lt(meta.lo)) {
+          throw new KeystoneKeyOutOfRangeError(this.shardId);
+        }
+        const moved = this.movedIfPastHi(item.key, meta);
+        if (moved !== null) {
+          out.push(moved);
+          continue;
+        }
+        const keyHex = item.key.toHex();
+        const priorBlock = blockedKeys.get(keyHex);
+        if (priorBlock !== undefined) {
+          out.push(priorBlock);
+          continue;
+        }
+        if (meta.status === "splitting" && meta.split !== null && item.key.gte(meta.split.mid)) {
+          const retryRes: ShardRmResult = { ok: false, code: "RETRY" };
+          blockedKeys.set(keyHex, retryRes);
+          out.push(retryRes);
+          continue;
+        }
+
+        const keyBytes = item.key.toBytes();
+        const existing = this.sql
+          .exec(
+            "SELECT key, value, version, expires_at_ms FROM keystone_kv WHERE key = ?",
+            keyBytes,
+          )
+          .toArray();
+        const rawRow = existing[0];
+        if (rawRow === undefined) {
+          out.push({ ok: true, deleted: false, previous: null });
+          continue;
+        }
+        const rawExpiresAt = toNullableNumber(rawRow["expires_at_ms"]);
+        if (rawExpiresAt !== null && rawExpiresAt <= now) {
+          out.push({ ok: true, deleted: false, previous: null });
+          continue;
+        }
+        const previous = toEncodedValue(rawRow["value"]);
+        const liveVersion = LamportVersion.parse(toNumber(rawRow["version"]));
+        if (item.expected !== undefined && !previous.equals(item.expected)) {
+          out.push({ ok: true, deleted: false, previous, version: liveVersion });
+          continue;
+        }
+        if (item.expectedVersion !== undefined && liveVersion !== item.expectedVersion) {
+          out.push({ ok: true, deleted: false, previous, version: liveVersion });
+          continue;
+        }
+
+        const outboxFlipped = item.recordOutbox === true && !this.cachedOutboxEnabled;
+        const shouldOutbox = item.recordOutbox === true || this.cachedOutboxEnabled;
+        if (shouldOutbox && options?.maxOutboxRows !== undefined) {
+          if (cachedOutboxCnt === null) {
+            cachedOutboxCnt = this.outboxCount();
+          }
+          if (cachedOutboxCnt >= options.maxOutboxRows) {
+            const overloadRes: ShardRmResult = {
+              ok: false,
+              code: "OVERLOADED",
+              reason: "OUTBOX_BACKPRESSURE",
+              retryAfterMs: options.retryAfterMs ?? DEFAULT_SIZE_RETRY_AFTER_MS,
+            };
+            blockedKeys.set(keyHex, overloadRes);
+            out.push(overloadRes);
+            continue;
+          }
+        }
+
+        const removedBytes = keyBytes.byteLength + previous.byteLength;
+        const nextVersion = LamportVersion.next(this.cachedVersionClock);
+        this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
+        this.cachedKvBytes = Math.max(0, this.cachedKvBytes - removedBytes);
+        this.cachedVersionClock = nextVersion;
+
+        if (shouldOutbox) {
+          this.cachedOutboxEnabled = true;
+          this.sql.exec(
+            "INSERT INTO keystone_outbox (key, op, version, value) VALUES (?, 'rm', ?, NULL)",
+            keyBytes,
+            nextVersion,
+          );
+          if (cachedOutboxCnt !== null) cachedOutboxCnt += 1;
+        }
+        const watchRequestedFlush = this.recordWatchEventInTx(
+          nextVersion,
+          keyBytes,
+          "rm",
+          null,
+          null,
+          watchCap,
+          recordWatchLog,
+        );
+        if (committedEvents !== null) {
+          committedEvents.push({
+            version: nextVersion,
+            key: item.key,
+            op: "rm",
+            value: null,
+            expiresAtMs: null,
+          });
+        }
+        if (!recordWatchLog && !shouldOutbox) {
+          anyDeletedUnlogged = true;
+        }
+        this.unflushedMetaWrites += 1;
+        this.unflushedMetaBytes += removedBytes;
+        if (outboxFlipped || watchRequestedFlush) {
+          needsFlush = true;
+          if (watchRequestedFlush) anyWatchRequestedFlush = true;
+        }
+        out.push({
+          ok: true,
+          deleted: true,
+          previous,
+          version: nextVersion,
+        });
+      }
+
+      const needsClockFlush =
+        anyDeletedUnlogged && this.cachedVersionClock > this.persistedVersionClock;
+      if (
+        needsFlush ||
+        needsClockFlush ||
+        this.unflushedMetaWrites >= META_FLUSH_INTERVAL ||
+        this.unflushedMetaBytes >= META_FLUSH_BYTE_DELTA
+      ) {
+        this.flushHotMetaInTx(anyWatchRequestedFlush);
+      } else if (this.unflushedMetaWrites > 0) {
+        this.markKvBytesDirtyInTx();
+      }
+      return out;
+    });
+
+    if (committedEvents !== null && options?.onCommittedEvent !== undefined) {
+      for (const ev of committedEvents) {
+        options.onCommittedEvent(ev);
+      }
+    }
+    return results;
+  }
+
+  // Bounded bulk range delete: deletes up to `limit` physical rows in [startBound, endBound)
+  // within one SQLite transaction, preserving exact kvBytes, ABA-safe versionClock, outbox,
+  // watch log, and B-link sibling chaining.
+  rmRange(
+    startBound: Cursor,
+    endBound: Cursor | null,
+    limit: number,
+    options?: CoreRmRangeOptions,
+  ): ShardRmRangeResult {
+    if (!Number.isSafeInteger(limit) || limit <= 0) {
+      throw new KeystoneInvalidScanLimitError(limit);
+    }
+    const now = this.effectiveNowMs(options?.nowMs);
+    const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
+    const recordWatchLog = options?.recordWatchLog ?? true;
+    const committedEvents: WatchLogEntry[] | null =
+      options?.onCommittedEvent !== undefined ? [] : null;
+
+    const result = this.runMutatingTx((): ShardRmRangeResult => {
+      const meta = this.meta();
+      if (meta.status === "unused") {
+        return { ok: false, code: "RETRY" };
+      }
+      if (startBound.lt(meta.lo)) {
+        throw new KeystoneKeyOutOfRangeError(this.shardId);
+      }
+      if (meta.hi !== null && startBound.gte(meta.hi)) {
+        if (meta.rightShardId === null) {
+          throw new Error(`Shard ${this.shardId} has hi set without rightShardId`);
+        }
+        return {
+          ok: false,
+          code: "MOVED",
+          splitKey: meta.hi,
+          rightShardId: meta.rightShardId,
+        };
+      }
+      if (endBound !== null && startBound.gte(endBound)) {
+        return {
+          ok: true,
+          deleted: 0,
+          nextCursor: null,
+          nextShardId: null,
+          shardHi: meta.hi,
+        };
+      }
+
+      let effectiveEnd: Cursor | null = endBound;
+      if (meta.hi !== null) {
+        const hiCursor = meta.hi.toCursor();
+        if (effectiveEnd === null || hiCursor.lt(effectiveEnd)) {
+          effectiveEnd = hiCursor;
+        }
+      }
+
+      // Freeze [mid, hi) while splitting so range delete never mutates keys being copied to R.
+      if (
+        meta.status === "splitting" &&
+        meta.split !== null &&
+        (effectiveEnd === null || effectiveEnd.gt(meta.split.mid))
+      ) {
+        return { ok: false, code: "RETRY" };
+      }
+
+      this.hydrateHotMeta();
+      const outboxFlipped = options?.recordOutbox === true && !this.cachedOutboxEnabled;
+      const shouldOutbox = options?.recordOutbox === true || this.cachedOutboxEnabled;
+
+      let effectiveLimit = limit;
+      if (shouldOutbox && options?.maxOutboxRows !== undefined) {
+        const remaining = options.maxOutboxRows - this.outboxCount();
+        if (remaining <= 0) {
+          return {
+            ok: false,
+            code: "OVERLOADED",
+            reason: "OUTBOX_BACKPRESSURE",
+            retryAfterMs: options.retryAfterMs ?? DEFAULT_SIZE_RETRY_AFTER_MS,
+          };
+        }
+        effectiveLimit = Math.min(effectiveLimit, remaining);
+      }
+
+      const rows =
+        effectiveEnd !== null
+          ? this.sql
+              .exec(
+                `SELECT key, length(key) + length(value) AS row_bytes, expires_at_ms
+                 FROM keystone_kv
+                 WHERE key >= ? AND key < ?
+                 ORDER BY key ASC
+                 LIMIT ?`,
+                startBound.toBytes(),
+                effectiveEnd.toBytes(),
+                effectiveLimit,
+              )
+              .toArray()
+          : this.sql
+              .exec(
+                `SELECT key, length(key) + length(value) AS row_bytes, expires_at_ms
+                 FROM keystone_kv
+                 WHERE key >= ?
+                 ORDER BY key ASC
+                 LIMIT ?`,
+                startBound.toBytes(),
+                effectiveLimit,
+              )
+              .toArray();
+
+      if (rows.length === 0) {
+        const reachedEndBound = meta.hi === null || (endBound !== null && meta.hi.gte(endBound));
+        if (reachedEndBound) {
+          return {
+            ok: true,
+            deleted: 0,
+            nextCursor: null,
+            nextShardId: null,
+            shardHi: meta.hi,
+          };
+        }
+        return {
+          ok: true,
+          deleted: 0,
+          nextCursor: meta.hi.toCursor(),
+          nextShardId: meta.rightShardId,
+          shardHi: meta.hi,
+        };
+      }
+
+      const firstKeyBytes = toBytes(rows[0]!["key"]);
+      const lastRow = rows[rows.length - 1]!;
+      const lastKeyBytes = toBytes(lastRow["key"]);
+      const lastKeyTerm = OrderedTerm.parse(lastKeyBytes);
+
+      // Single B-tree range DELETE for the selected batch!
+      this.sql.exec(
+        "DELETE FROM keystone_kv WHERE key >= ? AND key <= ?",
+        firstKeyBytes,
+        lastKeyBytes,
+      );
+
+      let removedBytes = 0;
+      let liveDeleted = 0;
+      let watchRequestedFlush = false;
+
+      for (const row of rows) {
+        const keyBytes = toBytes(row["key"]);
+        const rowBytes = toNumber(row["row_bytes"]);
+        const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+        const isExpired = expiresAtMs !== null && expiresAtMs <= now;
+        removedBytes += rowBytes;
+        if (!isExpired) {
+          liveDeleted += 1;
+        }
+        if (!isExpired || shouldOutbox || recordWatchLog || committedEvents !== null) {
+          const nextVersion = LamportVersion.next(this.cachedVersionClock);
+          this.cachedVersionClock = nextVersion;
+          const op: WatchOp = isExpired ? "expire" : "rm";
+          if (shouldOutbox) {
+            this.cachedOutboxEnabled = true;
+            this.sql.exec(
+              "INSERT INTO keystone_outbox (key, op, version, value) VALUES (?, ?, ?, NULL)",
+              keyBytes,
+              op,
+              nextVersion,
+            );
+          }
+          if (
+            this.recordWatchEventInTx(
+              nextVersion,
+              keyBytes,
+              op,
+              null,
+              null,
+              watchCap,
+              recordWatchLog,
+            )
+          ) {
+            watchRequestedFlush = true;
+          }
+          if (committedEvents !== null) {
+            committedEvents.push({
+              version: nextVersion,
+              key: OrderedTerm.parse(keyBytes),
+              op,
+              value: null,
+              expiresAtMs: null,
+            });
+          }
+        }
+      }
+
+      this.cachedKvBytes = Math.max(0, this.cachedKvBytes - removedBytes);
+      // Bulk deletes always flush kv_bytes + version_clock for exact size tracking & ABA safety.
+      this.flushHotMetaInTx(watchRequestedFlush || outboxFlipped);
+
+      if (rows.length === effectiveLimit) {
+        return {
+          ok: true,
+          deleted: liveDeleted,
+          nextCursor: lastKeyTerm.strictlyAfter(),
+          nextShardId: null,
+          shardHi: meta.hi,
+        };
+      }
+
+      const reachedEndBound = meta.hi === null || (endBound !== null && meta.hi.gte(endBound));
+      if (reachedEndBound) {
+        return {
+          ok: true,
+          deleted: liveDeleted,
+          nextCursor: null,
+          nextShardId: null,
+          shardHi: meta.hi,
+        };
+      }
+
+      return {
+        ok: true,
+        deleted: liveDeleted,
+        nextCursor: meta.hi.toCursor(),
+        nextShardId: meta.rightShardId,
+        shardHi: meta.hi,
+      };
+    });
+
+    if (committedEvents !== null && options?.onCommittedEvent !== undefined) {
+      for (const ev of committedEvents) {
+        options.onCommittedEvent(ev);
+      }
+    }
+    return result;
+  }
+
+  // Wipe all user rows, outbox, and watch log on this shard while keeping monotonic version_clock
+  // and bumping split_epoch so stale background split jobs cannot resurrect dropped data.
+  dropShard(nowMs?: number): ShardDropResult {
+    const now = this.effectiveNowMs(nowMs);
+    return this.runMutatingTx((): ShardDropResult => {
+      const meta = this.meta();
+      if (meta.status === "splitting") {
+        return { ok: false, code: "RETRY" };
+      }
+      this.hydrateHotMeta();
+      const countRow = this.sql
+        .exec(
+          "SELECT COUNT(*) AS cnt FROM keystone_kv WHERE expires_at_ms IS NULL OR expires_at_ms > ?",
+          now,
+        )
+        .one();
+      const deletedRows = toNumber(countRow["cnt"]);
+      const rightShardId = meta.rightShardId;
+
+      this.sql.exec("DELETE FROM keystone_kv");
+      this.sql.exec("DELETE FROM keystone_outbox");
+      this.sql.exec("DELETE FROM keystone_watch_log");
+
+      this.cachedKvBytes = 0;
+      this.cachedOutboxEnabled = false;
+      this.cachedWatchCompactedThrough = this.cachedVersionClock;
+      this.cachedWatchLogCount = 0;
+      this.sql.exec(
+        `UPDATE keystone_meta
+         SET status = 'unused',
+             lo = ?,
+             hi = NULL,
+             right_shard_id = NULL,
+             split_mid = NULL,
+             split_right_id = NULL,
+             split_epoch = split_epoch + 1,
+             kv_bytes = 0,
+             kv_bytes_dirty = 0,
+             version_clock = ?,
+             outbox_enabled = 0,
+             watch_compacted_through = ?,
+             colocation_depth = NULL
+         WHERE id = 1`,
+        OrderedTerm.EMPTY.toBytes(),
+        this.cachedVersionClock,
+        this.cachedVersionClock,
+      );
+      this.persistedVersionClock = this.cachedVersionClock;
+      this.unflushedMetaWrites = 0;
+      this.unflushedMetaBytes = 0;
+      this.kvBytesDirtyPersisted = false;
+      this.cachedColocationDepth = null;
+      return { ok: true, deletedRows, rightShardId };
+    });
   }
 
   get(key: OrderedTerm, nowMs?: number): ShardGetResult {

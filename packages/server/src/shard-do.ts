@@ -19,9 +19,11 @@ import {
   StatsSeq,
   TableName,
   toWireCountRangeResult,
+  toWireDropShardResult,
   toWireGetResult,
   toWireOutboxEntry,
   toWirePutResult,
+  toWireRmRangeResult,
   toWireRmResult,
   toWireScanPageResult,
   toWireShardMeta,
@@ -38,11 +40,14 @@ import {
   type SplitCopyPayload,
   type SplitTrigger,
   type WireBatchPutEntry,
+  type WireBatchRmEntry,
   type WireCountRangeResult,
+  type WireDropShardResult,
   type WireGetResult,
   type WireOutboxEntry,
   type WireOverloadedResult,
   type WirePutResult,
+  type WireRmRangeResult,
   type WireRmResult,
   type WireScanPageResult,
   type WireShardMeta,
@@ -72,7 +77,7 @@ import {
   type ClaimedByRight,
   type RightShardSlice,
 } from "./durability-shard.js";
-import { KeystoneShardCore, type CoreBatchPutItem } from "./shard-core.js";
+import { KeystoneShardCore, type CoreBatchPutItem, type CoreBatchRmItem } from "./shard-core.js";
 import { ShardLoadTracker } from "./shard-load.js";
 import { ShardWatchHub, WATCH_SOCKET_TAG } from "./watch-hub.js";
 
@@ -1262,6 +1267,191 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const result = this.core.get(term, nowMs);
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWireGetResult(result);
+    } finally {
+      finish();
+    }
+  }
+
+  async batchGet(
+    keys: readonly Uint8Array[],
+    table?: string,
+    issuedAt?: number,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): Promise<readonly WireGetResult[]> {
+    const finish = this.routing.begin("inbound");
+    const nowMs = Date.now();
+    try {
+      if (keys.length === 0) return [];
+      const terms = keys.map((k) => OrderedTerm.parse(k));
+      for (const term of terms) {
+        this.load.record(nowMs, term);
+      }
+      if (this.isLate(issuedAt, nowMs)) {
+        await this.maybeScheduleRpsSplit(nowMs, table);
+        return terms.map(() => overloadedResponse("QUEUE_LATENESS"));
+      }
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
+      const results = this.core.batchGet(terms, nowMs);
+      await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
+      return results.map(toWireGetResult);
+    } finally {
+      finish();
+    }
+  }
+
+  async batchRm(
+    items: readonly WireBatchRmEntry[],
+    table?: string,
+    issuedAt?: number,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): Promise<readonly WireRmResult[]> {
+    const finish = this.routing.begin("inbound");
+    const nowMs = Date.now();
+    try {
+      if (items.length === 0) return [];
+      const parsedItems: CoreBatchRmItem[] = items.map((item) => {
+        const key = OrderedTerm.parse(item.key);
+        this.load.record(nowMs, key);
+        return {
+          key,
+          ...(item.expected !== undefined ? { expected: EncodedValue.parse(item.expected) } : {}),
+          ...(item.expectedVersion !== undefined
+            ? { expectedVersion: LamportVersion.parse(item.expectedVersion) }
+            : {}),
+          ...(item.recordOutbox !== undefined ? { recordOutbox: item.recordOutbox } : {}),
+        };
+      });
+
+      if (this.isLate(issuedAt, nowMs)) {
+        await this.maybeScheduleRpsSplit(nowMs, table);
+        return parsedItems.map(() => overloadedResponse("QUEUE_LATENESS"));
+      }
+
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
+      const hasActiveWatchers = this.watchHub.activeCount() > 0;
+      const results = this.core.batchRm(parsedItems, {
+        maxOutboxRows: this.config.maxOutboxRows,
+        nowMs,
+        watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog: this.isWatchLogActive(nowMs),
+        ...(hasActiveWatchers
+          ? {
+              onCommittedEvent: (event) => {
+                this.watchHub.broadcastEvent(event);
+              },
+            }
+          : {}),
+      });
+
+      let anyDeleted = false;
+      let anyOutboxBackpressure = false;
+      let anyRetry = false;
+      for (const res of results) {
+        if (!res.ok) {
+          if (res.code === "RETRY") anyRetry = true;
+          else if (res.code === "OVERLOADED" && res.reason === "OUTBOX_BACKPRESSURE") {
+            anyOutboxBackpressure = true;
+          }
+          continue;
+        }
+        if (res.deleted) anyDeleted = true;
+      }
+
+      if (anyRetry) {
+        this.maybeRecoverStalledSplit(resolvedTable);
+      }
+      if (anyOutboxBackpressure) {
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+      } else if (anyDeleted && this.core.outboxEnabled()) {
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+      }
+      if (anyDeleted) {
+        this.maybeScheduleStatsReport(nowMs, resolvedTable);
+      }
+      await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
+      return results.map(toWireRmResult);
+    } finally {
+      finish();
+    }
+  }
+
+  async rmRange(
+    startBound: Uint8Array,
+    endBound: Uint8Array | null,
+    limit: number,
+    table?: string,
+    issuedAt?: number,
+    recordOutbox?: boolean,
+    jurisdiction?: string | null,
+    colocationDepth?: number | null,
+  ): Promise<WireRmRangeResult> {
+    const finish = this.routing.begin("inbound");
+    const nowMs = Date.now();
+    try {
+      const parsedStart = Cursor.fromBytes(startBound);
+      const parsedEnd = endBound !== null ? Cursor.fromBytes(endBound) : null;
+      this.load.record(nowMs);
+      if (this.isLate(issuedAt, nowMs)) {
+        await this.maybeScheduleRpsSplit(nowMs, table);
+        return overloadedResponse("QUEUE_LATENESS");
+      }
+      const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
+      const hasActiveWatchers = this.watchHub.activeCount() > 0;
+      const result = this.core.rmRange(parsedStart, parsedEnd, limit, {
+        ...(recordOutbox !== undefined ? { recordOutbox } : {}),
+        maxOutboxRows: this.config.maxOutboxRows,
+        nowMs,
+        watchLogMaxRows: this.config.watchLogMaxRows,
+        recordWatchLog: this.isWatchLogActive(nowMs),
+        ...(hasActiveWatchers
+          ? {
+              onCommittedEvent: (event) => {
+                this.watchHub.broadcastEvent(event);
+              },
+            }
+          : {}),
+      });
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+        return toWireRmRangeResult(result);
+      }
+      if (!result.ok && result.code === "OVERLOADED" && result.reason === "OUTBOX_BACKPRESSURE") {
+        await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
+        return toWireRmRangeResult(result);
+      }
+      if (result.ok && result.deleted > 0) {
+        if (this.core.outboxEnabled()) {
+          await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
+        }
+        this.maybeScheduleStatsReport(nowMs, resolvedTable);
+      }
+      return toWireRmRangeResult(result);
+    } finally {
+      finish();
+    }
+  }
+
+  async dropShard(): Promise<WireDropShardResult> {
+    const finish = this.routing.begin("inbound");
+    const nowMs = Date.now();
+    try {
+      const result = this.core.dropShard(nowMs);
+      if (!result.ok) {
+        const tbl = this.core.tableName();
+        this.maybeRecoverStalledSplit(tbl);
+        return toWireDropShardResult(result);
+      }
+      this.scheduledTtlDeadlineMs = null;
+      this.scheduledDrainerWakeAtMs = null;
+      this.knownSingleGroup = null;
+      await Promise.all([
+        this.alarms.reapTtl.cancel().catch(() => undefined),
+        this.cancelRecoverSplitAlarm(),
+        this.alarms.wakeDrainer.cancel().catch(() => undefined),
+      ]);
+      return toWireDropShardResult(result);
     } finally {
       finish();
     }

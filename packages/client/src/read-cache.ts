@@ -19,10 +19,15 @@ import {
   type TupleKey,
 } from "@keystonedb/shared";
 import type {
+  BatchPutItem,
+  BatchRmItem,
+  DropTableResult,
   GetResult,
   PutOptions,
   PutResult,
   RmOptions,
+  RmRangeOptions,
+  RmRangeResult,
   RmResult,
   TxRequest,
   TxResult,
@@ -48,6 +53,7 @@ export interface ReadCacheStore {
   get(cacheKey: string, nowMs: number): Promise<ReadCacheEntry | null> | ReadCacheEntry | null;
   set(cacheKey: string, entry: ReadCacheEntry, ttlMs: number): Promise<void> | void;
   delete(cacheKey: string): Promise<void> | void;
+  clear?(): Promise<void> | void;
 }
 
 export interface MemoryReadCacheStoreOptions {
@@ -296,8 +302,13 @@ export interface KeystoneTableHandle<
   TScanResult = unknown,
 > {
   put(key: TupleKey, value: JsonValue, options?: PutOptions): Promise<PutResult>;
+  batchPut?(items: readonly BatchPutItem[]): Promise<readonly PutResult[]>;
   get(key: TupleKey): Promise<GetResult>;
+  batchGet?(keys: readonly TupleKey[]): Promise<readonly GetResult[]>;
   rm(key: TupleKey, options?: RmOptions): Promise<RmResult>;
+  batchRm?(items: readonly (BatchRmItem | TupleKey | OrderedTerm)[]): Promise<readonly RmResult[]>;
+  rmRange?(prefix: TupleKey, options?: RmRangeOptions): Promise<RmRangeResult>;
+  dropTable?(): Promise<DropTableResult>;
   tx?(request: TxRequest): Promise<TxResult>;
   scan(...args: TScanArgs): Promise<TScanResult>;
 }
@@ -702,6 +713,221 @@ export class KeystoneReadCache<
       await evictAll();
     }
     return result;
+  }
+
+  async batchGet(keys: readonly (TupleKey | OrderedTerm)[]): Promise<readonly GetResult[]> {
+    if (keys.length === 0) return [];
+    const normalized = keys.map((k) => {
+      const { term, tuple } = normalizeKey(k);
+      return { term, tuple, cacheKey: this.buildCacheKey(term) };
+    });
+    const results: Array<GetResult | undefined> = Array.from(
+      { length: normalized.length },
+      () => undefined,
+    );
+    const missIndices: number[] = [];
+    const generations: number[] = [];
+
+    for (let i = 0; i < normalized.length; i += 1) {
+      const item = normalized[i]!;
+      generations.push(this.acquireInFlight(item.cacheKey));
+    }
+
+    try {
+      const nowMs = this.now();
+      for (let i = 0; i < normalized.length; i += 1) {
+        const item = normalized[i]!;
+        if (this.l1 !== undefined) {
+          const l1Hit = await this.l1.get(item.cacheKey, nowMs);
+          if (l1Hit !== null && nowMs < l1Hit.expiresAtMs) {
+            if (this.shouldTriggerSwr(l1Hit, nowMs)) {
+              this.scheduleSwrRefresh(item.tuple, item.term, item.cacheKey);
+            }
+            results[i] = {
+              found: true,
+              value: structuredClone(l1Hit.value),
+              version: l1Hit.version,
+              ...(l1Hit.keyExpiresAtMs !== undefined ? { expiresAtMs: l1Hit.keyExpiresAtMs } : {}),
+            };
+            continue;
+          }
+        }
+        if (this.l2 !== undefined) {
+          const l2Hit = await this.l2.get(item.cacheKey, nowMs);
+          if (l2Hit !== null && nowMs < l2Hit.expiresAtMs) {
+            if (this.l1 !== undefined && this.getGeneration(item.cacheKey) === generations[i]) {
+              await this.l1.set(item.cacheKey, l2Hit, Math.max(1, l2Hit.expiresAtMs - nowMs));
+            }
+            if (this.shouldTriggerSwr(l2Hit, nowMs)) {
+              this.scheduleSwrRefresh(item.tuple, item.term, item.cacheKey);
+            }
+            results[i] = {
+              found: true,
+              value: structuredClone(l2Hit.value),
+              version: l2Hit.version,
+              ...(l2Hit.keyExpiresAtMs !== undefined ? { expiresAtMs: l2Hit.keyExpiresAtMs } : {}),
+            };
+            continue;
+          }
+        }
+        missIndices.push(i);
+      }
+
+      if (missIndices.length > 0) {
+        const missTuples = missIndices.map((idx) => normalized[idx]!.tuple);
+        const fetched =
+          typeof this.table.batchGet === "function"
+            ? await this.table.batchGet(missTuples)
+            : await Promise.all(missTuples.map((tuple) => this.table.get(tuple)));
+        const storedAtMs = this.now();
+        await Promise.all(
+          missIndices.map(async (origIdx, j) => {
+            const res = fetched[j]!;
+            results[origIdx] = res;
+            const item = normalized[origIdx]!;
+            if (
+              res.found &&
+              this.shouldCache(res.value) &&
+              this.getGeneration(item.cacheKey) === generations[origIdx]
+            ) {
+              const built = this.buildCacheEntry(
+                res.value,
+                res.version,
+                storedAtMs,
+                res.expiresAtMs,
+              );
+              if (built !== null) {
+                await this.storeEntry(item.cacheKey, built.entry, built.ttlMs);
+              }
+            }
+          }),
+        );
+      }
+
+      return results as readonly GetResult[];
+    } finally {
+      for (const item of normalized) {
+        this.releaseInFlight(item.cacheKey);
+      }
+    }
+  }
+
+  async batchPut(items: readonly BatchPutItem[]): Promise<readonly PutResult[]> {
+    if (items.length === 0) return [];
+    const cacheKeys = new Set<string>();
+    for (const item of items) {
+      const { term } = normalizeKey(item.key);
+      cacheKeys.add(this.buildCacheKey(term));
+    }
+    for (const ck of cacheKeys) this.bumpGeneration(ck);
+    const evictAll = async (): Promise<void> => {
+      await Promise.all(
+        Array.from(cacheKeys, async (ck) => {
+          this.bumpGeneration(ck);
+          await this.evictKey(ck);
+        }),
+      );
+    };
+    try {
+      const res =
+        typeof this.table.batchPut === "function"
+          ? await this.table.batchPut(items)
+          : await Promise.all(
+              items.map((item) =>
+                this.table.put(normalizeKey(item.key).tuple, item.value, item.options),
+              ),
+            );
+      await evictAll();
+      return res;
+    } catch (err) {
+      await evictAll();
+      throw err;
+    }
+  }
+
+  async batchRm(
+    items: readonly (BatchRmItem | TupleKey | OrderedTerm)[],
+  ): Promise<readonly RmResult[]> {
+    if (items.length === 0) return [];
+    const cacheKeys = new Set<string>();
+    for (const raw of items) {
+      const key =
+        !Array.isArray(raw) && !(raw instanceof OrderedTerm) ? (raw as BatchRmItem).key : raw;
+      const { term } = normalizeKey(key);
+      cacheKeys.add(this.buildCacheKey(term));
+    }
+    for (const ck of cacheKeys) this.bumpGeneration(ck);
+    const evictAll = async (): Promise<void> => {
+      await Promise.all(
+        Array.from(cacheKeys, async (ck) => {
+          this.bumpGeneration(ck);
+          await this.evictKey(ck);
+        }),
+      );
+    };
+    try {
+      const res =
+        typeof this.table.batchRm === "function"
+          ? await this.table.batchRm(items)
+          : await Promise.all(
+              items.map((raw) => {
+                const isObj = !Array.isArray(raw) && !(raw instanceof OrderedTerm);
+                const key = isObj ? (raw as BatchRmItem).key : raw;
+                const opts = isObj ? (raw as BatchRmItem).options : undefined;
+                return this.table.rm(normalizeKey(key).tuple, opts);
+              }),
+            );
+      await evictAll();
+      return res;
+    } catch (err) {
+      await evictAll();
+      throw err;
+    }
+  }
+
+  async rmRange(prefix: TupleKey | OrderedTerm, options?: RmRangeOptions): Promise<RmRangeResult> {
+    if (typeof this.table.rmRange !== "function") {
+      throw new Error("Underlying table handle does not support rmRange()");
+    }
+    const { tuple } = normalizeKey(prefix);
+    const bumpAll = async (): Promise<void> => {
+      for (const ck of this.inFlightRefs.keys()) {
+        this.bumpGeneration(ck);
+      }
+      if (this.l1?.clear !== undefined) {
+        await this.l1.clear();
+      }
+    };
+    try {
+      const res = await this.table.rmRange(tuple, options);
+      await bumpAll();
+      return res;
+    } catch (err) {
+      await bumpAll();
+      throw err;
+    }
+  }
+
+  async dropTable(): Promise<DropTableResult> {
+    if (typeof this.table.dropTable !== "function") {
+      throw new Error("Underlying table handle does not support dropTable()");
+    }
+    const bumpAll = async (): Promise<void> => {
+      for (const ck of this.inFlightRefs.keys()) {
+        this.bumpGeneration(ck);
+      }
+      if (this.l1?.clear !== undefined) {
+        await this.l1.clear();
+      }
+    };
+    try {
+      const res = await this.table.dropTable();
+      await bumpAll();
+      return res;
+    } catch (err) {
+      await bumpAll();
+      throw err;
+    }
   }
 
   async invalidate(key: TupleKey | OrderedTerm): Promise<void> {

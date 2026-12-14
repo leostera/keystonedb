@@ -48,10 +48,13 @@ export {
   KeystoneShardCore,
   type CoreBatchPutItem,
   type CoreBatchPutOptions,
+  type CoreBatchRmItem,
+  type CoreBatchRmOptions,
   type CorePutOptions,
   type CoreReapOptions,
   type CoreReapResult,
   type CoreRmOptions,
+  type CoreRmRangeOptions,
   type CoreTxOptions,
   type WatchLogReadResult,
 } from "./shard-core.js";

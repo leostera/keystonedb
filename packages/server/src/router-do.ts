@@ -192,6 +192,15 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
     return this.ensureCore(table, jurisdiction, colocationDepth).snapshot().map(toWireRouteEntry);
   }
 
+  resetTable(table?: string, jurisdiction?: string | null): void {
+    const core = this.ensureCore(table, jurisdiction);
+    core.resetTable();
+    this.ctx.storage.sql.exec(
+      "UPDATE keystone_router_meta SET colocation_depth = NULL WHERE id = 1",
+    );
+    this.cachedColocationDepth = null;
+  }
+
   stats(
     table?: string,
     jurisdiction?: string | null,

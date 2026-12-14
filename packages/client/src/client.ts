@@ -13,8 +13,10 @@ import {
   KEYSTONE_TRACE,
   EncodedValue,
   fromWireCountRangeResult,
+  fromWireDropShardResult,
   fromWireGetResult,
   fromWirePutResult,
+  fromWireRmRangeResult,
   fromWireRmResult,
   fromWireRouteEntry,
   fromWireScanPageResult,
@@ -28,9 +30,12 @@ import {
   type ShardId,
   type TupleKey,
   type WireBatchPutEntry,
+  type WireBatchRmEntry,
   type WireCountRangeResult,
+  type WireDropShardResult,
   type WireGetResult,
   type WirePutResult,
+  type WireRmRangeResult,
   type WireRmResult,
   type WireRouteEntry,
   type WireScanPageResult,
@@ -80,6 +85,7 @@ export interface KeystoneShardClientStub {
     issuedAt?: number,
   ): Promise<WireTxResult>;
   get(key: Uint8Array, issuedAt?: number): Promise<WireGetResult>;
+  batchGet?(keys: readonly Uint8Array[], issuedAt?: number): Promise<readonly WireGetResult[]>;
   rm(
     key: Uint8Array,
     expected?: Uint8Array,
@@ -87,6 +93,18 @@ export interface KeystoneShardClientStub {
     recordOutbox?: boolean,
     expectedVersion?: number,
   ): Promise<WireRmResult>;
+  batchRm?(
+    entries: readonly WireBatchRmEntry[],
+    issuedAt?: number,
+  ): Promise<readonly WireRmResult[]>;
+  rmRange?(
+    startBound: Uint8Array,
+    endBound: Uint8Array | null,
+    limit: number,
+    issuedAt?: number,
+    recordOutbox?: boolean,
+  ): Promise<WireRmRangeResult>;
+  dropShard?(): Promise<WireDropShardResult>;
   scanPage(
     cursor: Uint8Array,
     endBound: Uint8Array | null,
@@ -106,6 +124,7 @@ export interface KeystoneShardClientStub {
 
 export interface KeystoneRouterClientStub {
   snapshot(): Promise<readonly WireRouteEntry[]>;
+  resetTable?(): Promise<void> | void;
 }
 
 export type PutCondition =
@@ -138,6 +157,26 @@ export interface RmOptions {
   readonly expected?: JsonValue;
   readonly expectedVersion?: LamportVersion | number;
   readonly recordOutbox?: boolean;
+}
+
+export interface BatchRmItem {
+  readonly key: TupleKey | OrderedTerm;
+  readonly options?: RmOptions;
+}
+
+export interface RmRangeOptions {
+  readonly limit?: number;
+  readonly recordOutbox?: boolean;
+}
+
+export interface RmRangeResult {
+  readonly deleted: number;
+  readonly hasMore: boolean;
+}
+
+export interface DropTableResult {
+  readonly shardsDropped: number;
+  readonly deletedRows: number;
 }
 
 export type TxCheck =
@@ -265,6 +304,7 @@ export interface KeystoneClientOptions {
   readonly getShard: (shardId: ShardId) => KeystoneShardClientStub;
   readonly router?: KeystoneRouterClientStub;
   readonly cache?: IsolateRouteCache;
+  readonly tableName?: string;
   readonly colocationDepth?: ColocationDepth | number;
   readonly defaultScanLimit?: number;
   readonly maxHops?: number;
@@ -274,9 +314,30 @@ export interface KeystoneClientOptions {
   readonly onRetryDelay?: (attempt: number) => Promise<void>;
 }
 
+const DEFAULT_RM_RANGE_CHUNK_SIZE = 512;
+
+function formatKeyContext(tableName: string | undefined, key: TupleKey | OrderedTerm): string {
+  let keyLabel: string;
+  try {
+    const tuple = key instanceof OrderedTerm ? key.decode() : key;
+    keyLabel = JSON.stringify(tuple, (_k, v: unknown) =>
+      typeof v === "bigint" ? `${v}n` : v instanceof Uint8Array ? `Uint8Array(${v.byteLength})` : v,
+    );
+  } catch {
+    keyLabel = "[key]";
+  }
+  return tableName !== undefined && tableName.length > 0 ? `${tableName}${keyLabel}` : keyLabel;
+}
+
+function isBatchRmItem(entry: BatchRmItem | TupleKey | OrderedTerm): entry is BatchRmItem {
+  return !Array.isArray(entry) && !(entry instanceof OrderedTerm);
+}
+
 export class KeystoneClient {
   readonly cache: IsolateRouteCache;
   readonly colocationDepth: ColocationDepth | null;
+  readonly tableName: string | undefined;
+  private readonly rootShardId: ShardId;
   private readonly getShard: (shardId: ShardId) => KeystoneShardClientStub;
   private readonly router: KeystoneRouterClientStub | undefined;
   private readonly defaultScanLimit: number;
@@ -288,6 +349,8 @@ export class KeystoneClient {
   constructor(options: KeystoneClientOptions) {
     this.cache = options.cache ?? new IsolateRouteCache(options.rootShardId);
     this.colocationDepth = ColocationDepth.parseNullable(options.colocationDepth);
+    this.tableName = options.tableName;
+    this.rootShardId = options.rootShardId;
     this.getShard = options.getShard;
     this.router = options.router;
     this.defaultScanLimit = options.defaultScanLimit ?? DEFAULT_CLIENT_CONFIG.defaultScanLimit;
@@ -406,12 +469,13 @@ export class KeystoneClient {
         `put() key must have at least ${this.colocationDepth} tuple elements (colocationDepth=${this.colocationDepth})`,
       );
     }
-    const encodedValue = EncodedValue.encode(value);
+    const valCtx = formatKeyContext(this.tableName, term);
+    const encodedValue = EncodedValue.encode(value, valCtx);
     const expectedBytes =
       options?.ifAbsent === true
         ? null
         : options?.expected !== undefined
-          ? EncodedValue.encode(options.expected).toBytes()
+          ? EncodedValue.encode(options.expected, valCtx).toBytes()
           : undefined;
     const keyBytes = term.toBytes();
     const valueBytes = encodedValue.toBytes();
@@ -535,7 +599,7 @@ export class KeystoneClient {
         opts?.ifAbsent === true
           ? null
           : opts?.expected !== undefined
-            ? EncodedValue.encode(opts.expected).toBytes()
+            ? EncodedValue.encode(opts.expected, formatKeyContext(this.tableName, term)).toBytes()
             : undefined;
       const retryOptions: PutOptions | undefined =
         opts === undefined
@@ -555,7 +619,7 @@ export class KeystoneClient {
         retryOptions,
         wire: {
           key: term.toBytes(),
-          value: EncodedValue.encode(item.value).toBytes(),
+          value: EncodedValue.encode(item.value, formatKeyContext(this.tableName, term)).toBytes(),
           ...(expectedBytes !== undefined ? { expected: expectedBytes } : {}),
           ...(parsedExpectedVersion !== undefined
             ? { expectedVersion: parsedExpectedVersion }
@@ -1461,5 +1525,421 @@ export class KeystoneClient {
     }
 
     throw new KeystoneMaxHopsExceededError("count", this.maxHops);
+  }
+
+  // Coalesced multi-key point read: groups keys by destination shard (1 RPC/shard in parallel),
+  // preserving exact input order and transparently chasing any MOVED / OVERLOADED keys via get().
+  async batchGet(keys: readonly (TupleKey | OrderedTerm)[]): Promise<readonly GetResult[]> {
+    if (keys.length === 0) return [];
+    await this.warmFromRouter();
+
+    const terms = keys.map((k) => OrderedTerm.from(k));
+    const byShard = new Map<ShardId, number[]>();
+    for (let i = 0; i < terms.length; i += 1) {
+      const term = terms[i];
+      if (term === undefined) continue;
+      const shardId = this.cache.lookup(term).shardId;
+      let bucket = byShard.get(shardId);
+      if (bucket === undefined) {
+        bucket = [];
+        byShard.set(shardId, bucket);
+      }
+      bucket.push(i);
+    }
+
+    const results: Array<GetResult | undefined> = Array.from(
+      { length: terms.length },
+      () => undefined,
+    );
+    const retryIndices: number[] = [];
+
+    await Promise.all(
+      Array.from(byShard.entries()).map(async ([shardId, indices]) => {
+        const stub = this.getShard(shardId);
+        if (typeof stub.batchGet !== "function") {
+          for (const idx of indices) retryIndices.push(idx);
+          return;
+        }
+        const wireKeys: Uint8Array[] = [];
+        for (const idx of indices) {
+          const term = terms[idx];
+          if (term !== undefined) wireKeys.push(term.toBytes());
+        }
+        let wireResults: readonly WireGetResult[];
+        try {
+          wireResults = await stub.batchGet(wireKeys, Date.now());
+        } catch (err) {
+          if (!turnedAwayByRuntime(err)) throw err;
+          for (const idx of indices) retryIndices.push(idx);
+          return;
+        }
+        for (let j = 0; j < indices.length; j += 1) {
+          const origIdx = indices[j];
+          const wireRes = wireResults[j];
+          if (origIdx === undefined || wireRes === undefined) continue;
+          const decoded = fromWireGetResult(wireRes);
+          if (decoded.ok) {
+            if (!decoded.found) {
+              results[origIdx] = { found: false, value: undefined };
+            } else {
+              results[origIdx] = {
+                found: true,
+                value: decoded.value.decode(),
+                version: decoded.version,
+                ...(decoded.expiresAtMs !== undefined ? { expiresAtMs: decoded.expiresAtMs } : {}),
+              };
+            }
+          } else {
+            if (decoded.code === "MOVED") {
+              this.cache.learn(decoded.splitKey, decoded.rightShardId);
+            }
+            retryIndices.push(origIdx);
+          }
+        }
+      }),
+    );
+
+    if (retryIndices.length > 0) {
+      await Promise.all(
+        retryIndices.map(async (idx) => {
+          const term = terms[idx];
+          if (term === undefined) return;
+          results[idx] = await this.get(term);
+        }),
+      );
+    }
+
+    return results.map((res, idx) => {
+      if (res === undefined) {
+        throw new Error(`batchGet() missing result at index ${idx}`);
+      }
+      return res;
+    });
+  }
+
+  // Coalesced multi-key delete: accepts bare TupleKey / OrderedTerm OR { key, options } items,
+  // sends one batchRm RPC per shard (1 SQLite tx/shard), and retries MOVED/RETRY/OVERLOADED items
+  // while serializing duplicate keys in original input order.
+  async batchRm(
+    items: readonly (BatchRmItem | TupleKey | OrderedTerm)[],
+  ): Promise<readonly RmResult[]> {
+    if (items.length === 0) return [];
+    await this.warmFromRouter();
+
+    const prepared = items.map((raw) => {
+      const key = isBatchRmItem(raw) ? raw.key : raw;
+      const opts = isBatchRmItem(raw) ? raw.options : undefined;
+      if (opts?.ifExists === true && opts.expected !== undefined) {
+        throw new RangeError("batchRm() options cannot specify both ifExists and expected");
+      }
+      if (opts?.ifExists === true && opts.expectedVersion !== undefined) {
+        throw new RangeError("batchRm() options cannot specify both ifExists and expectedVersion");
+      }
+      const parsedExpectedVersion =
+        opts?.expectedVersion !== undefined
+          ? LamportVersion.parse(opts.expectedVersion)
+          : undefined;
+      const term = OrderedTerm.from(key);
+      const expectedBytes =
+        opts?.expected !== undefined
+          ? EncodedValue.encode(opts.expected, formatKeyContext(this.tableName, term)).toBytes()
+          : undefined;
+      return {
+        key,
+        opts,
+        term,
+        wire: {
+          key: term.toBytes(),
+          ...(opts?.ifExists === true ? { ifExists: true } : {}),
+          ...(expectedBytes !== undefined ? { expected: expectedBytes } : {}),
+          ...(parsedExpectedVersion !== undefined
+            ? { expectedVersion: parsedExpectedVersion }
+            : {}),
+          ...(opts?.recordOutbox !== undefined ? { recordOutbox: opts.recordOutbox } : {}),
+        } satisfies WireBatchRmEntry,
+      };
+    });
+
+    const byShard = new Map<ShardId, number[]>();
+    for (let i = 0; i < prepared.length; i += 1) {
+      const entry = prepared[i];
+      if (entry === undefined) continue;
+      const shardId = this.cache.lookup(entry.term).shardId;
+      let bucket = byShard.get(shardId);
+      if (bucket === undefined) {
+        bucket = [];
+        byShard.set(shardId, bucket);
+      }
+      bucket.push(i);
+    }
+
+    const results: Array<RmResult | undefined> = Array.from(
+      { length: prepared.length },
+      () => undefined,
+    );
+    const retryIndices: number[] = [];
+
+    await Promise.all(
+      Array.from(byShard.entries()).map(async ([shardId, indices]) => {
+        const stub = this.getShard(shardId);
+        if (typeof stub.batchRm !== "function") {
+          for (const idx of indices) retryIndices.push(idx);
+          return;
+        }
+        const wireBatch: WireBatchRmEntry[] = [];
+        for (const idx of indices) {
+          const entry = prepared[idx];
+          if (entry !== undefined) wireBatch.push(entry.wire);
+        }
+        let wireResults: readonly WireRmResult[];
+        try {
+          wireResults = await stub.batchRm(wireBatch, Date.now());
+        } catch (err) {
+          if (!turnedAwayByRuntime(err)) throw err;
+          for (const idx of indices) retryIndices.push(idx);
+          return;
+        }
+        for (let j = 0; j < indices.length; j += 1) {
+          const origIdx = indices[j];
+          const wireRes = wireResults[j];
+          if (origIdx === undefined || wireRes === undefined) continue;
+          const decoded = fromWireRmResult(wireRes);
+          if (decoded.ok) {
+            results[origIdx] = {
+              deleted: decoded.deleted,
+              previous: decoded.previous !== null ? decoded.previous.decode() : undefined,
+              ...(decoded.version !== undefined ? { version: decoded.version } : {}),
+            };
+          } else {
+            if (decoded.code === "MOVED") {
+              this.cache.learn(decoded.splitKey, decoded.rightShardId);
+            }
+            retryIndices.push(origIdx);
+          }
+        }
+      }),
+    );
+
+    if (retryIndices.length > 0) {
+      retryIndices.sort((a, b) => a - b);
+      const retriesByKey = new Map<string, number[]>();
+      for (const idx of retryIndices) {
+        const entry = prepared[idx];
+        if (entry === undefined) continue;
+        const keyHex = entry.term.toHex();
+        let group = retriesByKey.get(keyHex);
+        if (group === undefined) {
+          group = [];
+          retriesByKey.set(keyHex, group);
+        }
+        group.push(idx);
+      }
+      await Promise.all(
+        Array.from(retriesByKey.values()).map(async (group) => {
+          for (const idx of group) {
+            const entry = prepared[idx];
+            if (entry === undefined) continue;
+            results[idx] = await this.rm(entry.key, entry.opts);
+          }
+        }),
+      );
+    }
+
+    return results.map((res, idx) => {
+      if (res === undefined) {
+        throw new Error(`batchRm() missing result at index ${idx}`);
+      }
+      return res;
+    });
+  }
+
+  // Split-safe bulk prefix delete across 1 or N shards.
+  // When `options.limit` is omitted, deletes all keys matching `prefix` in bounded shard chunks.
+  async rmRange(
+    prefix: TupleKey | OrderedTerm,
+    options: RmRangeOptions = {},
+  ): Promise<RmRangeResult> {
+    if (
+      options.limit !== undefined &&
+      (!Number.isSafeInteger(options.limit) || options.limit <= 0)
+    ) {
+      throw new KeystoneInvalidScanLimitError(options.limit);
+    }
+    await this.warmFromRouter();
+    const range = Cursor.prefixRange(prefix);
+    let cursor = range.start;
+    const endBoundBytes = range.end !== null ? range.end.toBytes() : null;
+    const maxDelete = options.limit ?? Number.POSITIVE_INFINITY;
+
+    let deletedTotal = 0;
+    let shardId = this.cache.lookup(cursor).shardId;
+    let hops = 0;
+    let retries = 0;
+    let movedCount = 0;
+    let refreshed = false;
+
+    while (hops < this.maxHops) {
+      const remaining = maxDelete - deletedTotal;
+      if (remaining <= 0) {
+        return { deleted: deletedTotal, hasMore: true };
+      }
+      const chunkLimit = Math.min(DEFAULT_RM_RANGE_CHUNK_SIZE, remaining);
+      const stub = this.getShard(shardId);
+      if (stub.rmRange === undefined) {
+        throw new Error("KeystoneShardClientStub.rmRange is not implemented");
+      }
+
+      let wireRes: WireRmRangeResult;
+      try {
+        wireRes = await stub.rmRange(
+          cursor.toBytes(),
+          endBoundBytes,
+          chunkLimit,
+          Date.now(),
+          options.recordOutbox,
+        );
+      } catch (err) {
+        if (!turnedAwayByRuntime(err)) throw err;
+        retries += 1;
+        if (retries > this.maxRetries) {
+          throw new KeystoneOverloadedError(
+            "rmRange",
+            "RUNTIME_OVERLOADED",
+            RUNTIME_OVERLOAD_RETRY_AFTER_MS,
+          );
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(cursor).shardId;
+        continue;
+      }
+
+      const page = fromWireRmRangeResult(wireRes);
+      if (!page.ok) {
+        if (page.code === "MOVED") {
+          hops += 1;
+          movedCount += 1;
+          const next = await this.nextShardAfterMoved(
+            cursor,
+            page.splitKey,
+            page.rightShardId,
+            movedCount,
+            refreshed,
+          );
+          shardId = next.shardId;
+          refreshed = next.refreshed;
+          continue;
+        }
+        retries += 1;
+        if (retries > this.maxRetries) {
+          if (page.code === "OVERLOADED") {
+            throw new KeystoneOverloadedError("rmRange", page.reason, page.retryAfterMs);
+          }
+          throw new KeystoneRetriesExceededError("rmRange", this.maxRetries);
+        }
+        await this.onRetryDelay(retries);
+        shardId = this.cache.lookup(cursor).shardId;
+        continue;
+      }
+
+      deletedTotal += page.deleted;
+      retries = 0;
+      if (page.nextCursor === null) {
+        return { deleted: deletedTotal, hasMore: false };
+      }
+      if (deletedTotal >= maxDelete) {
+        return { deleted: deletedTotal, hasMore: true };
+      }
+      if (page.nextShardId !== null && page.shardHi !== null) {
+        if (!page.nextCursor.gt(cursor)) {
+          hops += 1;
+        }
+        movedCount = 0;
+        this.cache.learn(page.shardHi, page.nextShardId);
+        cursor = page.nextCursor;
+        shardId = page.nextShardId;
+        continue;
+      }
+      // Same shard, more rows remaining in range!
+      cursor = page.nextCursor;
+    }
+
+    throw new KeystoneMaxHopsExceededError("rmRange", this.maxHops);
+  }
+
+  // Drops every shard of the table (non-root shards first, then root, then resets router + cache).
+  async dropTable(): Promise<DropTableResult> {
+    await this.refreshFromRouter().catch(() => false);
+    const knownShards = new Set<ShardId>();
+    for (const route of this.cache.snapshot()) {
+      knownShards.add(route.shardId);
+    }
+    knownShards.add(this.rootShardId);
+
+    const dropOne = async (
+      shardId: ShardId,
+    ): Promise<{ deletedRows: number; rightShardId: ShardId | null }> => {
+      const stub = this.getShard(shardId);
+      if (stub.dropShard === undefined) {
+        throw new Error("KeystoneShardClientStub.dropShard is not implemented");
+      }
+      for (let retries = 0; retries <= this.maxRetries; retries += 1) {
+        let wireRes: WireDropShardResult;
+        try {
+          wireRes = await stub.dropShard();
+        } catch (err) {
+          if (!turnedAwayByRuntime(err) || retries >= this.maxRetries) throw err;
+          await this.onRetryDelay(retries + 1);
+          continue;
+        }
+        const res = fromWireDropShardResult(wireRes);
+        if (res.ok) {
+          return { deletedRows: res.deletedRows, rightShardId: res.rightShardId };
+        }
+        if (retries >= this.maxRetries) {
+          throw new KeystoneRetriesExceededError("dropTable", this.maxRetries);
+        }
+        await this.onRetryDelay(retries + 1);
+      }
+      throw new KeystoneRetriesExceededError("dropTable", this.maxRetries);
+    };
+
+    const dropped = new Set<ShardId>();
+    let deletedRows = 0;
+
+    // Drop non-root shards first, chasing any rightShardId pointers discovered along the way.
+    const queue = Array.from(knownShards).filter((id) => id !== this.rootShardId);
+    while (queue.length > 0) {
+      const shardId = queue.shift()!;
+      if (dropped.has(shardId)) continue;
+      const res = await dropOne(shardId);
+      dropped.add(shardId);
+      deletedRows += res.deletedRows;
+      if (
+        res.rightShardId !== null &&
+        res.rightShardId !== this.rootShardId &&
+        !dropped.has(res.rightShardId)
+      ) {
+        queue.push(res.rightShardId);
+      }
+    }
+
+    // Now drop root shard (and chase any rightShardId not yet seen by router!).
+    const rootRes = await dropOne(this.rootShardId);
+    dropped.add(this.rootShardId);
+    deletedRows += rootRes.deletedRows;
+    let extraRight = rootRes.rightShardId;
+    while (extraRight !== null && !dropped.has(extraRight)) {
+      const res = await dropOne(extraRight);
+      dropped.add(extraRight);
+      deletedRows += res.deletedRows;
+      extraRight = res.rightShardId;
+    }
+
+    if (this.router?.resetTable !== undefined) {
+      await this.router.resetTable();
+    }
+    this.cache.evict();
+
+    return { shardsDropped: dropped.size, deletedRows };
   }
 }

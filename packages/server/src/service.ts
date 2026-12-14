@@ -8,12 +8,16 @@ import {
   TableRouteCacheRegistry,
   toRpcWatchEvent,
   type BatchPutItem,
+  type BatchRmItem,
   type CountResult,
+  type DropTableResult,
   type KeystoneClientOptions,
   type GetResult,
   type PutOptions,
   type PutResult,
   type RmOptions,
+  type RmRangeOptions,
+  type RmRangeResult,
   type RmResult,
   type RpcWatchEvent,
   type RpcWatchNextResult,
@@ -194,6 +198,7 @@ export class KeystoneTable extends RpcTarget {
 
     this.client = new KeystoneClient({
       ...options,
+      tableName,
       ...(colocationDepth !== null ? { colocationDepth } : {}),
       rootShardId,
       cache,
@@ -218,6 +223,8 @@ export class KeystoneTable extends RpcTarget {
           tx: (group, checks, ops, issuedAt) =>
             stub.tx(group, checks, ops, tableName, issuedAt, jurisdiction, colocationDepth),
           get: (key, issuedAt) => stub.get(key, issuedAt, tableName, jurisdiction, colocationDepth),
+          batchGet: (keys, issuedAt) =>
+            stub.batchGet(keys, tableName, issuedAt, jurisdiction, colocationDepth),
           rm: (key, expected, issuedAt, recordOutbox, expectedVersion) =>
             stub.rm(
               key,
@@ -229,6 +236,20 @@ export class KeystoneTable extends RpcTarget {
               expectedVersion,
               colocationDepth,
             ),
+          batchRm: (entries, issuedAt) =>
+            stub.batchRm(entries, tableName, issuedAt, jurisdiction, colocationDepth),
+          rmRange: (startBound, endBound, limit, issuedAt, recordOutbox) =>
+            stub.rmRange(
+              startBound,
+              endBound,
+              limit,
+              tableName,
+              issuedAt,
+              recordOutbox,
+              jurisdiction,
+              colocationDepth,
+            ),
+          dropShard: () => stub.dropShard(),
           scanPage: (cursor, endBound, limit, issuedAt, traceScanId, direction) =>
             stub.scanPage(
               cursor,
@@ -287,6 +308,10 @@ export class KeystoneTable extends RpcTarget {
                 routerNs
                   .getByName(KeystoneRouterDO.nameFor(tableName))
                   .snapshot(tableName, jurisdiction, colocationDepth),
+              resetTable: () =>
+                routerNs
+                  .getByName(KeystoneRouterDO.nameFor(tableName))
+                  .resetTable(tableName, jurisdiction),
             },
           }
         : {}),
@@ -313,8 +338,24 @@ export class KeystoneTable extends RpcTarget {
     return this.client.get(key);
   }
 
+  batchGet(keys: readonly TupleKey[]): Promise<readonly GetResult[]> {
+    return this.client.batchGet(keys);
+  }
+
   rm(key: TupleKey, options?: RmOptions): Promise<RmResult> {
     return this.client.rm(key, options);
+  }
+
+  batchRm(items: readonly (BatchRmItem | TupleKey)[]): Promise<readonly RmResult[]> {
+    return this.client.batchRm(items);
+  }
+
+  rmRange(prefix: TupleKey, options?: RmRangeOptions): Promise<RmRangeResult> {
+    return this.client.rmRange(prefix, options);
+  }
+
+  dropTable(): Promise<DropTableResult> {
+    return this.client.dropTable();
   }
 
   async subscribe(prefix: TupleKey, options?: RpcWatchOptions): Promise<KeystoneWatchHandle> {
@@ -486,6 +527,26 @@ export class KeystoneTable extends RpcTarget {
     };
   }
 }
+export interface KeystoneHandle {
+  open(table: TableName | string, options?: OpenTableClientOptions): KeystoneTable;
+}
+
+// One-liner helper for Workers embedding KeystoneDB DOs directly without going through a Service Binding.
+export function openKeystone(
+  env: KeystoneServiceEnv,
+  defaults?: OpenTableClientOptions,
+): KeystoneHandle {
+  return {
+    open(table: TableName | string, options?: OpenTableClientOptions): KeystoneTable {
+      return new KeystoneTable(
+        env,
+        TableName.parse(table),
+        defaults !== undefined || options !== undefined ? { ...defaults, ...options } : undefined,
+      );
+    },
+  };
+}
+
 // Deployable Workers RPC entrypoint. Consumer Workers bind `{ binding: "KEYSTONE", service: "keystonedb" }`
 // and call `using users = env.KEYSTONE.open("users"); await users.put(...)`.
 export class Keystone<

@@ -235,6 +235,22 @@ export class KeystoneRouterCore {
     }));
   }
 
+  // Reset router routes & telemetry back to single root shard (used by dropTable()).
+  resetTable(): void {
+    const emptyBytes = OrderedTerm.EMPTY.toBytes();
+    this.tx.transactionSync(() => {
+      this.sql.exec("DELETE FROM keystone_routes WHERE split_key != ?", emptyBytes);
+      this.sql.exec(
+        "INSERT OR IGNORE INTO keystone_routes (split_key, shard_id) VALUES (?, ?)",
+        emptyBytes,
+        this.rootShardId,
+      );
+    });
+    this.shardStats.clear();
+    this.knownRouteShardIds.clear();
+    this.knownRouteShardIds.add(this.rootShardId);
+  }
+
   // 1-RPC table stats snapshot combining authoritative route ranges with RAM telemetry.
   stats(): RouterTableStats {
     const routes = this.snapshot();

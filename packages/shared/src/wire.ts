@@ -26,9 +26,11 @@ import type {
   RouterShardSummary,
   RouterTableStats,
   ShardCountRangeResult,
+  ShardDropResult,
   ShardGetResult,
   ShardMeta,
   ShardPutResult,
+  ShardRmRangeResult,
   ShardRmResult,
   ShardScanPageResult,
   ShardStatsReport,
@@ -53,6 +55,39 @@ export interface WireBatchPutEntry {
   readonly recordOutbox?: boolean;
   readonly expiresAtMs?: number | null;
 }
+
+export interface WireBatchRmEntry {
+  readonly key: Uint8Array;
+  readonly ifExists?: boolean;
+  readonly expected?: Uint8Array;
+  readonly expectedVersion?: number;
+  readonly recordOutbox?: boolean;
+}
+
+export type WireRmRangeResult =
+  | {
+      readonly ok: true;
+      readonly deleted: number;
+      readonly nextCursor: Uint8Array | null;
+      readonly nextShardId: string | null;
+      readonly shardHi: Uint8Array | null;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "MOVED";
+      readonly splitKey: Uint8Array;
+      readonly rightShardId: string;
+    }
+  | { readonly ok: false; readonly code: "RETRY" }
+  | WireOverloadedResult;
+
+export type WireDropShardResult =
+  | {
+      readonly ok: true;
+      readonly deletedRows: number;
+      readonly rightShardId: string | null;
+    }
+  | { readonly ok: false; readonly code: "RETRY" };
 
 export type WireTxCheck =
   | { readonly kind: "ifAbsent"; readonly key: Uint8Array }
@@ -835,6 +870,61 @@ export function toWireSplitNotice(notice: SplitNotice): WireSplitNotice {
     ...(notice.rightStats !== undefined
       ? { rightStats: toWireShardStatsReport(notice.rightStats) }
       : {}),
+  };
+}
+
+export function toWireRmRangeResult(result: ShardRmRangeResult): WireRmRangeResult {
+  if (!result.ok) {
+    if (result.code === "MOVED") {
+      return {
+        ok: false,
+        code: "MOVED",
+        splitKey: result.splitKey.toBytes(),
+        rightShardId: result.rightShardId,
+      };
+    }
+    return result;
+  }
+  return {
+    ok: true,
+    deleted: result.deleted,
+    nextCursor: result.nextCursor !== null ? result.nextCursor.toBytes() : null,
+    nextShardId: result.nextShardId,
+    shardHi: result.shardHi !== null ? result.shardHi.toBytes() : null,
+  };
+}
+
+export function fromWireRmRangeResult(result: WireRmRangeResult): ShardRmRangeResult {
+  if (!result.ok) {
+    if (result.code === "MOVED") {
+      return {
+        ok: false,
+        code: "MOVED",
+        splitKey: OrderedTerm.parse(result.splitKey),
+        rightShardId: ShardId.parse(result.rightShardId),
+      };
+    }
+    return result;
+  }
+  return {
+    ok: true,
+    deleted: result.deleted,
+    nextCursor: result.nextCursor !== null ? Cursor.fromBytes(result.nextCursor) : null,
+    nextShardId: result.nextShardId !== null ? ShardId.parse(result.nextShardId) : null,
+    shardHi: result.shardHi !== null ? OrderedTerm.parse(result.shardHi) : null,
+  };
+}
+
+export function toWireDropShardResult(result: ShardDropResult): WireDropShardResult {
+  return result;
+}
+
+export function fromWireDropShardResult(result: WireDropShardResult): ShardDropResult {
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    deletedRows: result.deletedRows,
+    rightShardId: result.rightShardId !== null ? ShardId.parse(result.rightShardId) : null,
   };
 }
 

@@ -2,7 +2,17 @@
 
 import type { OverloadReason } from "./types.js";
 
-export type KeystoneOperation = "put" | "get" | "rm" | "scan" | "count" | "tx";
+export type KeystoneOperation =
+  | "put"
+  | "get"
+  | "batchGet"
+  | "rm"
+  | "batchRm"
+  | "rmRange"
+  | "dropTable"
+  | "scan"
+  | "count"
+  | "tx";
 
 export type KeystoneErrorCode =
   | "RETRIES_EXCEEDED"

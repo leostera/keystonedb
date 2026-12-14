@@ -104,18 +104,46 @@ describe("JsonValue & EncodedValue", () => {
     expect(canonicalizeJson({ b: 1, a: -0 })).toBe('{"a":0,"b":1}');
   });
 
-  test("rejects non-JSON values (NaN, Infinity, undefined, BigInt, Date, cycles, deep nesting)", () => {
+  test("omits undefined object properties (matching JSON.stringify) and reports nested paths on invalid values", () => {
+    // semguard: -typescript/no-as-cast -- intentionally passing objects with undefined optional properties
+    const withUndef = { a: 1, replay: undefined, detail: undefined } as unknown as JsonValue;
+    expect(canonicalizeJson(withUndef)).toBe('{"a":1}');
+    // semguard: -typescript/no-as-cast -- intentionally passing objects with undefined optional properties
+    expect(
+      EncodedValue.encode({ a: 1, b: undefined } as unknown as JsonValue).equals(
+        EncodedValue.encode({ a: 1 }),
+      ),
+    ).toBe(true);
+    // semguard: -typescript/no-as-cast -- intentionally passing objects with undefined optional properties
+    expect(
+      canonicalizeJson({
+        nested: { keep: true, drop: undefined },
+        arr: [{ x: 1, y: undefined }],
+      } as unknown as JsonValue),
+    ).toBe('{"arr":[{"x":1}],"nested":{"keep":true}}');
+
+    // Top-level undefined, array undefined, NaN, BigInt, Date still throw TypeError with exact JSON path!
+    // semguard: -typescript/no-as-cast -- intentionally testing runtime rejection of invalid inputs
+    expect(() => encodeJsonValue([1, undefined] as unknown as JsonValue, 'jobs["id"]')).toThrow(
+      /jobs\["id"\]: \$\[1\]/,
+    );
+    expect(() =>
+      encodeJsonValue({ output: { result: { score: Number.NaN } } }, 'jobs["job_by_id","40b5"]'),
+    ).toThrow(/jobs\["job_by_id","40b5"\]: \$\.output\.result\.score/);
+  });
+
+  test("rejects non-JSON values (NaN, Infinity, top-level/array undefined, BigInt, Date, cycles, deep nesting)", () => {
     expect(() => encodeJsonValue(Number.NaN)).toThrow(TypeError);
     expect(() => encodeJsonValue(Number.POSITIVE_INFINITY)).toThrow(TypeError);
     expect(() => encodeJsonValue(Number.NEGATIVE_INFINITY)).toThrow(TypeError);
     // semguard: -typescript/no-as-cast -- intentionally testing runtime rejection of invalid inputs
     expect(() => encodeJsonValue(undefined as unknown as JsonValue)).toThrow(TypeError);
     // semguard: -typescript/no-as-cast -- intentionally testing runtime rejection of invalid inputs
+    expect(() => encodeJsonValue([undefined] as unknown as JsonValue)).toThrow(TypeError);
+    // semguard: -typescript/no-as-cast -- intentionally testing runtime rejection of invalid inputs
     expect(() => encodeJsonValue(1n as unknown as JsonValue)).toThrow(TypeError);
     // semguard: -typescript/no-as-cast -- intentionally testing runtime rejection of invalid inputs
     expect(() => encodeJsonValue(new Date() as unknown as JsonValue)).toThrow(TypeError);
-    // semguard: -typescript/no-as-cast -- intentionally testing runtime rejection of invalid inputs
-    expect(() => encodeJsonValue({ a: undefined } as unknown as JsonValue)).toThrow(TypeError);
 
     const cyclic: Record<string, unknown> = {};
     cyclic["self"] = cyclic;

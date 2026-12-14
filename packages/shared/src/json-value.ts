@@ -1,8 +1,10 @@
 // Canonical JSON value encoding for KEYSTONE values.
 //
 // Enforces strict JSON serializability at the boundary (rejecting NaN, Infinity,
-// undefined, functions, symbols, bigints, non-plain objects, and cycles) and sorts
-// object keys deterministically so byte-level CAS comparisons are order-independent.
+// top-level/array undefined, functions, symbols, bigints, non-plain objects, and
+// cycles), omits `undefined` object properties (matching `JSON.stringify`), and
+// sorts object keys deterministically so byte-level CAS comparisons are
+// order-independent.
 
 import { bytesEqual } from "./tuple.js";
 
@@ -14,6 +16,7 @@ export interface JsonObject {
 export type JsonValue = JsonPrimitive | JsonArray | JsonObject;
 
 const MAX_JSON_DEPTH = 64;
+const IDENTIFIER_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -23,7 +26,27 @@ function isPlainObject(value: object): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function writeCanonicalJson(value: unknown, depth: number, seen: Set<object>): string {
+function formatJsonPath(path: readonly (string | number)[], context?: string): string {
+  let out = "$";
+  for (const segment of path) {
+    if (typeof segment === "number") {
+      out += `[${segment}]`;
+    } else if (IDENTIFIER_KEY.test(segment)) {
+      out += `.${segment}`;
+    } else {
+      out += `[${JSON.stringify(segment)}]`;
+    }
+  }
+  return context !== undefined && context.length > 0 ? `${context}: ${out}` : out;
+}
+
+function writeCanonicalJson(
+  value: unknown,
+  depth: number,
+  seen: Set<object>,
+  path: (string | number)[],
+  context?: string,
+): string {
   if (value === null) return "null";
 
   const kind = typeof value;
@@ -31,30 +54,43 @@ function writeCanonicalJson(value: unknown, depth: number, seen: Set<object>): s
   if (kind === "string") return JSON.stringify(value);
   if (kind === "number") {
     if (!Number.isFinite(value)) {
-      throw new TypeError("KEYSTONE JSON values must be finite numbers");
+      throw new TypeError(
+        `KEYSTONE JSON values must be finite numbers (at ${formatJsonPath(path, context)})`,
+      );
     }
     return JSON.stringify(Object.is(value, -0) ? 0 : value);
   }
 
   if (kind !== "object" || value === undefined) {
-    throw new TypeError(`Unsupported KEYSTONE JSON value type: ${kind}`);
+    throw new TypeError(
+      `Unsupported KEYSTONE JSON value type: ${kind} (at ${formatJsonPath(path, context)})`,
+    );
   }
 
   if (depth >= MAX_JSON_DEPTH) {
-    throw new RangeError(`KEYSTONE JSON value nesting exceeds maximum depth (${MAX_JSON_DEPTH})`);
+    throw new RangeError(
+      `KEYSTONE JSON value nesting exceeds maximum depth (${MAX_JSON_DEPTH}) (at ${formatJsonPath(path, context)})`,
+    );
   }
 
   const obj = value;
   if (seen.has(obj)) {
-    throw new TypeError("Circular reference in KEYSTONE JSON value");
+    throw new TypeError(
+      `Circular reference in KEYSTONE JSON value (at ${formatJsonPath(path, context)})`,
+    );
   }
 
   if (Array.isArray(obj)) {
     seen.add(obj);
     try {
       const parts: string[] = [];
-      for (const item of obj) {
-        parts.push(writeCanonicalJson(item, depth + 1, seen));
+      for (let i = 0; i < obj.length; i += 1) {
+        path.push(i);
+        try {
+          parts.push(writeCanonicalJson(obj[i], depth + 1, seen, path, context));
+        } finally {
+          path.pop();
+        }
       }
       return `[${parts.join(",")}]`;
     } finally {
@@ -63,7 +99,9 @@ function writeCanonicalJson(value: unknown, depth: number, seen: Set<object>): s
   }
 
   if (!isPlainObject(obj)) {
-    throw new TypeError("KEYSTONE JSON values must be plain objects, arrays, or JSON primitives");
+    throw new TypeError(
+      `KEYSTONE JSON values must be plain objects, arrays, or JSON primitives (at ${formatJsonPath(path, context)})`,
+    );
   }
 
   seen.add(obj);
@@ -73,9 +111,17 @@ function writeCanonicalJson(value: unknown, depth: number, seen: Set<object>): s
     for (const key of keys) {
       const prop = obj[key];
       if (prop === undefined) {
-        throw new TypeError(`KEYSTONE JSON object property "${key}" cannot be undefined`);
+        // Match JSON.stringify: omit undefined object properties so optional TS fields work cleanly.
+        continue;
       }
-      parts.push(`${JSON.stringify(key)}:${writeCanonicalJson(prop, depth + 1, seen)}`);
+      path.push(key);
+      try {
+        parts.push(
+          `${JSON.stringify(key)}:${writeCanonicalJson(prop, depth + 1, seen, path, context)}`,
+        );
+      } finally {
+        path.pop();
+      }
     }
     return `{${parts.join(",")}}`;
   } finally {
@@ -83,12 +129,12 @@ function writeCanonicalJson(value: unknown, depth: number, seen: Set<object>): s
   }
 }
 
-export function canonicalizeJson(value: JsonValue): string {
-  return writeCanonicalJson(value, 0, new Set<object>());
+export function canonicalizeJson(value: JsonValue, context?: string): string {
+  return writeCanonicalJson(value, 0, new Set<object>(), [], context);
 }
 
-export function encodeJsonValue(value: JsonValue): Uint8Array {
-  return TEXT_ENCODER.encode(canonicalizeJson(value));
+export function encodeJsonValue(value: JsonValue, context?: string): Uint8Array {
+  return TEXT_ENCODER.encode(canonicalizeJson(value, context));
 }
 
 function validateParsedJson(value: unknown, depth: number): JsonValue {
@@ -150,8 +196,8 @@ export class EncodedValue {
     this.#bytes = bytes;
   }
 
-  static encode(value: JsonValue): EncodedValue {
-    return new EncodedValue(encodeJsonValue(value));
+  static encode(value: JsonValue, context?: string): EncodedValue {
+    return new EncodedValue(encodeJsonValue(value, context));
   }
 
   // Parse and re-canonicalize raw UTF-8 JSON bytes at a wire or storage boundary.

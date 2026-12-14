@@ -306,6 +306,36 @@ export type ShardTxResult =
 export const DEFAULT_MAX_TX_CHECKS = 64;
 export const DEFAULT_MAX_TX_OPS = 64;
 
+export type ShardRmRangeResult =
+  | {
+      readonly ok: true;
+      readonly deleted: number;
+      readonly nextCursor: Cursor | null;
+      readonly nextShardId: ShardId | null;
+      readonly shardHi: OrderedTerm | null;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "MOVED";
+      readonly splitKey: OrderedTerm;
+      readonly rightShardId: ShardId;
+    }
+  | { readonly ok: false; readonly code: "RETRY" }
+  | {
+      readonly ok: false;
+      readonly code: "OVERLOADED";
+      readonly reason: OverloadReason;
+      readonly retryAfterMs: number;
+    };
+
+export type ShardDropResult =
+  | {
+      readonly ok: true;
+      readonly deletedRows: number;
+      readonly rightShardId: ShardId | null;
+    }
+  | { readonly ok: false; readonly code: "RETRY" };
+
 export type ShardCountRangeResult =
   | {
       readonly ok: true;
