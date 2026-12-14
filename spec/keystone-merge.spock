@@ -1,0 +1,353 @@
+// Formal model of KeystoneDB's Zero-Copy Empty-Shard Reclamation (B-link Merge) protocol.
+//
+// Proves that retiring an empty non-root right shard R back into its left predecessor L:
+//   1. Never loses a write (concurrent puts racing with retire either abort merge or succeed cleanly)
+//   2. Never causes split-brain or leaves keys on a retired shard
+//   3. Never creates an L <-> R MOVED ping-pong loop (L enters Merging and returns RETRY for >= L.hi
+//      BEFORE R is retired, then owns [L.lo, R.hi) atomically on commitMerge)
+//   4. Preserves strict Lamport clock monotonicity across reclaimed keyspace [R.lo, R.hi)
+//   5. Never wedges a merge on DO crash (recover alarm is armed before entering Merging)
+
+const ALLOW_RETIRE_NONEMPTY: Bool;
+const SKIP_LEFT_MERGING_STATE: Bool;
+const DROP_RIGHT_CLOCK_ON_MERGE: Bool;
+const SKIP_MERGE_RECOVERY_ALARM: Bool;
+
+type ShardIdx = 0..3;
+type Key = 0..3;
+type Val = 1..=2;
+
+type Status =
+    | Active
+    | Merging
+    | Retired
+
+struct ShardState {
+    status: Status,
+    lo: Int,
+    hi: Int,
+    right: Option<ShardIdx>,
+    retired_into: Option<ShardIdx>,
+    kv: Map<Key, Val>,
+    version_clock: Int,
+    recover_alarm: Bool,
+}
+
+struct World {
+    // 3 shards initially covering [0, 3):
+    //   shard 0: [0, 1) -> right = Some(1)
+    //   shard 1: [1, 2) -> right = Some(2)   (candidate empty right shard)
+    //   shard 2: [2, 3) -> right = None
+    shards: Map<ShardIdx, ShardState>,
+    router_has_1: Bool,
+    _oracle: Map<Key, Val>,
+    _clock_violation: Bool,
+    _ping_pong_violation: Bool,
+}
+
+impl World {
+    action init() -> World {
+        World {
+            shards: {
+                0 -> ShardState {
+                    status: Active,
+                    lo: 0,
+                    hi: 1,
+                    right: Some(1),
+                    retired_into: None,
+                    kv: {},
+                    version_clock: 0,
+                    recover_alarm: false,
+                },
+                1 -> ShardState {
+                    status: Active,
+                    lo: 1,
+                    hi: 2,
+                    right: Some(2),
+                    retired_into: None,
+                    kv: {},
+                    version_clock: 0,
+                    recover_alarm: false,
+                },
+                2 -> ShardState {
+                    status: Active,
+                    lo: 2,
+                    hi: 3,
+                    right: None,
+                    retired_into: None,
+                    kv: {},
+                    version_clock: 0,
+                    recover_alarm: false,
+                },
+            },
+            router_has_1: true,
+            _oracle: {},
+            _clock_violation: false,
+            _ping_pong_violation: false,
+        }
+    }
+
+    // Write a key on its owning active/merging shard.
+    // On a Merging shard, writes in [lo, hi) stay 100% online!
+    action put(self, s: ShardIdx, k: Key, v: Val) -> World {
+        let sh = self.shards[s];
+        require sh.status == Active || sh.status == Merging;
+        require k >= sh.lo && k < sh.hi;
+        let next_ver = sh.version_clock + 1;
+        require next_ver <= 2;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    kv: sh.kv.update(k, v),
+                    version_clock: next_ver,
+                },
+            ),
+            _oracle: self._oracle.update(k, v),
+        }
+    }
+
+    // Delete a key on its owning active/merging shard (advances version_clock for ABA safety).
+    action rm(self, s: ShardIdx, k: Key) -> World {
+        let sh = self.shards[s];
+        require sh.status == Active || sh.status == Merging;
+        require k >= sh.lo && k < sh.hi;
+        require k in sh.kv.keys();
+        let next_ver = sh.version_clock + 1;
+        require next_ver <= 2;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                s,
+                ShardState {
+                    ..sh,
+                    kv: sh.kv.remove(k),
+                    version_clock: next_ver,
+                },
+            ),
+            _oracle: self._oracle.remove(k),
+        }
+    }
+
+    // Phase 0 on L (shard 0): arm recover alarm & transition L Active -> Merging.
+    action begin_merge(self) -> World {
+        let l = self.shards[0];
+        require l.status == Active;
+        require l.right == Some(1);
+        let next_status = if SKIP_LEFT_MERGING_STATE { Active } else { Merging };
+        let next_alarm = !SKIP_MERGE_RECOVERY_ALARM;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                0,
+                ShardState {
+                    ..l,
+                    status: next_status,
+                    recover_alarm: next_alarm,
+                },
+            ),
+        }
+    }
+
+    // Phase 1 on R (shard 1): retire R if empty and L initiated merge.
+    action retire_right(self) -> World {
+        let l = self.shards[0];
+        let r = self.shards[1];
+        require l.right == Some(1);
+        require SKIP_LEFT_MERGING_STATE || l.status == Merging;
+        require r.status == Active;
+        require r.lo == l.hi;
+        require ALLOW_RETIRE_NONEMPTY || r.kv.len() == 0;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                1,
+                ShardState {
+                    ..r,
+                    status: Retired,
+                    retired_into: Some(0),
+                },
+            ),
+        }
+    }
+
+    // Phase 1b: if R is non-empty (a put raced in), L aborts merge cleanly.
+    action abort_merge(self) -> World {
+        let l = self.shards[0];
+        let r = self.shards[1];
+        require l.status == Merging;
+        require r.status == Active;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                0,
+                ShardState {
+                    ..l,
+                    status: Active,
+                    recover_alarm: false,
+                },
+            ),
+        }
+    }
+
+    // Phase 2 on L (shard 0): absorb retired R's range [R.lo, R.hi) and right link (0 rows copied!).
+    action commit_merge(self) -> World {
+        let l = self.shards[0];
+        let r = self.shards[1];
+        require SKIP_LEFT_MERGING_STATE || l.status == Merging;
+        require r.status == Retired;
+        require r.retired_into == Some(0);
+        let max_clock = if l.version_clock >= r.version_clock {
+            l.version_clock
+        } else {
+            r.version_clock
+        };
+        let next_clock = if DROP_RIGHT_CLOCK_ON_MERGE {
+            l.version_clock
+        } else {
+            max_clock + 1
+        };
+        let clock_bad = next_clock <= r.version_clock && r.version_clock > 0;
+        Self {
+            ..self,
+            shards: self.shards.update(
+                0,
+                ShardState {
+                    ..l,
+                    status: Active,
+                    hi: r.hi,
+                    right: r.right,
+                    version_clock: next_clock,
+                    recover_alarm: false,
+                },
+            ),
+            _clock_violation: self._clock_violation || clock_bad,
+        }
+    }
+
+    // Phase 3: Router removes retired shard 1 from route table.
+    action notify_router_merge(self) -> World {
+        let l = self.shards[0];
+        require l.status == Active;
+        require l.hi == 2;
+        require self.router_has_1;
+        Self {
+            ..self,
+            router_has_1: false,
+        }
+    }
+
+    // Probe: a stale client routes key k=1 to retired shard 1, gets MOVED -> shard 0,
+    // and immediately retries on shard 0. Must NEVER bounce back to shard 1!
+    action stale_client_probe_retired(self) -> World {
+        let r = self.shards[1];
+        let l = self.shards[0];
+        require r.status == Retired;
+        require r.retired_into == Some(0);
+        let ping_pong = l.status == Active && l.hi <= 1 && l.right == Some(1);
+        Self {
+            ..self,
+            _ping_pong_violation: self._ping_pong_violation || ping_pong,
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            any s: ShardIdx { any k: Key { any v: Val { self.put(s, k, v) } } },
+            any s: ShardIdx { any k: Key { self.rm(s, k) } },
+            self.begin_merge(),
+            self.retire_right(),
+            self.abort_merge(),
+            self.commit_merge(),
+            self.notify_router_merge(),
+            self.stale_client_probe_retired(),
+        }
+    }
+
+    fn no_lost_writes(self) -> Bool {
+        all k: Key {
+            !(k in self._oracle.keys())
+                || (exists s: ShardIdx {
+                    (self.shards[s].status == Active || self.shards[s].status == Merging)
+                        && k >= self.shards[s].lo
+                        && k < self.shards[s].hi
+                        && (k in self.shards[s].kv.keys())
+                        && self.shards[s].kv[k] == self._oracle[k]
+                })
+        }
+    }
+
+    fn no_split_brain(self) -> Bool {
+        all s1: ShardIdx {
+            all s2: ShardIdx {
+                (s1 == s2 || self.shards[s1].status == Retired || self.shards[s2].status == Retired)
+                    || (self.shards[s1].hi <= self.shards[s2].lo
+                        || self.shards[s2].hi <= self.shards[s1].lo)
+            }
+        }
+    }
+
+    fn retired_is_empty(self) -> Bool {
+        all s: ShardIdx {
+            self.shards[s].status != Retired || self.shards[s].kv.len() == 0
+        }
+    }
+
+    fn no_ping_pong_loop(self) -> Bool {
+        !self._ping_pong_violation
+    }
+
+    fn lamport_monotonic(self) -> Bool {
+        !self._clock_violation
+    }
+
+    fn no_wedged_merge(self) -> Bool {
+        all s: ShardIdx {
+            self.shards[s].status != Merging || self.shards[s].recover_alarm
+        }
+    }
+}
+
+model small {
+    const ALLOW_RETIRE_NONEMPTY = false;
+    const SKIP_LEFT_MERGING_STATE = false;
+    const DROP_RIGHT_CLOCK_ON_MERGE = false;
+    const SKIP_MERGE_RECOVERY_ALARM = false;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_lost_writes,
+        World::no_split_brain,
+        World::retired_is_empty,
+        World::no_ping_pong_loop,
+        World::lamport_monotonic,
+        World::no_wedged_merge,
+    ];
+    deadlock = false;
+}
+
+model bug_retire_nonempty_right {
+    ..small;
+    const ALLOW_RETIRE_NONEMPTY = true;
+    expect = invariant(World::no_lost_writes);
+}
+
+model bug_retire_before_left_merging {
+    ..small;
+    const SKIP_LEFT_MERGING_STATE = true;
+    expect = invariant(World::no_ping_pong_loop);
+}
+
+model bug_merge_drops_right_clock {
+    ..small;
+    const DROP_RIGHT_CLOCK_ON_MERGE = true;
+    expect = invariant(World::lamport_monotonic);
+}
+
+model bug_merge_without_recovery_alarm {
+    ..small;
+    const SKIP_MERGE_RECOVERY_ALARM = true;
+    expect = invariant(World::no_wedged_merge);
+}

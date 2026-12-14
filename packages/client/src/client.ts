@@ -382,13 +382,14 @@ export class KeystoneClient {
   }
 
   private async nextShardAfterMoved(
+    fromShardId: ShardId,
     target: OrderedTerm | Cursor,
     splitKey: OrderedTerm,
     rightShardId: ShardId,
     movedCount: number,
     alreadyRefreshed: boolean,
   ): Promise<{ readonly shardId: ShardId; readonly refreshed: boolean }> {
-    this.cache.learn(splitKey, rightShardId);
+    this.cache.learnRedirect(fromShardId, splitKey, rightShardId);
     if (
       !alreadyRefreshed &&
       this.router !== undefined &&
@@ -406,13 +407,14 @@ export class KeystoneClient {
   }
 
   private async nextShardAfterMovedDesc(
+    fromShardId: ShardId,
     endBound: Cursor | null,
     splitKey: OrderedTerm,
     rightShardId: ShardId,
     movedCount: number,
     alreadyRefreshed: boolean,
   ): Promise<{ readonly shardId: ShardId; readonly refreshed: boolean }> {
-    this.cache.learn(splitKey, rightShardId);
+    this.cache.learnRedirect(fromShardId, splitKey, rightShardId);
     if (
       !alreadyRefreshed &&
       this.router !== undefined &&
@@ -527,6 +529,7 @@ export class KeystoneClient {
         hops += 1;
         movedCount += 1;
         const next = await this.nextShardAfterMoved(
+          shardId,
           term,
           result.splitKey,
           result.rightShardId,
@@ -691,7 +694,7 @@ export class KeystoneClient {
             };
           } else {
             if (decoded.code === "MOVED") {
-              this.cache.learn(decoded.splitKey, decoded.rightShardId);
+              this.cache.learnRedirect(shardId, decoded.splitKey, decoded.rightShardId);
             }
             retryIndices.push(origIdx);
           }
@@ -782,6 +785,7 @@ export class KeystoneClient {
         hops += 1;
         movedCount += 1;
         const next = await this.nextShardAfterMoved(
+          shardId,
           term,
           result.splitKey,
           result.rightShardId,
@@ -794,7 +798,10 @@ export class KeystoneClient {
       }
       retries += 1;
       if (retries > this.maxRetries) {
-        throw new KeystoneOverloadedError("get", result.reason, result.retryAfterMs);
+        if (result.code === "OVERLOADED") {
+          throw new KeystoneOverloadedError("get", result.reason, result.retryAfterMs);
+        }
+        throw new KeystoneRetriesExceededError("get", this.maxRetries);
       }
       await this.onRetryDelay(retries);
       shardId = this.cache.lookup(term).shardId;
@@ -1002,6 +1009,7 @@ export class KeystoneClient {
         hops += 1;
         movedCount += 1;
         const next = await this.nextShardAfterMoved(
+          shardId,
           groupTerm,
           result.splitKey,
           result.rightShardId,
@@ -1090,6 +1098,7 @@ export class KeystoneClient {
         hops += 1;
         movedCount += 1;
         const next = await this.nextShardAfterMoved(
+          shardId,
           term,
           result.splitKey,
           result.rightShardId,
@@ -1236,6 +1245,7 @@ export class KeystoneClient {
           hops += 1;
           movedCount += 1;
           const next = await this.nextShardAfterMoved(
+            shardId,
             cursor,
             page.splitKey,
             page.rightShardId,
@@ -1248,8 +1258,11 @@ export class KeystoneClient {
         }
         retries += 1;
         if (retries > this.maxRetries) {
-          const reason: OverloadReason = page.reason;
-          throw new KeystoneOverloadedError("scan", reason, page.retryAfterMs);
+          if (page.code === "OVERLOADED") {
+            const reason: OverloadReason = page.reason;
+            throw new KeystoneOverloadedError("scan", reason, page.retryAfterMs);
+          }
+          throw new KeystoneRetriesExceededError("scan", this.maxRetries);
         }
         await this.onRetryDelay(retries);
         shardId = this.cache.lookup(cursor).shardId;
@@ -1355,6 +1368,7 @@ export class KeystoneClient {
           hops += 1;
           movedCount += 1;
           const next = await this.nextShardAfterMovedDesc(
+            shardId,
             endBound,
             page.splitKey,
             page.rightShardId,
@@ -1367,8 +1381,11 @@ export class KeystoneClient {
         }
         retries += 1;
         if (retries > this.maxRetries) {
-          const reason: OverloadReason = page.reason;
-          throw new KeystoneOverloadedError("scan", reason, page.retryAfterMs);
+          if (page.code === "OVERLOADED") {
+            const reason: OverloadReason = page.reason;
+            throw new KeystoneOverloadedError("scan", reason, page.retryAfterMs);
+          }
+          throw new KeystoneRetriesExceededError("scan", this.maxRetries);
         }
         await this.onRetryDelay(retries);
         shardId = this.cache.lookupBefore(endBound).shardId;
@@ -1483,6 +1500,7 @@ export class KeystoneClient {
           hops += 1;
           movedCount += 1;
           const next = await this.nextShardAfterMoved(
+            shardId,
             cursor,
             page.splitKey,
             page.rightShardId,
@@ -1495,8 +1513,11 @@ export class KeystoneClient {
         }
         retries += 1;
         if (retries > this.maxRetries) {
-          const reason: OverloadReason = page.reason;
-          throw new KeystoneOverloadedError("count", reason, page.retryAfterMs);
+          if (page.code === "OVERLOADED") {
+            const reason: OverloadReason = page.reason;
+            throw new KeystoneOverloadedError("count", reason, page.retryAfterMs);
+          }
+          throw new KeystoneRetriesExceededError("count", this.maxRetries);
         }
         await this.onRetryDelay(retries);
         shardId = this.cache.lookup(cursor).shardId;
@@ -1591,7 +1612,7 @@ export class KeystoneClient {
             }
           } else {
             if (decoded.code === "MOVED") {
-              this.cache.learn(decoded.splitKey, decoded.rightShardId);
+              this.cache.learnRedirect(shardId, decoded.splitKey, decoded.rightShardId);
             }
             retryIndices.push(origIdx);
           }
@@ -1712,7 +1733,7 @@ export class KeystoneClient {
             };
           } else {
             if (decoded.code === "MOVED") {
-              this.cache.learn(decoded.splitKey, decoded.rightShardId);
+              this.cache.learnRedirect(shardId, decoded.splitKey, decoded.rightShardId);
             }
             retryIndices.push(origIdx);
           }
@@ -1819,6 +1840,7 @@ export class KeystoneClient {
           hops += 1;
           movedCount += 1;
           const next = await this.nextShardAfterMoved(
+            shardId,
             cursor,
             page.splitKey,
             page.rightShardId,
