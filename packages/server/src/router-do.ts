@@ -4,6 +4,7 @@
 import {
   ColocationDepth,
   Cursor,
+  fromWireMergeNotice,
   fromWireShardStatsReport,
   fromWireSplitNotice,
   Jurisdiction,
@@ -13,6 +14,7 @@ import {
   toWireRouteEntry,
   toWireRouterTableStats,
   type KeystoneSqlStorage,
+  type WireMergeNotice,
   type WireRouteEntry,
   type WireRouterTableStats,
   type WireShardStatsReport,
@@ -169,8 +171,52 @@ export class KeystoneRouterDO extends DurableObject<KeystoneRouterEnv> {
     return this.ensureCore(table, jurisdiction).applyNotice(fromWireSplitNotice(notice));
   }
 
+  applyMergeNotice(notice: WireMergeNotice, table?: string, jurisdiction?: string | null): boolean {
+    return this.ensureCore(table, jurisdiction).applyMergeNotice(fromWireMergeNotice(notice));
+  }
+
   reportStats(report: WireShardStatsReport, table?: string, jurisdiction?: string | null): boolean {
-    return this.ensureCore(table, jurisdiction).reportStats(fromWireShardStatsReport(report));
+    const core = this.ensureCore(table, jurisdiction);
+    const parsed = fromWireShardStatsReport(report);
+    const accepted = core.reportStats(parsed);
+    // Piggyback zero-copy empty-shard reclamation on existing stats telemetry (0 idle cost):
+    // when an active non-root shard reports 0 rows, nudge its left sibling in the background.
+    if (accepted && parsed.status === "active" && parsed.rowCount === 0 && !parsed.lo.isEmpty()) {
+      const candidate = core.findMergeCandidate(Date.now(), 0);
+      if (candidate !== null && candidate.rightShardId === parsed.shardId) {
+        const resolvedJurisdiction = Jurisdiction.parseNullable(jurisdiction);
+        const shardNs = this.shardNamespace(resolvedJurisdiction);
+        const leftStub = shardNs.get(shardNs.idFromString(candidate.leftShardId)) as unknown as {
+          mergeRightNow?: (tbl?: string) => Promise<WireMergeNotice | null>;
+        };
+        if (typeof leftStub.mergeRightNow === "function") {
+          const tbl = this.cachedTableName ?? table;
+          this.ctx.waitUntil(leftStub.mergeRightNow(tbl).catch(() => null));
+        }
+      }
+    }
+    return accepted;
+  }
+
+  mergeCandidate(
+    minCooldownMs = 0,
+    table?: string,
+    jurisdiction?: string | null,
+  ): {
+    readonly leftShardId: string;
+    readonly rightShardId: string;
+    readonly mergedKey: Uint8Array;
+  } | null {
+    const candidate = this.ensureCore(table, jurisdiction).findMergeCandidate(
+      Date.now(),
+      minCooldownMs,
+    );
+    if (candidate === null) return null;
+    return {
+      leftShardId: candidate.leftShardId,
+      rightShardId: candidate.rightShardId,
+      mergedKey: candidate.mergedKey.toBytes(),
+    };
   }
 
   lookup(

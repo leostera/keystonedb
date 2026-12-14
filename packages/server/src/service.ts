@@ -508,6 +508,45 @@ export class KeystoneTable extends RpcTarget {
     };
   }
 
+  // Zero-copy empty-shard reclamation across the table's shard chain.
+  // Retires empty non-root shards back into their left predecessor without copying any rows.
+  async reclaimEmptyShards(): Promise<{ readonly reclaimedCount: number }> {
+    let reclaimedCount = 0;
+    let currentId: string | null = this.shardNs
+      .idFromName(KeystoneShardDO.rootName(this.table))
+      .toString();
+    const visited = new Set<string>();
+
+    while (currentId !== null && !visited.has(currentId)) {
+      visited.add(currentId);
+      const stub = this.shardNs.get(this.shardNs.idFromString(currentId));
+      // Repeatedly absorb consecutive empty right siblings into `currentId`.
+      for (;;) {
+        const meta = await stub.meta();
+        if (meta.status !== "active" && meta.status !== "merging") {
+          currentId = null;
+          break;
+        }
+        if (meta.rightShardId === null) {
+          currentId = null;
+          break;
+        }
+        const merged = await stub.mergeRightNow(this.table);
+        if (merged !== null) {
+          reclaimedCount += 1;
+          continue;
+        }
+        currentId = meta.rightShardId;
+        break;
+      }
+    }
+
+    if (reclaimedCount > 0) {
+      this.client.cache.evict();
+    }
+    return { reclaimedCount };
+  }
+
   async scan(
     target: TupleKey | ScanCursorToken | string,
     options: TableScanOptions = {},

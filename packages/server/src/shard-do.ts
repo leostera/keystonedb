@@ -25,6 +25,7 @@ import {
   toWireCountRangeResult,
   toWireDropShardResult,
   toWireGetResult,
+  toWireMergeNotice,
   toWireOutboxEntry,
   toWirePutResult,
   toWireRmRangeResult,
@@ -56,6 +57,7 @@ import {
   type WireCountRangeResult,
   type WireDropShardResult,
   type WireGetResult,
+  type WireMergeNotice,
   type WireOutboxEntry,
   type WireOverloadedResult,
   type WirePutResult,
@@ -96,6 +98,11 @@ import { ShardWatchHub, WATCH_SOCKET_TAG } from "./watch-hub.js";
 export interface KeystoneRouterRpcStub {
   applyNotice(
     notice: WireSplitNotice,
+    table?: string,
+    jurisdiction?: string | null,
+  ): Promise<boolean>;
+  applyMergeNotice(
+    notice: WireMergeNotice,
     table?: string,
     jurisdiction?: string | null,
   ): Promise<boolean>;
@@ -169,6 +176,16 @@ interface NotifyRouterPayload {
   readonly rightShardId: string;
   readonly leftStats?: SerializedStatsReport;
   readonly rightStats?: SerializedStatsReport;
+}
+
+interface NotifyRouterMergePayload {
+  readonly sourceShardId: string;
+  readonly table: string;
+  readonly jurisdiction?: string | null;
+  readonly retiredShardId: string;
+  readonly mergedKeyHex: string;
+  readonly newHiHex: string | null;
+  readonly leftStats?: SerializedStatsReport;
 }
 
 const DEFAULT_ROOT_NAME = "keystone:root";
@@ -318,6 +335,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   private readonly jobs: Durability<{
     split: (call: DurableCall<SplitJobPayload>) => Promise<boolean>;
     notifyRouter: (call: DurableCall<NotifyRouterPayload>) => Promise<boolean>;
+    notifyRouterMerge: (call: DurableCall<NotifyRouterMergePayload>) => Promise<boolean>;
   }>;
   private readonly alarms: DurabilityAlarms<"reapTtl" | "recoverSplit" | "wakeDrainer" | "gcBlobs">;
   private readonly shard: DurabilityShard<OrderedTerm>;
@@ -346,6 +364,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     readonly notice: WireSplitNotice | null;
     readonly copyFailed: boolean;
   }> | null = null;
+  private activeMerge: Promise<WireMergeNotice | null> | null = null;
 
   constructor(ctx: DurableObjectState, env: KeystoneShardEnv) {
     super(ctx, env);
@@ -373,6 +392,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       retries: { maxAttempts: 8 },
       methods: {
         notifyRouter: { retries: { maxAttempts: 16 } },
+        notifyRouterMerge: { retries: { maxAttempts: 16 } },
       },
       handlers: {
         split: async ({ payload }: DurableCall<SplitJobPayload>) => {
@@ -463,6 +483,30 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           }
           return applied;
         },
+        notifyRouterMerge: async ({ payload }: DurableCall<NotifyRouterMergePayload>) => {
+          if (payload.sourceShardId !== this.ctx.id.toString()) {
+            return false;
+          }
+          const jurisdiction = Jurisdiction.parseNullable(
+            payload.jurisdiction ?? this.core.jurisdiction(),
+          );
+          const router = this.routerNamespace(jurisdiction).getByName(
+            KeystoneRouterCore.nameFor(payload.table),
+          );
+          return await router.applyMergeNotice(
+            toWireMergeNotice({
+              leftShardId: ShardId.parse(payload.sourceShardId),
+              retiredShardId: ShardId.parse(payload.retiredShardId),
+              mergedKey: OrderedTerm.fromHex(payload.mergedKeyHex),
+              newHi: payload.newHiHex !== null ? OrderedTerm.fromHex(payload.newHiHex) : null,
+              ...(payload.leftStats !== undefined
+                ? { leftStats: deserializeStatsReport(payload.leftStats) }
+                : {}),
+            }),
+            payload.table,
+            jurisdiction,
+          );
+        },
       },
     });
     this.alarms = new DurabilityAlarms({
@@ -472,10 +516,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           await this.runTtlReap();
         },
         recoverSplit: async () => {
-          if (this.core.meta().status !== "splitting") return;
+          const status = this.core.meta().status;
+          if (status !== "splitting" && status !== "merging") return;
           this.recoverSplitInFlight = true;
           try {
-            await this.executeSplit(undefined, "size", undefined, true);
+            if (status === "splitting") {
+              await this.executeSplit(undefined, "size", undefined, true);
+            } else {
+              await this.executeMergeRight(undefined);
+            }
           } finally {
             this.recoverSplitInFlight = false;
           }
@@ -2141,13 +2190,24 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   }
 
   private maybeRecoverStalledSplit(table: TableName): void {
-    if (this.activeSplit !== null) return;
-    if (this.core.meta().status !== "splitting") return;
-    this.ctx.waitUntil(
-      this.executeSplit(undefined, "size", table, true).catch(() => {
-        // Best-effort eager recovery; the durable `recoverSplit` alarm will retry.
-      }),
-    );
+    const status = this.core.meta().status;
+    if (status === "splitting") {
+      if (this.activeSplit !== null) return;
+      this.ctx.waitUntil(
+        this.executeSplit(undefined, "size", table, true).catch(() => {
+          // Best-effort eager recovery; the durable `recoverSplit` alarm will retry.
+        }),
+      );
+      return;
+    }
+    if (status === "merging") {
+      if (this.activeMerge !== null) return;
+      this.ctx.waitUntil(
+        this.executeMergeRight(table).catch(() => {
+          // Best-effort eager recovery; the durable `recoverSplit` alarm will retry.
+        }),
+      );
+    }
   }
 
   private async cancelRecoverSplitAlarm(): Promise<void> {
@@ -2155,8 +2215,179 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     try {
       await this.alarms.recoverSplit.cancel();
     } catch {
-      // Best-effort; if alarm fires while status !== 'splitting', handler is a 0-write no-op.
+      // Best-effort; if alarm fires while status !== 'splitting' | 'merging', handler is a 0-write no-op.
     }
+  }
+
+  // Zero-Copy Empty-Shard Reclamation RPC (Phase 1 on right shard R):
+  // atomically retires R if and only if it holds 0 KV rows, 0 outbox rows, and 0 blob GC rows.
+  async retireIfEmpty(
+    expectedLo: Uint8Array,
+    leftShardId: string,
+  ): Promise<
+    | { readonly retired: false }
+    | {
+        readonly retired: true;
+        readonly newHi: Uint8Array | null;
+        readonly newRightShardId: string | null;
+        readonly rightVersionClock: number;
+      }
+  > {
+    const outcome = this.core.retireIfEmpty(
+      OrderedTerm.parse(expectedLo),
+      ShardId.parse(leftShardId),
+    );
+    if (!outcome.retired) {
+      return { retired: false };
+    }
+    await Promise.all([
+      this.alarms.reapTtl.cancel().catch(() => undefined),
+      this.alarms.wakeDrainer.cancel().catch(() => undefined),
+      this.alarms.gcBlobs.cancel().catch(() => undefined),
+    ]);
+    return {
+      retired: true,
+      newHi: outcome.newHi !== null ? outcome.newHi.toBytes() : null,
+      newRightShardId: outcome.newRightShardId,
+      rightVersionClock: outcome.rightVersionClock,
+    };
+  }
+
+  // Zero-Copy Empty-Shard Reclamation RPC (on left shard L):
+  // absorbs its immediate right sibling R if R is empty, copying 0 rows.
+  async mergeRightNow(table?: string): Promise<WireMergeNotice | null> {
+    return await this.executeMergeRight(table);
+  }
+
+  private async executeMergeRight(table?: string): Promise<WireMergeNotice | null> {
+    if (this.activeMerge !== null) {
+      return this.activeMerge;
+    }
+    const run = this.runMergeRightOnce(table);
+    this.activeMerge = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeMerge === run) {
+        this.activeMerge = null;
+      }
+    }
+  }
+
+  private async runMergeRightOnce(table?: string): Promise<WireMergeNotice | null> {
+    if (this.core.isUnsettledSnapshot()) {
+      return null;
+    }
+    const resolvedTable = this.resolveTableName(table);
+    const jurisdiction = this.core.jurisdiction();
+    const shardNs = this.shardNamespace(jurisdiction);
+    const meta = this.core.meta();
+
+    let rightShardId: ShardId;
+    let rightLo: OrderedTerm;
+
+    if (meta.status === "merging") {
+      if (meta.hi === null || meta.rightShardId === null) {
+        this.core.abortMerge();
+        await this.cancelRecoverSplitAlarm();
+        return null;
+      }
+      if (!this.recoverSplitInFlight) {
+        try {
+          await this.alarms.recoverSplit(Date.now() + SPLIT_RECOVERY_ALARM_MS);
+        } catch {
+          // Best-effort; recovery alarm may already be armed.
+        }
+      }
+      rightShardId = meta.rightShardId;
+      rightLo = meta.hi;
+    } else if (meta.status === "active") {
+      if (meta.hi === null || meta.rightShardId === null) {
+        return null;
+      }
+      // Arm durable recovery alarm BEFORE entering `merging` (proved in spec/keystone-merge.spock).
+      await this.alarms.recoverSplit(Date.now() + SPLIT_RECOVERY_ALARM_MS);
+      const began = this.core.beginMerge();
+      if (began === null) {
+        await this.cancelRecoverSplitAlarm();
+        return null;
+      }
+      rightShardId = began.rightShardId;
+      rightLo = began.rightLo;
+    } else {
+      return null;
+    }
+
+    let retired:
+      | { readonly retired: false }
+      | {
+          readonly retired: true;
+          readonly newHi: Uint8Array | null;
+          readonly newRightShardId: string | null;
+          readonly rightVersionClock: number;
+        };
+    try {
+      const rightStub = shardNs.get(shardNs.idFromString(rightShardId));
+      retired = await rightStub.retireIfEmpty(rightLo.toBytes(), this.ctx.id.toString());
+    } catch {
+      // Transient RPC error: keep `merging` + armed `recoverSplit` alarm so recovery finishes or aborts safely.
+      return null;
+    }
+
+    if (!retired.retired) {
+      this.core.abortMerge();
+      await this.cancelRecoverSplitAlarm();
+      return null;
+    }
+
+    const notice = this.core.commitMerge(
+      rightShardId,
+      retired.newHi !== null ? OrderedTerm.parse(retired.newHi) : null,
+      retired.newRightShardId !== null ? ShardId.parse(retired.newRightShardId) : null,
+      LamportVersion.parse(retired.rightVersionClock),
+    );
+    await this.cancelRecoverSplitAlarm();
+    if (notice === null) {
+      return null;
+    }
+
+    const nowMs = Date.now();
+    const leftStats = this.core.nextStatsReport(this.effectiveBytes(), this.load.rps(nowMs), nowMs);
+    this.dirtyOpsSinceReport = 0;
+    this.lastStatsReportAt = nowMs;
+    const wireNotice = toWireMergeNotice({ ...notice, leftStats });
+
+    try {
+      const router = this.routerNamespace(jurisdiction).getByName(
+        KeystoneRouterCore.nameFor(resolvedTable),
+      );
+      await router.applyMergeNotice(wireNotice, resolvedTable, jurisdiction);
+    } catch {
+      // Fall back to durable at-least-once router cleanup job on transient router failure.
+      try {
+        await this.jobs.notifyRouterMerge({
+          id: `notify-merge:${resolvedTable}:${notice.retiredShardId}`,
+          payload: {
+            sourceShardId: this.ctx.id.toString(),
+            table: resolvedTable,
+            jurisdiction,
+            retiredShardId: notice.retiredShardId,
+            mergedKeyHex: notice.mergedKey.toHex(),
+            newHiHex: notice.newHi !== null ? notice.newHi.toHex() : null,
+            leftStats: serializeStatsReport(leftStats),
+          },
+        });
+      } catch (err) {
+        if (
+          !(err instanceof DuplicateDurableCallError) &&
+          !(err instanceof DuplicateDurablePayloadError)
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    return wireNotice;
   }
 
   async splitNow(explicitMid?: Uint8Array, table?: string): Promise<WireSplitNotice | null> {

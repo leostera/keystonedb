@@ -31,6 +31,7 @@ import {
   type KeystoneSqlStorage,
   type KeystoneTransactionHost,
   type KvEntry,
+  type MergeNotice,
   type OutboxEntry,
   type OutboxOp,
   type ScanDirection,
@@ -239,7 +240,13 @@ function toStringOrNull(value: unknown): string | null {
 }
 
 function toShardStatus(value: unknown): ShardStatus {
-  if (value === "unused" || value === "active" || value === "splitting") {
+  if (
+    value === "unused" ||
+    value === "active" ||
+    value === "splitting" ||
+    value === "merging" ||
+    value === "retired"
+  ) {
     return value;
   }
   throw new TypeError(`Invalid shard status in SQLite: ${String(value)}`);
@@ -554,16 +561,20 @@ export class KeystoneShardCore {
     const splitMid = toNullableTerm(row["split_mid"]);
     const rawSplitRightId = toStringOrNull(row["split_right_id"]);
     const rawRightShardId = toStringOrNull(row["right_shard_id"]);
+    const rawSplitFromId = toStringOrNull(row["split_from_id"]);
     const split =
       status === "splitting" && splitMid !== null && rawSplitRightId !== null
         ? { mid: splitMid, rightShardId: ShardId.parse(rawSplitRightId) }
         : null;
+    const retiredIntoShardId =
+      status === "retired" && rawSplitFromId !== null ? ShardId.parse(rawSplitFromId) : null;
     return {
       status,
       lo: toTerm(row["lo"]),
       hi: toNullableTerm(row["hi"]),
       rightShardId: rawRightShardId !== null ? ShardId.parse(rawRightShardId) : null,
       split,
+      ...(retiredIntoShardId !== null ? { retiredIntoShardId } : {}),
     };
   }
 
@@ -792,7 +803,7 @@ export class KeystoneShardCore {
     const watchCap = options?.watchLogMaxRows ?? DEFAULT_WATCH_LOG_MAX_ROWS;
     const outcome = this.runMutatingTx((): CoreReapResult => {
       const meta = this.meta();
-      if (meta.status === "unused") {
+      if (meta.status === "unused" || meta.status === "retired") {
         return { reaped: [], nextDeadlineMs: null, hasMore: false };
       }
 
@@ -1223,6 +1234,21 @@ export class KeystoneShardCore {
     readonly splitKey: OrderedTerm;
     readonly rightShardId: ShardId;
   } | null {
+    if (meta.status === "retired") {
+      if (meta.retiredIntoShardId === null || meta.retiredIntoShardId === undefined) {
+        throw new Error(`Retired shard ${this.shardId} is missing retiredIntoShardId`);
+      }
+      return {
+        ok: false,
+        code: "MOVED",
+        splitKey: meta.lo,
+        rightShardId: meta.retiredIntoShardId,
+      };
+    }
+    if (meta.status === "merging") {
+      // Never redirect >= hi back to R while merging (prevents L <-> R ping-pong; caller gets RETRY).
+      return null;
+    }
     if (meta.hi !== null && target.gte(meta.hi)) {
       if (meta.rightShardId === null) {
         throw new Error(`Shard ${this.shardId} has hi bound without rightSibling`);
@@ -1246,6 +1272,20 @@ export class KeystoneShardCore {
     readonly splitKey: OrderedTerm;
     readonly rightShardId: ShardId;
   } | null {
+    if (meta.status === "retired") {
+      if (meta.retiredIntoShardId === null || meta.retiredIntoShardId === undefined) {
+        throw new Error(`Retired shard ${this.shardId} is missing retiredIntoShardId`);
+      }
+      return {
+        ok: false,
+        code: "MOVED",
+        splitKey: meta.lo,
+        rightShardId: meta.retiredIntoShardId,
+      };
+    }
+    if (meta.status === "merging") {
+      return null;
+    }
     if (meta.hi !== null && (endBound === null || endBound.gt(meta.hi))) {
       if (meta.rightShardId === null) {
         throw new Error(`Shard ${this.shardId} has hi bound without rightSibling`);
@@ -1258,6 +1298,16 @@ export class KeystoneShardCore {
       };
     }
     return null;
+  }
+
+  private retryIfMergingPastHi(target: OrderedTerm | Cursor, meta: ShardMeta): boolean {
+    return meta.status === "merging" && meta.hi !== null && target.gte(meta.hi);
+  }
+
+  private retryIfMergingPastHiDesc(endBound: Cursor | null, meta: ShardMeta): boolean {
+    return (
+      meta.status === "merging" && meta.hi !== null && (endBound === null || endBound.gt(meta.hi))
+    );
   }
 
   // Unconditional upsert (`expected === undefined`) or CAS (`expected === null`
@@ -1283,12 +1333,19 @@ export class KeystoneShardCore {
         return { ok: false, code: "RETRY" };
       }
       this.hydrateHotMeta();
+      if (meta.status === "retired") {
+        const movedRetired = this.movedIfPastHi(key, meta);
+        if (movedRetired !== null) return movedRetired;
+      }
       this.assertKeyFitsColocation(key);
       if (key.lt(meta.lo)) {
         throw new KeystoneKeyOutOfRangeError(this.shardId);
       }
       const moved = this.movedIfPastHi(key, meta);
       if (moved !== null) return moved;
+      if (this.retryIfMergingPastHi(key, meta)) {
+        return { ok: false, code: "RETRY" };
+      }
 
       // Freeze [mid, hi) while splitting; keys < mid stay writable.
       if (meta.status === "splitting" && meta.split !== null && key.gte(meta.split.mid)) {
@@ -1473,6 +1530,13 @@ export class KeystoneShardCore {
       let cachedOutboxCnt: number | null = null;
 
       for (const item of items) {
+        if (meta.status === "retired") {
+          const movedRetired = this.movedIfPastHi(item.key, meta);
+          if (movedRetired !== null) {
+            out.push(movedRetired);
+            continue;
+          }
+        }
         this.assertKeyFitsColocation(item.key);
         if (item.key.lt(meta.lo)) {
           throw new KeystoneKeyOutOfRangeError(this.shardId);
@@ -1480,6 +1544,10 @@ export class KeystoneShardCore {
         const moved = this.movedIfPastHi(item.key, meta);
         if (moved !== null) {
           out.push(moved);
+          continue;
+        }
+        if (this.retryIfMergingPastHi(item.key, meta)) {
+          out.push({ ok: false, code: "RETRY" });
           continue;
         }
         const keyHex = item.key.toHex();
@@ -1698,12 +1766,19 @@ export class KeystoneShardCore {
         return { ok: false, code: "RETRY" };
       }
       this.hydrateHotMeta();
+      if (meta.status === "retired") {
+        const movedRetired = this.movedIfPastHi(key, meta);
+        if (movedRetired !== null) return movedRetired;
+      }
       this.assertKeyFitsColocation(key);
       if (key.lt(meta.lo)) {
         throw new KeystoneKeyOutOfRangeError(this.shardId);
       }
       const moved = this.movedIfPastHi(key, meta);
       if (moved !== null) return moved;
+      if (this.retryIfMergingPastHi(key, meta)) {
+        return { ok: false, code: "RETRY" };
+      }
 
       // Freeze [mid, hi) while splitting; keys < mid stay writable.
       if (meta.status === "splitting" && meta.split !== null && key.gte(meta.split.mid)) {
@@ -1829,12 +1904,23 @@ export class KeystoneShardCore {
     const seen = new Map<string, ShardGetResult>();
     const out: ShardGetResult[] = [];
     for (const key of keys) {
+      if (meta.status === "retired") {
+        const movedRetired = this.movedIfPastHi(key, meta);
+        if (movedRetired !== null) {
+          out.push(movedRetired);
+          continue;
+        }
+      }
       if (key.lt(meta.lo)) {
         throw new KeystoneKeyOutOfRangeError(this.shardId);
       }
       const moved = this.movedIfPastHi(key, meta);
       if (moved !== null) {
         out.push(moved);
+        continue;
+      }
+      if (this.retryIfMergingPastHi(key, meta)) {
+        out.push({ ok: false, code: "RETRY" });
         continue;
       }
       const hex = key.toHex();
@@ -1901,12 +1987,23 @@ export class KeystoneShardCore {
       let cachedOutboxCnt: number | null = null;
 
       for (const item of items) {
+        if (meta.status === "retired") {
+          const movedRetired = this.movedIfPastHi(item.key, meta);
+          if (movedRetired !== null) {
+            out.push(movedRetired);
+            continue;
+          }
+        }
         if (item.key.lt(meta.lo)) {
           throw new KeystoneKeyOutOfRangeError(this.shardId);
         }
         const moved = this.movedIfPastHi(item.key, meta);
         if (moved !== null) {
           out.push(moved);
+          continue;
+        }
+        if (this.retryIfMergingPastHi(item.key, meta)) {
+          out.push({ ok: false, code: "RETRY" });
           continue;
         }
         const keyHex = item.key.toHex();
@@ -2072,19 +2169,17 @@ export class KeystoneShardCore {
       if (meta.status === "unused") {
         return { ok: false, code: "RETRY" };
       }
+      if (meta.status === "retired") {
+        const movedRetired = this.movedIfPastHi(startBound, meta);
+        if (movedRetired !== null) return movedRetired;
+      }
       if (startBound.lt(meta.lo)) {
         throw new KeystoneKeyOutOfRangeError(this.shardId);
       }
-      if (meta.hi !== null && startBound.gte(meta.hi)) {
-        if (meta.rightShardId === null) {
-          throw new Error(`Shard ${this.shardId} has hi set without rightShardId`);
-        }
-        return {
-          ok: false,
-          code: "MOVED",
-          splitKey: meta.hi,
-          rightShardId: meta.rightShardId,
-        };
+      const movedRange = this.movedIfPastHi(startBound, meta);
+      if (movedRange !== null) return movedRange;
+      if (this.retryIfMergingPastHi(startBound, meta)) {
+        return { ok: false, code: "RETRY" };
       }
       if (endBound !== null && startBound.gte(endBound)) {
         return {
@@ -2295,8 +2390,11 @@ export class KeystoneShardCore {
     const now = this.effectiveNowMs(nowMs);
     return this.runMutatingTx((): ShardDropResult => {
       const meta = this.meta();
-      if (meta.status === "splitting") {
+      if (meta.status === "splitting" || meta.status === "merging") {
         return { ok: false, code: "RETRY" };
+      }
+      if (meta.status === "retired") {
+        return { ok: true, deletedRows: 0, rightShardId: null };
       }
       this.hydrateHotMeta();
       const countRow = this.sql
@@ -2358,11 +2456,18 @@ export class KeystoneShardCore {
     if (meta.status === "unused") {
       throw new KeystoneUninitializedShardError(this.shardId, "get");
     }
+    if (meta.status === "retired") {
+      const movedRetired = this.movedIfPastHi(key, meta);
+      if (movedRetired !== null) return movedRetired;
+    }
     if (key.lt(meta.lo)) {
       throw new KeystoneKeyOutOfRangeError(this.shardId);
     }
     const moved = this.movedIfPastHi(key, meta);
     if (moved !== null) return moved;
+    if (this.retryIfMergingPastHi(key, meta)) {
+      return { ok: false, code: "RETRY" };
+    }
 
     const now = this.effectiveNowMs(nowMs);
     const rows = this.sql
@@ -2448,11 +2553,18 @@ export class KeystoneShardCore {
         }
       }
 
+      if (meta.status === "retired") {
+        const movedRetired = this.movedIfPastHi(group, meta);
+        if (movedRetired !== null) return movedRetired;
+      }
       if (group.lt(meta.lo)) {
         throw new KeystoneKeyOutOfRangeError(this.shardId);
       }
       const moved = this.movedIfPastHi(group, meta);
       if (moved !== null) return moved;
+      if (this.retryIfMergingPastHi(group, meta)) {
+        return { ok: false, code: "RETRY" };
+      }
 
       // Because split.mid is group-aligned, the entire group is either unfrozen (< mid)
       // or frozen (>= mid) together.
@@ -2822,6 +2934,10 @@ export class KeystoneShardCore {
     if (direction === "desc") {
       return this.scanPageDesc(meta, cursor, endBound, limit, traceScanId, now);
     }
+    if (meta.status === "retired") {
+      const movedRetired = this.movedIfPastHi(cursor, meta);
+      if (movedRetired !== null) return movedRetired;
+    }
     if (cursor.lt(meta.lo)) {
       throw new KeystoneKeyOutOfRangeError(this.shardId);
     }
@@ -2835,6 +2951,9 @@ export class KeystoneShardCore {
         });
       }
       return moved;
+    }
+    if (this.retryIfMergingPastHi(cursor, meta)) {
+      return { ok: false, code: "RETRY" };
     }
 
     const rows =
@@ -2940,6 +3059,9 @@ export class KeystoneShardCore {
         });
       }
       return moved;
+    }
+    if (this.retryIfMergingPastHiDesc(endBound, meta)) {
+      return { ok: false, code: "RETRY" };
     }
 
     if (endBound !== null && endBound.lte(meta.lo)) {
@@ -3064,6 +3186,10 @@ export class KeystoneShardCore {
     if (meta.status === "unused") {
       throw new KeystoneUninitializedShardError(this.shardId, "count");
     }
+    if (meta.status === "retired") {
+      const movedRetired = this.movedIfPastHi(cursor, meta);
+      if (movedRetired !== null) return movedRetired;
+    }
     if (cursor.lt(meta.lo)) {
       throw new KeystoneKeyOutOfRangeError(this.shardId);
     }
@@ -3078,6 +3204,9 @@ export class KeystoneShardCore {
     }
     const now = this.effectiveNowMs(nowMs);
 
+    if (this.retryIfMergingPastHi(cursor, meta)) {
+      return { ok: false, code: "RETRY" };
+    }
     if (meta.hi !== null && cursor.gte(meta.hi)) {
       if (meta.rightShardId === null) {
         throw new Error(`Invariant violation: shard ${this.shardId} has hi without rightShardId`);
@@ -3790,5 +3919,146 @@ export class KeystoneShardCore {
   pendingBlobGcCount(): number {
     const row = this.sql.exec("SELECT COUNT(*) AS cnt FROM keystone_blob_gc").one();
     return toNumber(row["cnt"]);
+  }
+
+  // Zero-Copy Empty-Shard Reclamation (proved in spec/keystone-merge.spock):
+  // Phase 0 on L: enter `merging` BEFORE retiring R so stale clients bouncing off retired R
+  // get RETRY instead of an L <-> R MOVED ping-pong loop. Writes in [lo, hi) stay 100% online.
+  beginMerge(): { readonly rightShardId: ShardId; readonly rightLo: OrderedTerm } | null {
+    return this.runMutatingTx(() => {
+      const meta = this.meta();
+      if (meta.status !== "active" || meta.hi === null || meta.rightShardId === null) {
+        return null;
+      }
+      this.hydrateHotMeta();
+      this.flushHotMetaInTx();
+      this.sql.exec("UPDATE keystone_meta SET status = 'merging' WHERE id = 1");
+      this.invalidateHotMeta();
+      return { rightShardId: meta.rightShardId, rightLo: meta.hi };
+    });
+  }
+
+  // Phase 1 on R: atomically retire this non-root shard if and only if it holds 0 KV rows,
+  // 0 outbox rows, and 0 pending blob GC intents. Idempotent when retried by the same leftShardId.
+  retireIfEmpty(
+    expectedLo: OrderedTerm,
+    leftShardId: ShardId,
+  ):
+    | { readonly retired: false }
+    | {
+        readonly retired: true;
+        readonly newHi: OrderedTerm | null;
+        readonly newRightShardId: ShardId | null;
+        readonly rightVersionClock: LamportVersion;
+      } {
+    return this.runMutatingTx(() => {
+      const meta = this.meta();
+      if (expectedLo.isEmpty() || !meta.lo.equals(expectedLo)) {
+        return { retired: false };
+      }
+      if (meta.status === "retired") {
+        if (meta.retiredIntoShardId === leftShardId) {
+          return {
+            retired: true,
+            newHi: meta.hi,
+            newRightShardId: meta.rightShardId,
+            rightVersionClock: this.versionClock(),
+          };
+        }
+        return { retired: false };
+      }
+      if (meta.status !== "active") {
+        return { retired: false };
+      }
+      if (this.rowCount() > 0 || this.outboxCount() > 0 || this.pendingBlobGcCount() > 0) {
+        return { retired: false };
+      }
+      this.hydrateHotMeta();
+      const clock = this.cachedVersionClock;
+      this.flushHotMetaInTx();
+      this.sql.exec("DELETE FROM keystone_watch_log");
+      this.sql.exec(
+        `UPDATE keystone_meta
+         SET status = 'retired',
+             split_from_id = ?,
+             split_epoch = split_epoch + 1,
+             watch_compacted_through = ?
+         WHERE id = 1`,
+        leftShardId,
+        clock,
+      );
+      this.invalidateHotMeta();
+      return {
+        retired: true,
+        newHi: meta.hi,
+        newRightShardId: meta.rightShardId,
+        rightVersionClock: clock,
+      };
+    });
+  }
+
+  // Phase 2 on L: absorb retired R's range [R.lo, R.hi) and right link with 0 rows copied,
+  // advancing version_clock strictly past max(L.clock, R.clock) for ABA safety.
+  commitMerge(
+    expectedRightShardId: ShardId,
+    newHi: OrderedTerm | null,
+    newRightShardId: ShardId | null,
+    rightVersionClock: LamportVersion,
+  ): MergeNotice | null {
+    return this.runMutatingTx(() => {
+      const meta = this.meta();
+      if (
+        meta.status !== "merging" ||
+        meta.hi === null ||
+        meta.rightShardId !== expectedRightShardId
+      ) {
+        return null;
+      }
+      const mergedKey = meta.hi;
+      this.hydrateHotMeta();
+      const nextClock = LamportVersion.next(
+        LamportVersion.parse(Math.max(this.cachedVersionClock, rightVersionClock)),
+      );
+      this.cachedVersionClock = nextClock;
+      this.flushHotMetaInTx();
+      this.sql.exec(
+        `UPDATE keystone_meta
+         SET status = 'active',
+             hi = ?,
+             right_shard_id = ?,
+             version_clock = ?,
+             split_epoch = split_epoch + 1,
+             stats_seq = 0
+         WHERE id = 1`,
+        newHi !== null ? newHi.toBytes() : null,
+        newRightShardId,
+        nextClock,
+      );
+      this.invalidateHotMeta();
+      return {
+        leftShardId: this.shardId,
+        retiredShardId: expectedRightShardId,
+        mergedKey,
+        newHi,
+      };
+    });
+  }
+
+  // Phase 1b on L: abort merge if R was no longer empty (a write raced in before retireIfEmpty).
+  abortMerge(): boolean {
+    return this.runMutatingTx(() => {
+      const meta = this.meta();
+      if (meta.status !== "merging") return false;
+      this.hydrateHotMeta();
+      this.flushHotMetaInTx();
+      this.sql.exec(
+        `UPDATE keystone_meta
+         SET status = 'active',
+             split_epoch = split_epoch + 1
+         WHERE id = 1`,
+      );
+      this.invalidateHotMeta();
+      return true;
+    });
   }
 }

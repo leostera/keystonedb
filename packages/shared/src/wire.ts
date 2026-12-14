@@ -19,6 +19,7 @@ import type {
   CoreTxCheck,
   CoreTxOp,
   KvEntry,
+  MergeNotice,
   OutboxEntry,
   OutboxOp,
   OverloadReason,
@@ -154,6 +155,7 @@ export interface WireShardMeta {
   readonly hi: Uint8Array | null;
   readonly rightShardId: string | null;
   readonly split: WireSplitIntent | null;
+  readonly retiredIntoShardId?: string | null;
 }
 
 export interface WireOutboxEntry {
@@ -232,6 +234,7 @@ export type WireGetResult =
       readonly splitKey: Uint8Array;
       readonly rightShardId: string;
     }
+  | { readonly ok: false; readonly code: "RETRY" }
   | WireOverloadedResult;
 
 export type WireScanPageResult =
@@ -249,6 +252,7 @@ export type WireScanPageResult =
       readonly splitKey: Uint8Array;
       readonly rightShardId: string;
     }
+  | { readonly ok: false; readonly code: "RETRY" }
   | WireOverloadedResult;
 
 export type WireCountRangeResult =
@@ -265,6 +269,7 @@ export type WireCountRangeResult =
       readonly splitKey: Uint8Array;
       readonly rightShardId: string;
     }
+  | { readonly ok: false; readonly code: "RETRY" }
   | WireOverloadedResult;
 
 export interface WireShardStatsReport {
@@ -925,6 +930,38 @@ export function fromWireDropShardResult(result: WireDropShardResult): ShardDropR
     ok: true,
     deletedRows: result.deletedRows,
     rightShardId: result.rightShardId !== null ? ShardId.parse(result.rightShardId) : null,
+  };
+}
+
+export interface WireMergeNotice {
+  readonly leftShardId: string;
+  readonly retiredShardId: string;
+  readonly mergedKey: Uint8Array;
+  readonly newHi: Uint8Array | null;
+  readonly leftStats?: WireShardStatsReport;
+}
+
+export function toWireMergeNotice(notice: MergeNotice): WireMergeNotice {
+  return {
+    leftShardId: notice.leftShardId,
+    retiredShardId: notice.retiredShardId,
+    mergedKey: notice.mergedKey.toBytes(),
+    newHi: notice.newHi !== null ? notice.newHi.toBytes() : null,
+    ...(notice.leftStats !== undefined
+      ? { leftStats: toWireShardStatsReport(notice.leftStats) }
+      : {}),
+  };
+}
+
+export function fromWireMergeNotice(notice: WireMergeNotice): MergeNotice {
+  return {
+    leftShardId: ShardId.parse(notice.leftShardId),
+    retiredShardId: ShardId.parse(notice.retiredShardId),
+    mergedKey: OrderedTerm.parse(notice.mergedKey),
+    newHi: notice.newHi !== null ? OrderedTerm.parse(notice.newHi) : null,
+    ...(notice.leftStats !== undefined
+      ? { leftStats: fromWireShardStatsReport(notice.leftStats) }
+      : {}),
   };
 }
 

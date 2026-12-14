@@ -90,6 +90,43 @@ export class IsolateRouteCache {
     return true;
   }
 
+  // Record a MOVED redirect returned by `fromShardId`.
+  // Normal splits learn a new splitKey; retired shards redirect their own `splitKey` to
+  // `toShardId`, which removes/updates the retired entry so subsequent calls go straight to `L`.
+  learnRedirect(fromShardId: ShardId, splitKey: OrderedTerm, toShardId: ShardId): boolean {
+    let lo = 0;
+    let hi = this.entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const entry = this.entries[mid];
+      if (entry === undefined) break;
+      const cmp = entry.splitKey.compare(splitKey);
+      if (cmp === 0) {
+        if (entry.shardId === fromShardId && toShardId !== fromShardId) {
+          const prev = mid > 0 ? this.entries[mid - 1] : undefined;
+          if (prev !== undefined && prev.shardId === toShardId) {
+            this.entries.splice(mid, 1);
+          } else {
+            this.entries[mid] = { splitKey, shardId: toShardId };
+          }
+          return true;
+        }
+        return false;
+      }
+      if (cmp < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    this.entries.splice(lo, 0, { splitKey, shardId: toShardId });
+    KEYSTONE_TRACE.emit("keystone-router", "isolate_learn", {
+      splitKey: splitKey.toBytes(),
+      rightShardId: toShardId,
+    });
+    return true;
+  }
+
   mergeSnapshot(routes: readonly RouteEntry[]): void {
     for (const entry of routes) {
       if (entry.splitKey.isEmpty()) continue;

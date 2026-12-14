@@ -29,7 +29,7 @@ export interface KeystoneTransactionHost {
   transactionSync<T>(fn: () => T): T;
 }
 
-export type ShardStatus = "unused" | "active" | "splitting";
+export type ShardStatus = "unused" | "active" | "splitting" | "merging" | "retired";
 
 export type OutboxOp = "put" | "rm" | "expire";
 
@@ -135,6 +135,7 @@ export interface ShardMeta {
   readonly hi: OrderedTerm | null; // exclusive upper bound (null = +infinity)
   readonly rightShardId: ShardId | null;
   readonly split: SplitIntent | null;
+  readonly retiredIntoShardId?: ShardId | null;
 }
 
 export interface KvEntry {
@@ -215,6 +216,7 @@ export type ShardGetResult =
       readonly splitKey: OrderedTerm;
       readonly rightShardId: ShardId;
     }
+  | { readonly ok: false; readonly code: "RETRY" }
   | {
       readonly ok: false;
       readonly code: "OVERLOADED";
@@ -237,6 +239,7 @@ export type ShardScanPageResult =
       readonly splitKey: OrderedTerm;
       readonly rightShardId: ShardId;
     }
+  | { readonly ok: false; readonly code: "RETRY" }
   | {
       readonly ok: false;
       readonly code: "OVERLOADED";
@@ -355,6 +358,7 @@ export type ShardCountRangeResult =
       readonly splitKey: OrderedTerm;
       readonly rightShardId: ShardId;
     }
+  | { readonly ok: false; readonly code: "RETRY" }
   | {
       readonly ok: false;
       readonly code: "OVERLOADED";
@@ -409,6 +413,20 @@ export interface SplitNotice {
   readonly splitVersion?: LamportVersion;
   readonly leftStats?: ShardStatsReport;
   readonly rightStats?: ShardStatsReport;
+}
+
+export interface MergeNotice {
+  readonly leftShardId: ShardId;
+  readonly retiredShardId: ShardId;
+  readonly mergedKey: OrderedTerm;
+  readonly newHi: OrderedTerm | null;
+  readonly leftStats?: ShardStatsReport;
+}
+
+export interface MergeCandidate {
+  readonly leftShardId: ShardId;
+  readonly rightShardId: ShardId;
+  readonly mergedKey: OrderedTerm;
 }
 
 export interface KeystoneShardConfig {

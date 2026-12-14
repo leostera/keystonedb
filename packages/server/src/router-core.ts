@@ -11,6 +11,8 @@ import {
   TableName,
   type KeystoneSqlStorage,
   type KeystoneTransactionHost,
+  type MergeCandidate,
+  type MergeNotice,
   type RouteEntry,
   type RouterShardSummary,
   type RouterTableStats,
@@ -249,6 +251,59 @@ export class KeystoneRouterCore {
     this.shardStats.clear();
     this.knownRouteShardIds.clear();
     this.knownRouteShardIds.add(this.rootShardId);
+  }
+
+  // Apply a zero-copy merge notice: remove the retired right shard from keystone_routes
+  // and RAM telemetry, and update left shard stats when attached.
+  applyMergeNotice(notice: MergeNotice): boolean {
+    if (notice.mergedKey.isEmpty() || notice.retiredShardId === this.rootShardId) {
+      return false;
+    }
+    const removed = this.tx.transactionSync(() => {
+      const existing = this.sql
+        .exec(
+          "SELECT shard_id FROM keystone_routes WHERE split_key = ?",
+          notice.mergedKey.toBytes(),
+        )
+        .toArray();
+      if (existing.length === 0 || String(existing[0]!["shard_id"]) !== notice.retiredShardId) {
+        return false;
+      }
+      this.sql.exec(
+        "DELETE FROM keystone_routes WHERE split_key = ? AND shard_id = ?",
+        notice.mergedKey.toBytes(),
+        notice.retiredShardId,
+      );
+      return true;
+    });
+    this.shardStats.delete(notice.retiredShardId);
+    this.knownRouteShardIds.delete(notice.retiredShardId);
+    if (notice.leftStats !== undefined) {
+      this.reportStats(notice.leftStats);
+    }
+    return removed;
+  }
+
+  // Zero-SQLite-write scan over RAM shard telemetry to find an empty non-root shard R
+  // eligible for zero-copy reclamation back into its active left predecessor L.
+  findMergeCandidate(nowMs: number, minCooldownMs = 60_000): MergeCandidate | null {
+    const routes = this.snapshot();
+    for (let i = 1; i < routes.length; i += 1) {
+      const right = routes[i]!;
+      const left = routes[i - 1]!;
+      const rightStats = this.shardStats.get(right.shardId);
+      if (rightStats === undefined) continue;
+      if (rightStats.status !== "active" || rightStats.rowCount > 0) continue;
+      if (nowMs - rightStats.updatedAtMs < minCooldownMs) continue;
+      const leftStats = this.shardStats.get(left.shardId);
+      if (leftStats !== undefined && leftStats.status !== "active") continue;
+      return {
+        leftShardId: left.shardId,
+        rightShardId: right.shardId,
+        mergedKey: right.splitKey,
+      };
+    }
+    return null;
   }
 
   // 1-RPC table stats snapshot combining authoritative route ranges with RAM telemetry.
