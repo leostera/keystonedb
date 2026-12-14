@@ -6,6 +6,51 @@ Before `1.0.0`, minor releases (`0.x.0`) may include breaking API cleanups; patc
 
 ---
 
+## [0.5.0] - 2026-12-14
+
+### Highlights
+
+- **DX Fixes, Typed Tables & Official Test Double (Fixes #2)**:
+  - **`JSON.stringify`-compatible `encodeJsonValue()`**: Object properties with `undefined` values are now silently omitted instead of throwing at runtime (top-level and array `undefined` remain rejected), and non-JSON serialization errors now report the exact nested JSON path (`$.a.b[2]`) plus table/key context.
+  - **Official in-memory test double (`keystonedb/testing`)**: Added `createMemoryKeystone()` / `MemoryKeystoneTable` matching production tuple ordering, `undefined`-property omission, `colocationDepth`, `expectedVersion` CAS, atomic `tx()`, batch/bulk ops, and live `subscribe()` with zero Durable Object setup.
+  - **Typed tables (`typedTable()`)**: Added `KeystoneTypedTable` supporting compile-time TypeScript types, custom codecs, and Standard Schema v1 validation (Zod, Valibot, ArkType, etc.).
+  - **Direct in-process helper (`openKeystone()`)**: Added `openKeystone(env)` returning a `KeystoneHandle` so Workers can open tables directly against `KEYSTONE_SHARD`/`KEYSTONE_ROUTER` bindings without routing through a Service Binding.
+- **Batch & Bulk Operations (`batchGet`, `batchRm`, `rmRange`, `dropTable`)**:
+  - Added `batchGet(keys)`, `batchRm(items)`, `rmRange(prefix, options?)`, and `dropTable()` across `KeystoneShardCore`, `KeystoneShardDO`, `KeystoneRouterDO`, `KeystoneTable`, `KeystoneClient`, and `KeystoneReadCache`.
+  - Each shard executes `batchRm` and `rmRange` in a single SQLite transaction (1 SRS quorum) with ABA-safe `version_clock` persistence, outbox backpressure enforcement, and watch notifications; `KeystoneReadCache` accelerates `batchGet` and invalidates on `batchPut`, `batchRm`, `rmRange`, and `dropTable`.
+- **Transparent R2 Large-Value Blob Offloading (`KEYSTONE_BLOBS`)**:
+  - Bind an optional R2 bucket (`KEYSTONE_BLOBS`, or `blobs: { bucketName, thresholdBytes?, retireGraceMs? }` in `keystone()` from `keystonedb/cloudflare`) to automatically offload values `>= 64 KiB` (configurable) to R2 while storing compact `0x00`-tagged `BlobRef` pointers (`~130 B`) in SQLite.
+  - Fully transparent across `put`, `batchPut`, `tx`, `get`, `batchGet`, `scan`, `rm`, `batchRm`, `rmRange`, `dropTable`, `reapExpired`, `readOutbox`, watch replay, and SHA-256 content CAS (`expected`).
+  - Zero-copy shard splits (no R2 traffic during splits) and crash-safe alarm-driven GC (`keystone_blob_gc` migration `0013` + `gcBlobs` alarm) respecting reader grace windows and outbox pins.
+- **Zero-Copy Empty-Shard Reclamation (`reclaimEmptyShards()`)**:
+  - Added a 3-phase B-link empty-shard merge protocol (`active` -> `merging` on `L`, `active` -> `retired` tombstone on empty non-root `R`, zero-copy range absorption on `L`, router route cleanup) that copies 0 rows, preserves strict Lamport clock monotonicity, and prevents `L <-> R` ping-pong loops.
+  - Triggered lazily via `KeystoneRouterDO.reportStats()` telemetry (0 idle cost) or explicitly via `table.reclaimEmptyShards()`.
+  - `IsolateRouteCache.learnRedirect()` immediately evicts/replaces retired shard entries on `MOVED` redirects.
+- **Rounds 8 & 9 Deterministic Chaos Hardening**:
+  - Hardened pre-commit TTL alarm arming, split-abort TTL re-arming, router route self-healing on `reportStats()`, pre-split `recoverSplit` alarm + eager recovery against wedged `splitting` shards, same-`tx()` `put(k)+rm(k)` Lamport clock persistence, watch `resync_required` right-sibling discovery, durable outbox drainer wake on split + throttle trailing edge, and crash-safe online index backfill (`META_KEY.pending`).
+- **Formal Verification**:
+  - Added `spec/keystone-blobs.spock` (5 models: `no_dangling_kv_pointer`, `no_dangling_reader`, `no_dangling_outbox`, `no_leaked_orphan_when_quiescent` + 4 `bug_*` counterexamples).
+  - Added `spec/keystone-merge.spock` (5 models: `no_lost_writes`, `no_split_brain`, `retired_is_empty`, `no_ping_pong_loop`, `lamport_monotonic`, `no_wedged_merge` + 4 `bug_*` counterexamples).
+  - Extended `spec/keystone-ttl.spock` (`no_wedged_split`), `spec/keystone-watch.spock` (`bug_resync_forgets_right_sibling`), and `spec/keystone-index-recovery.spock` (crash-safe backfill).
+
+### Upgrade Instructions (`0.4.0` → `0.5.0`)
+
+1. **Bump packages in your KeystoneDB Worker and caller Workers**:
+   ```sh
+   bun add keystonedb@^0.5.0
+   # or if using granular packages:
+   bun add @keystonedb/shared@^0.5.0 @keystonedb/client@^0.5.0 @keystonedb/server@^0.5.0
+   ```
+2. **Deploy your KeystoneDB Worker first, then your caller Workers**:
+   ```sh
+   bun run deploy
+   ```
+   - **SQLite migrations are automatic and backwards-compatible**: Durable Object migration `keystone_shard_0013_blob_gc` applies idempotently on first shard wake via `DurabilityMigrations` (zero downtime, zero manual SQL).
+   - **R2 blob offloading is strictly opt-in**: Existing tables work unchanged without binding `KEYSTONE_BLOBS`. To enable automatic offloading for large values, add `blobs: { bucketName: "my-keystone-blobs" }` to `keystone(...)` in `cloudflare.config.ts` (or bind `KEYSTONE_BLOBS` directly).
+   - **Testing ergonomics**: Replace custom mocks with `import { createMemoryKeystone } from "keystonedb/testing"`.
+
+---
+
 ## [0.4.0] - 2026-12-12
 
 ### Highlights
