@@ -38,6 +38,9 @@ export default defineConfig(({ mode }) => ({
           env: {
             ...keystoneWorker.env,
             KEYSTONE_SPLIT_THRESHOLD: bindings.text("4"),
+            KEYSTONE_BLOBS: bindings.r2({ name: "keystonedb-test-blobs" }),
+            KEYSTONE_BLOB_THRESHOLD_BYTES: bindings.text("8192"),
+            KEYSTONE_BLOB_RETIRE_GRACE_MS: bindings.text("50"),
             KEYSTONE: bindings.worker({ worker: keystoneWorker }),
           },
         }

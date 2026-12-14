@@ -1,0 +1,295 @@
+// KEYSTONE R2 Large-Value Blob Offloading & Crash-Safe Deferred GC Protocol.
+//
+// Models unique-per-write R2 blobs referenced by compact BlobRef pointers inside
+// `keystone_kv`, with per-shard durable `keystone_blob_gc` intent/retire records,
+// shard splits (0-copy pointer transfer), concurrent readers, and outbox pinning.
+//
+// Proves:
+//   1. `no_dangling_kv_pointer`: Every live `kv` BlobRef exists in R2.
+//   2. `no_dangling_reader`: Concurrent in-flight readers within grace always find their blob in R2.
+//   3. `no_dangling_outbox`: Un-drained outbox references always exist in R2.
+//   4. `no_leaked_orphan_when_quiescent`: Crashed uploads & deleted rows never leak permanent R2 orphans.
+
+const MAX_BLOBS: Int;
+const RECORD_PENDING_INTENT: Bool;      // Fix: record `pending` in blob_gc BEFORE R2.put
+const SPLIT_PRESERVES_OWNERSHIP: Bool;  // Fix: commitSplit removes [mid,hi) from L WITHOUT retiring blobs owned by R
+const GC_RESPECTS_OUTBOX_PIN: Bool;     // Fix: defer retired GC while outbox has un-drained events
+const GC_RESPECTS_READER_GRACE: Bool;   // Fix: defer retired GC until reader grace window passes
+
+type BlobId = 1..=MAX_BLOBS;
+type ShardIdx = 0..2;
+
+type GcState =
+    | GcNone
+    | GcPending
+    | GcRetiredGrace
+    | GcRetiredDue
+
+struct World {
+    // R2 bucket object presence
+    r2_present: Map<BlobId, Bool>,
+    next_blob: Int,
+
+    // Single logical key on Shard 0 (L) or Shard 1 (R) holding an optional BlobRef
+    owner: ShardIdx,
+    kv_blob: Map<ShardIdx, Option<BlobId>>,
+
+    // In-flight upload on owner shard (uploaded to R2, not yet committed to kv)
+    uploading: Option<BlobId>,
+
+    // Per-blob durable GC state in keystone_blob_gc
+    gc: Map<BlobId, GcState>,
+
+    // Concurrent reader currently reading a BlobRef during grace window
+    reader_blob: Option<BlobId>,
+
+    // Un-drained outbox event referencing a BlobRef
+    outbox_blob: Option<BlobId>,
+}
+
+fn bounds_ok() -> Bool {
+    MAX_BLOBS >= 2
+}
+
+impl World {
+    action init() -> World {
+        World {
+            r2_present: { b -> false for b: BlobId },
+            next_blob: 1,
+            owner: 0,
+            kv_blob: { s -> None for s: ShardIdx },
+            uploading: None,
+            gc: { b -> GcNone for b: BlobId },
+            reader_blob: None,
+            outbox_blob: None,
+        }
+    }
+
+    // Step 1+2: Record `pending` intent in keystone_blob_gc (when RECORD_PENDING_INTENT),
+    // then upload unique blob ID `b` to R2.
+    action begin_upload(self) -> World {
+        require self.uploading == None;
+        require self.next_blob <= MAX_BLOBS;
+        let b: BlobId = self.next_blob;
+        let next_gc = if RECORD_PENDING_INTENT {
+            self.gc.update(b, GcPending)
+        } else {
+            self.gc
+        };
+        Self {
+            ..self,
+            r2_present: self.r2_present.update(b, true),
+            next_blob: self.next_blob + 1,
+            uploading: Some(b),
+            gc: next_gc,
+        }
+    }
+
+    // Crash / abort between R2.put and SQLite commit: upload disappears from RAM.
+    action crash_upload(self) -> World {
+        require self.uploading != None;
+        Self { ..self, uploading: None }
+    }
+
+    // Step 3: Commit SQLite tx: clear `pending` for new blob, install in kv,
+    // retire previous kv blob (if any) into GcRetiredGrace (or immediate GcRetiredDue if buggy!).
+    action commit_put(self, emit_outbox: Bool) -> World {
+        require let Some(b) = self.uploading;
+        let s = self.owner;
+        let prev = self.kv_blob[s];
+        let gc1 = self.gc.update(b, GcNone);
+        let retire_state = if GC_RESPECTS_READER_GRACE { GcRetiredGrace } else { GcRetiredDue };
+        let gc2 = match prev {
+            None => gc1,
+            Some(old_b) => gc1.update(old_b, retire_state),
+        };
+        let next_outbox = if emit_outbox && self.outbox_blob == None {
+            Some(b)
+        } else {
+            self.outbox_blob
+        };
+        Self {
+            ..self,
+            kv_blob: self.kv_blob.update(s, Some(b)),
+            uploading: None,
+            gc: gc2,
+            outbox_blob: next_outbox,
+        }
+    }
+
+    // Delete live key from kv and retire its blob.
+    action rm_key(self) -> World {
+        let s = self.owner;
+        require let Some(old_b) = self.kv_blob[s];
+        let retire_state = if GC_RESPECTS_READER_GRACE { GcRetiredGrace } else { GcRetiredDue };
+        Self {
+            ..self,
+            kv_blob: self.kv_blob.update(s, None),
+            gc: self.gc.update(old_b, retire_state),
+        }
+    }
+
+    // Zero-copy shard split: transfer kv pointer from L (0) to R (1).
+    action split_to_right(self) -> World {
+        require self.owner == 0;
+        require self.uploading == None;
+        let cur = self.kv_blob[0];
+        let next_gc = match cur {
+            None => self.gc,
+            Some(b) => if SPLIT_PRESERVES_OWNERSHIP {
+                self.gc
+            } else {
+                // Buggy split: L treats removing [mid,hi) as a delete and retires R's blob!
+                self.gc.update(b, GcRetiredDue)
+            },
+        };
+        Self {
+            ..self,
+            owner: 1,
+            kv_blob: self.kv_blob.update(0, None).update(1, cur),
+            gc: next_gc,
+        }
+    }
+
+    // Concurrent reader starts hydrating the current live kv BlobRef from R2.
+    action start_read(self) -> World {
+        require self.reader_blob == None;
+        let s = self.owner;
+        require let Some(b) = self.kv_blob[s];
+        Self { ..self, reader_blob: Some(b) }
+    }
+
+    // Concurrent reader finishes R2.get.
+    action finish_read(self) -> World {
+        require self.reader_blob != None;
+        Self { ..self, reader_blob: None }
+    }
+
+    // Outbox drainer drains and ACKs the pending outbox entry.
+    action drain_outbox(self) -> World {
+        require self.outbox_blob != None;
+        Self { ..self, outbox_blob: None }
+    }
+
+    // Grace window elapses once any concurrent reader that started before retirement finishes.
+    action expire_grace(self, b: BlobId) -> World {
+        require self.gc[b] == GcRetiredGrace;
+        require self.reader_blob != Some(b);
+        Self { ..self, gc: self.gc.update(b, GcRetiredDue) }
+    }
+
+    // Durable gcBlobs alarm sweeps a crashed `pending` upload (only when no upload in flight).
+    action gc_pending(self, b: BlobId) -> World {
+        require self.gc[b] == GcPending;
+        require self.uploading != Some(b);
+        Self {
+            ..self,
+            r2_present: self.r2_present.update(b, false),
+            gc: self.gc.update(b, GcNone),
+        }
+    }
+
+    // Durable gcBlobs alarm sweeps a due `retired` blob from R2.
+    action gc_retired(self, b: BlobId) -> World {
+        require self.gc[b] == GcRetiredDue;
+        require !GC_RESPECTS_OUTBOX_PIN || self.outbox_blob == None;
+        Self {
+            ..self,
+            r2_present: self.r2_present.update(b, false),
+            gc: self.gc.update(b, GcNone),
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            self.begin_upload(),
+            self.crash_upload(),
+            any emit: Bool { self.commit_put(emit) },
+            self.rm_key(),
+            self.split_to_right(),
+            self.start_read(),
+            self.finish_read(),
+            self.drain_outbox(),
+            any b: BlobId { self.expire_grace(b) },
+            any b: BlobId { self.gc_pending(b) },
+            any b: BlobId { self.gc_retired(b) },
+        }
+    }
+
+    // Invariant 1: Every live kv BlobRef MUST exist in R2 (zero dangling pointers).
+    fn no_dangling_kv_pointer(self) -> Bool {
+        all s: ShardIdx {
+            match self.kv_blob[s] {
+                None => true,
+                Some(b) => self.r2_present[b],
+            }
+        }
+    }
+
+    // Invariant 2: Every concurrent in-flight reader MUST see its blob present in R2.
+    fn no_dangling_reader(self) -> Bool {
+        match self.reader_blob {
+            None => true,
+            Some(b) => self.r2_present[b],
+        }
+    }
+
+    // Invariant 3: Every un-drained outbox entry MUST see its blob present in R2.
+    fn no_dangling_outbox(self) -> Bool {
+        match self.outbox_blob {
+            None => true,
+            Some(b) => self.r2_present[b],
+        }
+    }
+
+    // Invariant 4: No permanent leaked R2 blobs once kv, uploads, outbox, and gc queue are quiescent.
+    fn no_leaked_orphan_when_quiescent(self) -> Bool {
+        let quiescent = self.uploading == None &&
+            self.kv_blob[0] == None &&
+            self.kv_blob[1] == None &&
+            self.outbox_blob == None &&
+            (all b: BlobId { self.gc[b] == GcNone });
+        !quiescent || (all b: BlobId { !self.r2_present[b] })
+    }
+}
+
+model small {
+    const MAX_BLOBS = 2;
+    const RECORD_PENDING_INTENT = true;
+    const SPLIT_PRESERVES_OWNERSHIP = true;
+    const GC_RESPECTS_OUTBOX_PIN = true;
+    const GC_RESPECTS_READER_GRACE = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::no_dangling_kv_pointer,
+        World::no_dangling_reader,
+        World::no_dangling_outbox,
+        World::no_leaked_orphan_when_quiescent,
+    ];
+    deadlock = false;
+}
+
+model bug_upload_without_pending_intent {
+    ..small;
+    const RECORD_PENDING_INTENT = false;
+    expect = invariant(World::no_leaked_orphan_when_quiescent);
+}
+
+model bug_split_retires_transferred_blob {
+    ..small;
+    const SPLIT_PRESERVES_OWNERSHIP = false;
+    expect = invariant(World::no_dangling_kv_pointer);
+}
+
+model bug_gc_ignores_outbox_pin {
+    ..small;
+    const GC_RESPECTS_OUTBOX_PIN = false;
+    expect = invariant(World::no_dangling_outbox);
+}
+
+model bug_gc_ignores_reader_grace {
+    ..small;
+    const GC_RESPECTS_READER_GRACE = false;
+    expect = invariant(World::no_dangling_reader);
+}

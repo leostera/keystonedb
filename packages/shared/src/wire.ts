@@ -329,7 +329,7 @@ export function toWireKvEntry(entry: KvEntry): WireKvEntry {
 export function fromWireKvEntry(entry: WireKvEntry): KvEntry {
   return {
     key: OrderedTerm.parse(entry.key),
-    value: EncodedValue.parse(entry.value),
+    value: EncodedValue.parseStored(entry.value),
     ...(entry.version !== undefined ? { version: LamportVersion.parse(entry.version) } : {}),
     ...(entry.expiresAtMs !== undefined && entry.expiresAtMs !== null
       ? { expiresAtMs: entry.expiresAtMs }
@@ -366,7 +366,7 @@ export function fromWireOutboxEntry(entry: WireOutboxEntry): OutboxEntry {
     key: OrderedTerm.parse(entry.key),
     op: entry.op,
     version: LamportVersion.parse(entry.version),
-    value: entry.value !== null ? EncodedValue.parse(entry.value) : null,
+    value: entry.value !== null ? EncodedValue.parseStored(entry.value) : null,
   };
 }
 

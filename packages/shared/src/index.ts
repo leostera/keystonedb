@@ -1,4 +1,16 @@
 export {
+  BLOB_REF_MAGIC,
+  BLOB_REF_VERSION,
+  DEFAULT_BLOB_PENDING_TTL_MS,
+  DEFAULT_BLOB_RETIRE_GRACE_MS,
+  DEFAULT_BLOB_THRESHOLD_BYTES,
+  decodeBlobRef,
+  encodeBlobRef,
+  isBlobRefBytes,
+  sha256Hex,
+  type BlobRef,
+} from "./blob-ref.js";
+export {
   ColocationDepth,
   Jurisdiction,
   LamportVersion,

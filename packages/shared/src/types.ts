@@ -247,7 +247,12 @@ export type ShardScanPageResult =
 export type CoreTxCheck =
   | { readonly kind: "ifAbsent"; readonly key: OrderedTerm }
   | { readonly kind: "ifExists"; readonly key: OrderedTerm }
-  | { readonly kind: "expected"; readonly key: OrderedTerm; readonly expected: EncodedValue }
+  | {
+      readonly kind: "expected";
+      readonly key: OrderedTerm;
+      readonly expected: EncodedValue;
+      readonly expectedSha256?: string;
+    }
   | {
       readonly kind: "expectedVersion";
       readonly key: OrderedTerm;
