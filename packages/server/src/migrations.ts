@@ -135,6 +135,22 @@ export const keystoneShardMigrations: DurableMigrations = [
     up: "ALTER TABLE keystone_meta ADD COLUMN colocation_depth INTEGER;",
     down: "ALTER TABLE keystone_meta DROP COLUMN colocation_depth;",
   },
+  {
+    name: "keystone_shard_0013_blob_gc",
+    up: `
+      CREATE TABLE IF NOT EXISTS keystone_blob_gc (
+        r2_key TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        delete_after_ms INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_keystone_blob_gc_due
+        ON keystone_blob_gc (delete_after_ms);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_keystone_blob_gc_due;
+      DROP TABLE IF EXISTS keystone_blob_gc;
+    `,
+  },
 ];
 
 // Ordered SQLite migrations for KeystoneRouterDO.

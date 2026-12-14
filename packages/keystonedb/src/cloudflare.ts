@@ -15,6 +15,15 @@ export interface KeystoneObservabilityConfig {
   readonly traces?: { readonly enabled?: boolean };
 }
 
+export interface KeystoneBlobsConfig {
+  /** R2 bucket name used to store offloaded large values. */
+  readonly bucketName: string;
+  /** Minimum serialized value size (bytes) before offloading to R2. Defaults to 65536 (64 KiB). */
+  readonly thresholdBytes?: number;
+  /** Grace window (ms) before deleting retired blobs from R2. Defaults to 30000 (30s). */
+  readonly retireGraceMs?: number;
+}
+
 export interface KeystoneInstanceOptions<E = unknown> {
   /**
    * The Worker's name, which apps bind to via `bindings.worker({ worker: name })`.
@@ -28,6 +37,8 @@ export interface KeystoneInstanceOptions<E = unknown> {
   readonly compatibilityDate?: string;
   /** Optional row threshold to trigger shard splits earlier (defaults to size/RPS thresholds). */
   readonly splitThreshold?: number;
+  /** Optional R2 bucket for automatic large-value offloading with crash-safe GC. */
+  readonly blobs?: KeystoneBlobsConfig;
   /** Optional observability config (enabled by default). */
   readonly observability?: KeystoneObservabilityConfig;
 }
@@ -38,6 +49,11 @@ export interface DurableObjectNamespaceBinding {
   readonly type: "durable-object";
   readonly worker: string;
   readonly exportName: string;
+}
+
+export interface R2BucketBinding {
+  readonly type: "r2";
+  readonly name: string;
 }
 
 export interface TextEnvBinding {
@@ -66,6 +82,9 @@ export interface KeystoneInstanceWorker<E = unknown> {
     readonly KEYSTONE_SHARD: DurableObjectNamespaceBinding;
     readonly KEYSTONE_ROUTER: DurableObjectNamespaceBinding;
     readonly KEYSTONE_OUTBOX_DRAINER: DurableObjectNamespaceBinding;
+    readonly KEYSTONE_BLOBS?: R2BucketBinding;
+    readonly KEYSTONE_BLOB_THRESHOLD_BYTES?: TextEnvBinding;
+    readonly KEYSTONE_BLOB_RETIRE_GRACE_MS?: TextEnvBinding;
     readonly KEYSTONE_SPLIT_THRESHOLD?: TextEnvBinding;
   };
   readonly exports: {
@@ -129,6 +148,27 @@ export function keystone<E>(options: KeystoneInstanceOptions<E>): KeystoneInstan
         worker: options.name,
         exportName: "KeystoneOutboxDrainerDO",
       },
+      ...(options.blobs !== undefined
+        ? {
+            KEYSTONE_BLOBS: { type: "r2" as const, name: options.blobs.bucketName },
+            ...(options.blobs.thresholdBytes !== undefined
+              ? {
+                  KEYSTONE_BLOB_THRESHOLD_BYTES: {
+                    type: "text" as const,
+                    value: String(options.blobs.thresholdBytes),
+                  },
+                }
+              : {}),
+            ...(options.blobs.retireGraceMs !== undefined
+              ? {
+                  KEYSTONE_BLOB_RETIRE_GRACE_MS: {
+                    type: "text" as const,
+                    value: String(options.blobs.retireGraceMs),
+                  },
+                }
+              : {}),
+          }
+        : {}),
       ...(options.splitThreshold !== undefined
         ? { KEYSTONE_SPLIT_THRESHOLD: { type: "text", value: String(options.splitThreshold) } }
         : {}),

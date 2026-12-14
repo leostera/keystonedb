@@ -4,6 +4,9 @@
 import {
   ColocationDepth,
   Cursor,
+  DEFAULT_BLOB_PENDING_TTL_MS,
+  DEFAULT_BLOB_RETIRE_GRACE_MS,
+  DEFAULT_BLOB_THRESHOLD_BYTES,
   DEFAULT_SHARD_CONFIG,
   KEYSTONE_TRACE,
   EncodedValue,
@@ -18,6 +21,7 @@ import {
   StatsEpoch,
   StatsSeq,
   TableName,
+  sha256Hex,
   toWireCountRangeResult,
   toWireDropShardResult,
   toWireGetResult,
@@ -31,12 +35,20 @@ import {
   toWireSplitCopyPayload,
   toWireSplitNotice,
   toWireTxResult,
+  type CoreTxCheck,
+  type CoreTxOp,
   type KeystoneShardConfig,
   type KeystoneSqlStorage,
+  type OutboxEntry,
   type OverloadReason,
   type ScanDirection,
+  type ShardGetResult,
+  type ShardPutResult,
+  type ShardRmResult,
+  type ShardScanPageResult,
   type ShardStatsReport,
   type ShardStatus,
+  type ShardTxResult,
   type SplitCopyPayload,
   type SplitTrigger,
   type WireBatchPutEntry,
@@ -106,6 +118,10 @@ export interface KeystoneShardEnv {
   readonly KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<
     KeystoneOutboxDrainerRpcStub & Rpc.DurableObjectBranded
   >;
+  readonly KEYSTONE_BLOBS?: R2Bucket;
+  readonly KEYSTONE_BLOB_THRESHOLD_BYTES?: string;
+  readonly KEYSTONE_BLOB_RETIRE_GRACE_MS?: string;
+  readonly KEYSTONE_BLOB_PENDING_TTL_MS?: string;
   readonly KEYSTONE_SPLIT_THRESHOLD?: string;
   readonly KEYSTONE_SPLIT_BYTES?: string;
   readonly KEYSTONE_MAX_BYTES?: string;
@@ -303,10 +319,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     split: (call: DurableCall<SplitJobPayload>) => Promise<boolean>;
     notifyRouter: (call: DurableCall<NotifyRouterPayload>) => Promise<boolean>;
   }>;
-  private readonly alarms: DurabilityAlarms<"reapTtl" | "recoverSplit" | "wakeDrainer">;
+  private readonly alarms: DurabilityAlarms<"reapTtl" | "recoverSplit" | "wakeDrainer" | "gcBlobs">;
   private readonly shard: DurabilityShard<OrderedTerm>;
   private readonly watchHub: ShardWatchHub;
+  private readonly blobThresholdBytes: number | null;
+  private readonly blobRetireGraceMs: number;
+  private readonly blobPendingTtlMs: number;
   private scheduledTtlDeadlineMs: number | null = null;
+  private scheduledBlobGcAtMs: number | null = null;
   private ttlReapInFlight = false;
   private recoverSplitInFlight = false;
   // Keep recording keystone_watch_log while sockets are connected or within WATCH_LOG_GRACE_MS
@@ -330,6 +350,20 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
   constructor(ctx: DurableObjectState, env: KeystoneShardEnv) {
     super(ctx, env);
     this.config = resolveShardConfig(env);
+    this.blobThresholdBytes =
+      env.KEYSTONE_BLOBS !== undefined
+        ? parsePositiveInt(env.KEYSTONE_BLOB_THRESHOLD_BYTES, DEFAULT_BLOB_THRESHOLD_BYTES, 1)
+        : null;
+    this.blobRetireGraceMs = parsePositiveInt(
+      env.KEYSTONE_BLOB_RETIRE_GRACE_MS,
+      DEFAULT_BLOB_RETIRE_GRACE_MS,
+      0,
+    );
+    this.blobPendingTtlMs = parsePositiveInt(
+      env.KEYSTONE_BLOB_PENDING_TTL_MS,
+      DEFAULT_BLOB_PENDING_TTL_MS,
+      1,
+    );
     this.load = new ShardLoadTracker(this.config.rpsWindowSeconds);
     const sql: KeystoneSqlStorage = this.ctx.storage.sql;
     this.core = new KeystoneShardCore(ShardId.fromDoId(this.ctx.id), sql, this.ctx.storage);
@@ -458,6 +492,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             .getByName(KeystoneOutboxDrainerDO.nameFor(table))
             .notifyPending(table, jurisdiction);
         },
+        gcBlobs: async () => {
+          await this.runBlobGc();
+        },
       },
     });
     this.shard = new DurabilityShard<OrderedTerm>({
@@ -477,6 +514,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           )
           .one();
         const nextDeadline = row["next_deadline"];
+        const gcRow = shardSql
+          .exec("SELECT MIN(delete_after_ms) AS next_gc FROM keystone_blob_gc")
+          .one();
+        const nextGc = gcRow["next_gc"];
         return [
           {
             name: "reapTtl",
@@ -489,6 +530,10 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           {
             name: "wakeDrainer",
             at: null,
+          },
+          {
+            name: "gcBlobs",
+            at: typeof nextGc === "number" ? nextGc : null,
           },
         ];
       },
@@ -757,9 +802,17 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           : expected === null
             ? null
             : EncodedValue.parse(expected);
+      const expectedSha256 =
+        parsedExpected !== undefined &&
+        parsedExpected !== null &&
+        this.blobThresholdBytes !== null &&
+        parsedExpected.byteLength >= this.blobThresholdBytes
+          ? await sha256Hex(parsedExpected.toBytes())
+          : undefined;
       const parsedExpectedVersion =
         expectedVersion !== undefined ? LamportVersion.parse(expectedVersion) : undefined;
       const encodedValue = EncodedValue.parse(value);
+      const offloaded = await this.maybeOffloadValue(encodedValue, resolvedTable, nowMs);
       const normalizedExpiresAt =
         expiresAtMs !== undefined && expiresAtMs !== null ? expiresAtMs : null;
       // Arm the TTL reap alarm BEFORE committing keystone_kv so a storage/alarm failure
@@ -768,7 +821,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         await this.ensureTtlReapScheduled(normalizedExpiresAt);
       }
       const recordWatchLog = this.isWatchLogActive(nowMs);
-      const result = this.core.put(term, encodedValue, parsedExpected, {
+      const result = this.core.put(term, offloaded.stored, parsedExpected, {
         maxBytes: this.config.maxBytes,
         currentBytes: this.effectiveBytes(),
         maxOutboxRows: this.config.maxOutboxRows,
@@ -777,9 +830,18 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         nowMs,
         expiresAtMs: normalizedExpiresAt,
         retryAfterMs: retryAfterDelayMs(),
+        blobRetireGraceMs: this.blobRetireGraceMs,
+        ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
         ...(parsedExpectedVersion !== undefined ? { expectedVersion: parsedExpectedVersion } : {}),
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
       });
+
+      if (!result.ok || !result.swapped) {
+        if (offloaded.r2Key !== null) {
+          this.core.markPendingBlobDue([offloaded.r2Key], nowMs);
+          await this.ensureBlobGcScheduled(nowMs);
+        }
+      }
 
       if (!result.ok && result.code === "RETRY") {
         this.maybeRecoverStalledSplit(resolvedTable);
@@ -807,6 +869,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         if (normalizedExpiresAt !== null) {
           await this.ensureTtlReapScheduled(normalizedExpiresAt);
         }
+        if (result.previous !== null && result.previous.isBlobRef()) {
+          await this.scheduleBlobGcIfNeeded();
+        }
         if (this.core.outboxEnabled()) {
           await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
@@ -814,7 +879,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
       }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return toWirePutResult(result);
+      return await this.hydrateWirePut(result, encodedValue);
     } finally {
       finish();
     }
@@ -875,10 +940,39 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
+      const inlineByIndex = parsedItems.map((item) => item.value);
+      const uploadedR2Keys: (string | null)[] = parsedItems.map(() => null);
+      const storedItems: CoreBatchPutItem[] = await Promise.all(
+        parsedItems.map(async (item, idx) => {
+          if (preMoved[idx] !== null) return item;
+          const off = await this.maybeOffloadValue(item.value, resolvedTable, nowMs);
+          uploadedR2Keys[idx] = off.r2Key;
+          const expSha =
+            item.expected !== undefined &&
+            item.expected !== null &&
+            this.blobThresholdBytes !== null &&
+            item.expected.byteLength >= this.blobThresholdBytes
+              ? await sha256Hex(item.expected.toBytes())
+              : undefined;
+          return {
+            ...item,
+            value: off.stored,
+            ...(expSha !== undefined ? { expectedSha256: expSha } : {}),
+          };
+        }),
+      );
+      const inlineByR2Key = new Map<string, EncodedValue>();
+      for (let i = 0; i < uploadedR2Keys.length; i += 1) {
+        const k = uploadedR2Keys[i];
+        const v = inlineByIndex[i];
+        if (k !== null && k !== undefined && v !== undefined) {
+          inlineByR2Key.set(k, v);
+        }
+      }
       let preMinTtlDeadline: number | null = null;
-      for (let i = 0; i < parsedItems.length; i += 1) {
+      for (let i = 0; i < storedItems.length; i += 1) {
         if (preMoved[i] !== null) continue;
-        const exp = parsedItems[i]?.expiresAtMs;
+        const exp = storedItems[i]?.expiresAtMs;
         if (exp !== undefined && exp !== null) {
           preMinTtlDeadline = preMinTtlDeadline === null ? exp : Math.min(preMinTtlDeadline, exp);
         }
@@ -888,7 +982,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
       const hasWatchers = this.watchHub.activeCount() > 0;
       const recordWatchLog = this.isWatchLogActive(nowMs);
-      const results = this.core.batchPut(parsedItems, {
+      const results = this.core.batchPut(storedItems, {
         maxBytes: this.config.maxBytes,
         currentBytes: this.effectiveBytes(),
         maxOutboxRows: this.config.maxOutboxRows,
@@ -896,10 +990,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         recordWatchLog,
         nowMs,
         retryAfterMs: retryAfterDelayMs(),
+        blobRetireGraceMs: this.blobRetireGraceMs,
         ...(hasWatchers
           ? {
               onCommittedEvent: (event) => {
-                this.watchHub.broadcastEvent(event);
+                const ref = event.value?.asBlobRef() ?? null;
+                const hydrated =
+                  ref !== null ? (inlineByR2Key.get(ref.key) ?? event.value) : event.value;
+                this.watchHub.broadcastEvent({ ...event, value: hydrated });
               },
             }
           : {}),
@@ -910,11 +1008,15 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       let anyOutboxBackpressure = false;
       let anySizeOverload = false;
       let anyRetry = false;
+      let anyRetiredBlob = false;
+      const uncommittedR2Keys: string[] = [];
 
       for (let i = 0; i < results.length; i += 1) {
         const res = results[i];
+        const uploadedKey = uploadedR2Keys[i] ?? null;
         if (res === undefined) continue;
         if (!res.ok) {
+          if (uploadedKey !== null) uncommittedR2Keys.push(uploadedKey);
           if (res.code === "RETRY") {
             anyRetry = true;
           } else if (res.code === "OVERLOADED") {
@@ -926,8 +1028,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           }
           continue;
         }
-        if (!res.swapped) continue;
+        if (!res.swapped) {
+          if (uploadedKey !== null) uncommittedR2Keys.push(uploadedKey);
+          continue;
+        }
         anySwapped = true;
+        if (res.previous !== null && res.previous.isBlobRef()) {
+          anyRetiredBlob = true;
+        }
         const item = parsedItems[i];
         if (item !== undefined) {
           this.noteWrittenKey(item.key);
@@ -936,6 +1044,13 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           minTtlDeadline =
             minTtlDeadline === null ? res.expiresAtMs : Math.min(minTtlDeadline, res.expiresAtMs);
         }
+      }
+
+      if (uncommittedR2Keys.length > 0) {
+        this.core.markPendingBlobDue(uncommittedR2Keys, nowMs);
+        await this.ensureBlobGcScheduled(nowMs);
+      } else if (anyRetiredBlob) {
+        await this.scheduleBlobGcIfNeeded();
       }
 
       if (anyRetry) {
@@ -957,7 +1072,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
       }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return results.map(toWirePutResult);
+      return await Promise.all(
+        results.map((res, idx) => this.hydrateWirePut(res, inlineByIndex[idx])),
+      );
     } finally {
       finish();
     }
@@ -988,8 +1105,36 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
-      const parsedChecks = checks.map(fromWireTxCheck);
-      const parsedOps = ops.map(fromWireTxOp);
+      const rawChecks = checks.map(fromWireTxCheck);
+      const parsedChecks: CoreTxCheck[] = await Promise.all(
+        rawChecks.map(async (check): Promise<CoreTxCheck> => {
+          if (
+            check.kind === "expected" &&
+            this.blobThresholdBytes !== null &&
+            check.expected.byteLength >= this.blobThresholdBytes
+          ) {
+            return {
+              ...check,
+              expectedSha256: await sha256Hex(check.expected.toBytes()),
+            };
+          }
+          return check;
+        }),
+      );
+      const rawOps = ops.map(fromWireTxOp);
+      const txUploadedKeys: string[] = [];
+      const txInlineByR2Key = new Map<string, EncodedValue>();
+      const parsedOps: CoreTxOp[] = await Promise.all(
+        rawOps.map(async (op): Promise<CoreTxOp> => {
+          if (op.op !== "put") return op;
+          const off = await this.maybeOffloadValue(op.value, resolvedTable, nowMs);
+          if (off.r2Key !== null) {
+            txUploadedKeys.push(off.r2Key);
+            txInlineByR2Key.set(off.r2Key, op.value);
+          }
+          return { ...op, value: off.stored };
+        }),
+      );
       let preMinTtlDeadline: number | null = null;
       for (const op of parsedOps) {
         if (op.op === "put" && op.expiresAtMs !== undefined && op.expiresAtMs !== null) {
@@ -1013,14 +1158,23 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         recordWatchLog,
         nowMs,
         retryAfterMs: retryAfterDelayMs(),
+        blobRetireGraceMs: this.blobRetireGraceMs,
         ...(hasWatchers
           ? {
               onCommittedEvent: (event) => {
-                this.watchHub.broadcastEvent(event);
+                const ref = event.value?.asBlobRef() ?? null;
+                const hydrated =
+                  ref !== null ? (txInlineByR2Key.get(ref.key) ?? event.value) : event.value;
+                this.watchHub.broadcastEvent({ ...event, value: hydrated });
               },
             }
           : {}),
       });
+
+      if ((!result.ok || !result.committed) && txUploadedKeys.length > 0) {
+        this.core.markPendingBlobDue(txUploadedKeys, nowMs);
+        await this.ensureBlobGcScheduled(nowMs);
+      }
 
       if (!result.ok && result.code === "RETRY") {
         this.maybeRecoverStalledSplit(resolvedTable);
@@ -1046,6 +1200,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         if (minTtlDeadline !== null) {
           await this.ensureTtlReapScheduled(minTtlDeadline);
         }
+        await this.scheduleBlobGcIfNeeded();
         if (this.core.outboxEnabled()) {
           await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
@@ -1053,7 +1208,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
       }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return toWireTxResult(result);
+      return await this.hydrateWireTx(result);
     } finally {
       finish();
     }
@@ -1085,6 +1240,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const parsedExpected = expected !== undefined ? EncodedValue.parse(expected) : undefined;
+      const expectedSha256 =
+        parsedExpected !== undefined &&
+        this.blobThresholdBytes !== null &&
+        parsedExpected.byteLength >= this.blobThresholdBytes
+          ? await sha256Hex(parsedExpected.toBytes())
+          : undefined;
       const parsedExpectedVersion =
         expectedVersion !== undefined ? LamportVersion.parse(expectedVersion) : undefined;
       const recordWatchLog = this.isWatchLogActive(nowMs);
@@ -1094,6 +1255,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         recordWatchLog,
         nowMs,
         retryAfterMs: retryAfterDelayMs(),
+        blobRetireGraceMs: this.blobRetireGraceMs,
+        ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
         ...(parsedExpectedVersion !== undefined ? { expectedVersion: parsedExpectedVersion } : {}),
         ...(recordOutbox !== undefined ? { recordOutbox } : {}),
       });
@@ -1115,13 +1278,16 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
             expiresAtMs: null,
           });
         }
+        if (result.previous !== null && result.previous.isBlobRef()) {
+          await this.scheduleBlobGcIfNeeded();
+        }
         if (this.core.outboxEnabled()) {
           await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
       }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return toWireRmResult(result);
+      return await this.hydrateWireRm(result);
     } finally {
       finish();
     }
@@ -1132,18 +1298,27 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     this.core.enableOutbox();
   }
 
-  readOutbox(
+  async readOutbox(
     limit?: number,
     table?: string,
     jurisdiction?: string | null,
-  ): readonly WireOutboxEntry[] {
+  ): Promise<readonly WireOutboxEntry[]> {
     this.ensureRootIfUnused(table, jurisdiction);
-    return this.core.readOutbox(limit).map(toWireOutboxEntry);
+    const entries = this.core.readOutbox(limit);
+    return await this.hydrateWireOutbox(entries);
   }
 
-  ackOutbox(seqs: readonly number[], table?: string, jurisdiction?: string | null): number {
+  async ackOutbox(
+    seqs: readonly number[],
+    table?: string,
+    jurisdiction?: string | null,
+  ): Promise<number> {
     this.ensureRootIfUnused(table, jurisdiction);
-    return this.core.ackOutbox(seqs.map((s) => OutboxSeq.parse(s)));
+    const acked = this.core.ackOutbox(seqs.map((s) => OutboxSeq.parse(s)));
+    if (acked > 0 && this.core.outboxCount() === 0) {
+      await this.scheduleBlobGcIfNeeded();
+    }
+    return acked;
   }
 
   private async armDrainerWake(targetMs: number, nowMs: number): Promise<void> {
@@ -1266,7 +1441,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const result = this.core.get(term, nowMs);
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return toWireGetResult(result);
+      return await this.hydrateWireGet(result);
     } finally {
       finish();
     }
@@ -1294,7 +1469,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const results = this.core.batchGet(terms, nowMs);
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return results.map(toWireGetResult);
+      return await Promise.all(results.map((r) => this.hydrateWireGet(r)));
     } finally {
       finish();
     }
@@ -1311,18 +1486,29 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     const nowMs = Date.now();
     try {
       if (items.length === 0) return [];
-      const parsedItems: CoreBatchRmItem[] = items.map((item) => {
-        const key = OrderedTerm.parse(item.key);
-        this.load.record(nowMs, key);
-        return {
-          key,
-          ...(item.expected !== undefined ? { expected: EncodedValue.parse(item.expected) } : {}),
-          ...(item.expectedVersion !== undefined
-            ? { expectedVersion: LamportVersion.parse(item.expectedVersion) }
-            : {}),
-          ...(item.recordOutbox !== undefined ? { recordOutbox: item.recordOutbox } : {}),
-        };
-      });
+      const parsedItems: CoreBatchRmItem[] = await Promise.all(
+        items.map(async (item): Promise<CoreBatchRmItem> => {
+          const key = OrderedTerm.parse(item.key);
+          this.load.record(nowMs, key);
+          const expected =
+            item.expected !== undefined ? EncodedValue.parse(item.expected) : undefined;
+          const expectedSha256 =
+            expected !== undefined &&
+            this.blobThresholdBytes !== null &&
+            expected.byteLength >= this.blobThresholdBytes
+              ? await sha256Hex(expected.toBytes())
+              : undefined;
+          return {
+            key,
+            ...(expected !== undefined ? { expected } : {}),
+            ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+            ...(item.expectedVersion !== undefined
+              ? { expectedVersion: LamportVersion.parse(item.expectedVersion) }
+              : {}),
+            ...(item.recordOutbox !== undefined ? { recordOutbox: item.recordOutbox } : {}),
+          };
+        }),
+      );
 
       if (this.isLate(issuedAt, nowMs)) {
         await this.maybeScheduleRpsSplit(nowMs, table);
@@ -1336,6 +1522,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         nowMs,
         watchLogMaxRows: this.config.watchLogMaxRows,
         recordWatchLog: this.isWatchLogActive(nowMs),
+        blobRetireGraceMs: this.blobRetireGraceMs,
         ...(hasActiveWatchers
           ? {
               onCommittedEvent: (event) => {
@@ -1348,6 +1535,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       let anyDeleted = false;
       let anyOutboxBackpressure = false;
       let anyRetry = false;
+      let anyRetiredBlob = false;
       for (const res of results) {
         if (!res.ok) {
           if (res.code === "RETRY") anyRetry = true;
@@ -1356,11 +1544,19 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           }
           continue;
         }
-        if (res.deleted) anyDeleted = true;
+        if (res.deleted) {
+          anyDeleted = true;
+          if (res.previous !== null && res.previous.isBlobRef()) {
+            anyRetiredBlob = true;
+          }
+        }
       }
 
       if (anyRetry) {
         this.maybeRecoverStalledSplit(resolvedTable);
+      }
+      if (anyRetiredBlob) {
+        await this.scheduleBlobGcIfNeeded();
       }
       if (anyOutboxBackpressure) {
         await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, true);
@@ -1371,7 +1567,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         this.maybeScheduleStatsReport(nowMs, resolvedTable);
       }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return results.map(toWireRmResult);
+      return await Promise.all(results.map((r) => this.hydrateWireRm(r)));
     } finally {
       finish();
     }
@@ -1405,6 +1601,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         nowMs,
         watchLogMaxRows: this.config.watchLogMaxRows,
         recordWatchLog: this.isWatchLogActive(nowMs),
+        blobRetireGraceMs: this.blobRetireGraceMs,
         ...(hasActiveWatchers
           ? {
               onCommittedEvent: (event) => {
@@ -1422,6 +1619,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         return toWireRmRangeResult(result);
       }
       if (result.ok && result.deleted > 0) {
+        await this.scheduleBlobGcIfNeeded();
         if (this.core.outboxEnabled()) {
           await this.maybeNotifyOutboxDrainer(nowMs, resolvedTable, false);
         }
@@ -1451,6 +1649,11 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         this.cancelRecoverSplitAlarm(),
         this.alarms.wakeDrainer.cancel().catch(() => undefined),
       ]);
+      if (this.core.pendingBlobGcCount() > 0) {
+        await this.runBlobGc(nowMs).catch(async () => {
+          await this.scheduleBlobGcIfNeeded();
+        });
+      }
       return toWireDropShardResult(result);
     } finally {
       finish();
@@ -1504,7 +1707,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         nowMs,
       );
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
-      return toWireScanPageResult(result);
+      return await this.hydrateWireScanPage(result);
     } finally {
       finish();
     }
@@ -1725,6 +1928,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const outcome = this.core.reapExpired(effectiveNow, this.config.ttlReapBatchSize, {
         watchLogMaxRows: this.config.watchLogMaxRows,
         recordWatchLog,
+        blobRetireGraceMs: this.blobRetireGraceMs,
       });
       if (this.watchHub.activeCount() > 0) {
         for (const entry of outcome.reaped) {
@@ -1732,6 +1936,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         }
       }
       if (outcome.reaped.length > 0) {
+        await this.scheduleBlobGcIfNeeded();
         const table = this.core.tableName();
         if (this.core.outboxEnabled()) {
           await this.maybeNotifyOutboxDrainer(effectiveNow, table, false);
@@ -1876,13 +2081,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       // never cause this shard to drop future live events.
       lastVersion = LamportVersion.parse(Math.min(parsedAfterVersion, replay.currentVersion));
       for (const ev of replay.events) {
+        const hydrated = ev.value !== null ? await this.hydrateValue(ev.value) : null;
         this.watchHub.sendFrame(serverSocket, {
           type: "event",
           shardId,
           keyHex: ev.key.toHex(),
           op: ev.op,
           version: ev.version,
-          value: ev.value !== null ? ev.value.decode() : null,
+          value: hydrated !== null ? hydrated.decode() : null,
           ...(ev.expiresAtMs !== null ? { expiresAtMs: ev.expiresAtMs } : {}),
         });
         if (ev.version > lastVersion) {
@@ -2245,5 +2451,213 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
     } catch {
       return { ok: false, rightInitVersion: null, claimedByRight: EMPTY_CLAIMED_BY_RIGHT };
     }
+  }
+
+  private async maybeOffloadValue(
+    value: EncodedValue,
+    table: TableName,
+    nowMs: number,
+  ): Promise<{ readonly stored: EncodedValue; readonly r2Key: string | null }> {
+    const bucket = this.env.KEYSTONE_BLOBS;
+    if (
+      bucket === undefined ||
+      this.blobThresholdBytes === null ||
+      value.byteLength < this.blobThresholdBytes
+    ) {
+      return { stored: value, r2Key: null };
+    }
+    const rawBytes = value.toBytes();
+    const r2Key = `ks-blob/${encodeURIComponent(table)}/${crypto.randomUUID()}`;
+    const digest = await sha256Hex(rawBytes);
+    const pendingDeleteAt = nowMs + this.blobPendingTtlMs;
+    // Crash-safe 2-phase write (proved in spec/keystone-blobs.spock):
+    // 1) Durably record pending GC intent + arm gcBlobs BEFORE uploading to R2
+    // 2) Upload bytes to R2
+    // 3) Commit BlobRef into keystone_kv and delete pending intent in one SQLite tx
+    this.core.recordPendingBlob(r2Key, pendingDeleteAt);
+    await this.ensureBlobGcScheduled(pendingDeleteAt);
+    await bucket.put(r2Key, rawBytes);
+    return {
+      stored: EncodedValue.fromBlobRef({
+        key: r2Key,
+        size: rawBytes.byteLength,
+        sha256: digest,
+      }),
+      r2Key,
+    };
+  }
+
+  private async hydrateValue(value: EncodedValue): Promise<EncodedValue> {
+    const ref = value.asBlobRef();
+    if (ref === null) return value;
+    const bucket = this.env.KEYSTONE_BLOBS;
+    if (bucket === undefined) {
+      throw new Error(
+        `KeystoneShardDO cannot read offloaded blob ${ref.key}: KEYSTONE_BLOBS R2 bucket is not bound`,
+      );
+    }
+    const obj = await bucket.get(ref.key);
+    if (obj === null) {
+      throw new Error(`KeystoneShardDO missing offloaded R2 blob: ${ref.key}`);
+    }
+    return EncodedValue.parse(new Uint8Array(await obj.arrayBuffer()));
+  }
+
+  private async hydrateWireGet(result: ShardGetResult): Promise<WireGetResult> {
+    if (result.ok && result.found && result.value.isBlobRef()) {
+      const value = await this.hydrateValue(result.value);
+      return toWireGetResult({ ...result, value });
+    }
+    return toWireGetResult(result);
+  }
+
+  private async hydrateWirePut(
+    result: ShardPutResult,
+    knownInlineValue?: EncodedValue,
+  ): Promise<WirePutResult> {
+    if (!result.ok) return toWirePutResult(result);
+    const needsValue = result.value !== null && result.value.isBlobRef();
+    const needsPrev = result.previous !== null && result.previous.isBlobRef();
+    if (!needsValue && !needsPrev) return toWirePutResult(result);
+    const value =
+      needsValue && result.value !== null
+        ? result.swapped && knownInlineValue !== undefined
+          ? knownInlineValue
+          : await this.hydrateValue(result.value)
+        : result.value;
+    const previous =
+      needsPrev && result.previous !== null
+        ? await this.hydrateValue(result.previous)
+        : result.previous;
+    return toWirePutResult({ ...result, value, previous });
+  }
+
+  private async hydrateWireRm(result: ShardRmResult): Promise<WireRmResult> {
+    if (result.ok && result.previous !== null && result.previous.isBlobRef()) {
+      const previous = await this.hydrateValue(result.previous);
+      return toWireRmResult({ ...result, previous });
+    }
+    return toWireRmResult(result);
+  }
+
+  private async hydrateWireScanPage(result: ShardScanPageResult): Promise<WireScanPageResult> {
+    if (!result.ok || !result.entries.some((e) => e.value.isBlobRef())) {
+      return toWireScanPageResult(result);
+    }
+    const entries = await Promise.all(
+      result.entries.map(async (entry) =>
+        entry.value.isBlobRef() ? { ...entry, value: await this.hydrateValue(entry.value) } : entry,
+      ),
+    );
+    return toWireScanPageResult({ ...result, entries });
+  }
+
+  private async hydrateWireTx(result: ShardTxResult): Promise<WireTxResult> {
+    if (
+      result.ok &&
+      !result.committed &&
+      result.conflict.value !== null &&
+      result.conflict.value.isBlobRef()
+    ) {
+      const value = await this.hydrateValue(result.conflict.value);
+      return toWireTxResult({
+        ...result,
+        conflict: { ...result.conflict, value },
+      });
+    }
+    return toWireTxResult(result);
+  }
+
+  private async hydrateWireOutbox(
+    entries: readonly OutboxEntry[],
+  ): Promise<readonly WireOutboxEntry[]> {
+    if (!entries.some((e) => e.value !== null && e.value.isBlobRef())) {
+      return entries.map(toWireOutboxEntry);
+    }
+    const hydrated = await Promise.all(
+      entries.map(async (entry) =>
+        entry.value !== null && entry.value.isBlobRef()
+          ? { ...entry, value: await this.hydrateValue(entry.value) }
+          : entry,
+      ),
+    );
+    return hydrated.map(toWireOutboxEntry);
+  }
+
+  private async ensureBlobGcScheduled(deadlineMs: number): Promise<void> {
+    if (this.env.KEYSTONE_BLOBS === undefined) return;
+    if (this.scheduledBlobGcAtMs !== null && this.scheduledBlobGcAtMs <= deadlineMs) {
+      return;
+    }
+    const target = Math.max(Date.now(), deadlineMs);
+    try {
+      await this.alarms.gcBlobs(target);
+      this.scheduledBlobGcAtMs = target;
+    } catch {
+      this.scheduledBlobGcAtMs = null;
+    }
+  }
+
+  private async scheduleBlobGcIfNeeded(): Promise<void> {
+    if (this.env.KEYSTONE_BLOBS === undefined) return;
+    const next = this.core.nextBlobGcDeadlineMs(true);
+    if (next !== null) {
+      await this.ensureBlobGcScheduled(next);
+    }
+  }
+
+  async gcBlobs(nowMs?: number): Promise<{
+    readonly deletedCount: number;
+    readonly remainingCount: number;
+    readonly blockedByOutbox: boolean;
+  }> {
+    return await this.runBlobGc(nowMs);
+  }
+
+  private async runBlobGc(nowMs?: number): Promise<{
+    readonly deletedCount: number;
+    readonly remainingCount: number;
+    readonly blockedByOutbox: boolean;
+  }> {
+    const bucket = this.env.KEYSTONE_BLOBS;
+    this.scheduledBlobGcAtMs = null;
+    if (bucket === undefined) {
+      return {
+        deletedCount: 0,
+        remainingCount: this.core.pendingBlobGcCount(),
+        blockedByOutbox: false,
+      };
+    }
+    const effectiveNow = nowMs ?? Date.now();
+    // Respect outbox pin: never delete retired blobs while outbox rows remain undrained
+    // (proved in spec/keystone-blobs.spock: no_dangling_outbox).
+    const blockedByOutbox = this.core.outboxCount() > 0;
+    const due = this.core.readDueBlobGc(effectiveNow, 64, !blockedByOutbox);
+    if (due.length > 0) {
+      const keys = due.map((entry) => entry.r2Key);
+      await bucket.delete(keys);
+      this.core.ackBlobGc(keys);
+    }
+    const remainingCount = this.core.pendingBlobGcCount();
+    if (remainingCount > 0) {
+      if (blockedByOutbox) {
+        const nextPending = this.core.nextBlobGcDeadlineMs(false);
+        const retryAt =
+          nextPending !== null
+            ? Math.min(nextPending, effectiveNow + Math.max(1_000, this.blobRetireGraceMs))
+            : effectiveNow + Math.max(1_000, this.blobRetireGraceMs);
+        await this.ensureBlobGcScheduled(retryAt);
+      } else {
+        const next = this.core.nextBlobGcDeadlineMs(true);
+        if (next !== null) {
+          await this.ensureBlobGcScheduled(Math.max(effectiveNow + 100, next));
+        }
+      }
+    }
+    return {
+      deletedCount: due.length,
+      remainingCount,
+      blockedByOutbox,
+    };
   }
 }

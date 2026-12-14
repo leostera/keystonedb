@@ -96,6 +96,7 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
         "keystone_shard_0010_kv_bytes_dirty",
         "keystone_shard_0011_kv_version",
         "keystone_shard_0012_colocation_depth",
+        "keystone_shard_0013_blob_gc",
       ],
       rolledBack: [],
     });
@@ -244,6 +245,7 @@ describe("DurabilityMigrations for KeystoneShardCore and KeystoneRouterCore", ()
     expect(partial).toEqual({
       applied: [],
       rolledBack: [
+        "keystone_shard_0013_blob_gc",
         "keystone_shard_0012_colocation_depth",
         "keystone_shard_0011_kv_version",
         "keystone_shard_0010_kv_bytes_dirty",

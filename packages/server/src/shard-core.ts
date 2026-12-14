@@ -4,6 +4,7 @@
 import {
   ColocationDepth,
   Cursor,
+  DEFAULT_BLOB_RETIRE_GRACE_MS,
   DEFAULT_MAX_TX_CHECKS,
   DEFAULT_MAX_TX_OPS,
   DEFAULT_TTL_REAP_BATCH_SIZE,
@@ -23,6 +24,8 @@ import {
   StatsEpoch,
   StatsSeq,
   TableName,
+  decodeBlobRef,
+  isBlobRefBytes,
   type CoreTxCheck,
   type CoreTxOp,
   type KeystoneSqlStorage,
@@ -70,6 +73,7 @@ const META_FLUSH_BYTE_DELTA = 256 * 1024;
 const WATCH_LOG_TRIM_SLACK = 64;
 
 export interface CorePutOptions {
+  readonly expectedSha256?: string;
   readonly expectedVersion?: LamportVersion;
   readonly maxBytes?: number;
   readonly currentBytes?: number;
@@ -80,12 +84,14 @@ export interface CorePutOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
 }
 
 export interface CoreBatchPutItem {
   readonly key: OrderedTerm;
   readonly value: EncodedValue;
   readonly expected?: EncodedValue | null;
+  readonly expectedSha256?: string;
   readonly expectedVersion?: LamportVersion;
   readonly recordOutbox?: boolean;
   readonly expiresAtMs?: number | null;
@@ -99,10 +105,12 @@ export interface CoreBatchPutOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
   readonly onCommittedEvent?: (event: WatchLogEntry) => void;
 }
 
 export interface CoreRmOptions {
+  readonly expectedSha256?: string;
   readonly expectedVersion?: LamportVersion;
   readonly recordOutbox?: boolean;
   readonly maxOutboxRows?: number;
@@ -110,11 +118,13 @@ export interface CoreRmOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
 }
 
 export interface CoreBatchRmItem {
   readonly key: OrderedTerm;
   readonly expected?: EncodedValue;
+  readonly expectedSha256?: string;
   readonly expectedVersion?: LamportVersion;
   readonly recordOutbox?: boolean;
 }
@@ -125,6 +135,7 @@ export interface CoreBatchRmOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
   readonly onCommittedEvent?: (event: WatchLogEntry) => void;
 }
 
@@ -135,6 +146,7 @@ export interface CoreRmRangeOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
   readonly onCommittedEvent?: (event: WatchLogEntry) => void;
 }
 
@@ -146,6 +158,7 @@ export interface CoreTxOptions {
   readonly nowMs?: number;
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
   readonly maxChecks?: number;
   readonly maxOps?: number;
   readonly onCommittedEvent?: (event: WatchLogEntry) => void;
@@ -154,6 +167,13 @@ export interface CoreTxOptions {
 export interface CoreReapOptions {
   readonly watchLogMaxRows?: number;
   readonly recordWatchLog?: boolean;
+  readonly blobRetireGraceMs?: number;
+}
+
+export interface BlobGcEntry {
+  readonly r2Key: string;
+  readonly state: "pending" | "retired";
+  readonly deleteAfterMs: number;
 }
 
 export interface CoreReapResult {
@@ -189,7 +209,27 @@ function toNullableTerm(value: unknown): OrderedTerm | null {
 }
 
 function toEncodedValue(value: unknown): EncodedValue {
-  return EncodedValue.parse(toBytes(value));
+  return EncodedValue.parseStored(toBytes(value));
+}
+
+function matchesExpectedValue(
+  stored: EncodedValue,
+  expected: EncodedValue,
+  expectedSha256?: string,
+): boolean {
+  if (stored.isBlobRef()) {
+    const storedRef = stored.asBlobRef()!;
+    if (expected.isBlobRef()) {
+      const expRef = expected.asBlobRef()!;
+      return storedRef.size === expRef.size && storedRef.sha256 === expRef.sha256;
+    }
+    return (
+      expectedSha256 !== undefined &&
+      storedRef.size === expected.byteLength &&
+      storedRef.sha256 === expectedSha256
+    );
+  }
+  return stored.equals(expected);
 }
 
 function toStringOrNull(value: unknown): string | null {
@@ -800,11 +840,13 @@ export class KeystoneShardCore {
       const recordWatchLog = options?.recordWatchLog ?? true;
 
       const reaped: WatchLogEntry[] = [];
+      const retireAt = now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS);
       for (const row of batch) {
         const keyBytes = toBytes(row["key"]);
         const valueBytes = toBytes(row["value"]);
         const keyTerm = OrderedTerm.parse(keyBytes);
         this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
+        this.retireBlobBytesInTx(valueBytes, retireAt);
         kvBytes = Math.max(0, kvBytes - (keyBytes.byteLength + valueBytes.byteLength));
         version = LamportVersion.next(version);
         if (shouldOutbox) {
@@ -1267,7 +1309,10 @@ export class KeystoneShardCore {
 
       if (expected !== undefined) {
         const matches =
-          expected === null ? previous === null : previous !== null && previous.equals(expected);
+          expected === null
+            ? previous === null
+            : previous !== null &&
+              matchesExpectedValue(previous, expected, options?.expectedSha256);
         if (!matches) {
           return {
             ok: true,
@@ -1330,6 +1375,11 @@ export class KeystoneShardCore {
         valueBytes,
         nextVersion,
         expiresAtMs,
+      );
+      this.commitBlobInTx(value);
+      this.retireBlobInTx(
+        rawPrevious,
+        now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS),
       );
       this.cachedKvBytes = nextKvBytes;
       this.cachedVersionClock = nextVersion;
@@ -1470,7 +1520,8 @@ export class KeystoneShardCore {
           const matches =
             item.expected === null
               ? previous === null
-              : previous !== null && previous.equals(item.expected);
+              : previous !== null &&
+                matchesExpectedValue(previous, item.expected, item.expectedSha256);
           if (!matches) {
             out.push({
               ok: true,
@@ -1539,6 +1590,11 @@ export class KeystoneShardCore {
           valueBytes,
           nextVersion,
           expiresAtMs,
+        );
+        this.commitBlobInTx(item.value);
+        this.retireBlobInTx(
+          rawPrevious,
+          now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS),
         );
         this.cachedKvBytes = Math.max(0, this.cachedKvBytes + deltaBytes);
         runningEffectiveBytes = Math.max(0, runningEffectiveBytes + deltaBytes);
@@ -1668,7 +1724,10 @@ export class KeystoneShardCore {
       }
       const previous = toEncodedValue(rawRow["value"]);
       const liveVersion = LamportVersion.parse(toNumber(rawRow["version"]));
-      if (expected !== undefined && !previous.equals(expected)) {
+      if (
+        expected !== undefined &&
+        !matchesExpectedValue(previous, expected, options?.expectedSha256)
+      ) {
         return { ok: true, deleted: false, previous, version: liveVersion };
       }
       if (options?.expectedVersion !== undefined && liveVersion !== options.expectedVersion) {
@@ -1692,6 +1751,10 @@ export class KeystoneShardCore {
         };
       }
       this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
+      this.retireBlobInTx(
+        previous,
+        now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS),
+      );
       this.cachedKvBytes = nextKvBytes;
       this.cachedVersionClock = nextVersion;
       if (shouldOutbox) {
@@ -1878,7 +1941,10 @@ export class KeystoneShardCore {
         }
         const previous = toEncodedValue(rawRow["value"]);
         const liveVersion = LamportVersion.parse(toNumber(rawRow["version"]));
-        if (item.expected !== undefined && !previous.equals(item.expected)) {
+        if (
+          item.expected !== undefined &&
+          !matchesExpectedValue(previous, item.expected, item.expectedSha256)
+        ) {
           out.push({ ok: true, deleted: false, previous, version: liveVersion });
           continue;
         }
@@ -1909,6 +1975,10 @@ export class KeystoneShardCore {
         const removedBytes = keyBytes.byteLength + previous.byteLength;
         const nextVersion = LamportVersion.next(this.cachedVersionClock);
         this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
+        this.retireBlobInTx(
+          previous,
+          now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS),
+        );
         this.cachedKvBytes = Math.max(0, this.cachedKvBytes - removedBytes);
         this.cachedVersionClock = nextVersion;
 
@@ -2065,7 +2135,8 @@ export class KeystoneShardCore {
         effectiveEnd !== null
           ? this.sql
               .exec(
-                `SELECT key, length(key) + length(value) AS row_bytes, expires_at_ms
+                `SELECT key, length(key) + length(value) AS row_bytes, expires_at_ms,
+                        CASE WHEN substr(value, 1, 1) = X'00' THEN value ELSE NULL END AS blob_ref
                  FROM keystone_kv
                  WHERE key >= ? AND key < ?
                  ORDER BY key ASC
@@ -2077,7 +2148,8 @@ export class KeystoneShardCore {
               .toArray()
           : this.sql
               .exec(
-                `SELECT key, length(key) + length(value) AS row_bytes, expires_at_ms
+                `SELECT key, length(key) + length(value) AS row_bytes, expires_at_ms,
+                        CASE WHEN substr(value, 1, 1) = X'00' THEN value ELSE NULL END AS blob_ref
                  FROM keystone_kv
                  WHERE key >= ?
                  ORDER BY key ASC
@@ -2122,11 +2194,16 @@ export class KeystoneShardCore {
       let removedBytes = 0;
       let liveDeleted = 0;
       let watchRequestedFlush = false;
+      const retireAt = now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS);
 
       for (const row of rows) {
         const keyBytes = toBytes(row["key"]);
         const rowBytes = toNumber(row["row_bytes"]);
         const expiresAtMs = toNullableNumber(row["expires_at_ms"]);
+        const blobRefRaw = row["blob_ref"];
+        if (blobRefRaw !== null && blobRefRaw !== undefined) {
+          this.retireBlobBytesInTx(toBytes(blobRefRaw), retireAt);
+        }
         const isExpired = expiresAtMs !== null && expiresAtMs <= now;
         removedBytes += rowBytes;
         if (!isExpired) {
@@ -2230,6 +2307,14 @@ export class KeystoneShardCore {
         .one();
       const deletedRows = toNumber(countRow["cnt"]);
       const rightShardId = meta.rightShardId;
+
+      // Retire all offloaded R2 blobs on this shard into keystone_blob_gc so gcBlobs cleans them up.
+      const blobRows = this.sql
+        .exec("SELECT value FROM keystone_kv WHERE substr(value, 1, 1) = X'00'")
+        .toArray();
+      for (const row of blobRows) {
+        this.retireBlobBytesInTx(toBytes(row["value"]), now);
+      }
 
       this.sql.exec("DELETE FROM keystone_kv");
       this.sql.exec("DELETE FROM keystone_outbox");
@@ -2419,7 +2504,10 @@ export class KeystoneShardCore {
             passed = row.isLive;
             break;
           case "expected":
-            passed = row.isLive && row.rawValue !== null && row.rawValue.equals(check.expected);
+            passed =
+              row.isLive &&
+              row.rawValue !== null &&
+              matchesExpectedValue(row.rawValue, check.expected, check.expectedSha256);
             break;
           case "expectedVersion":
             passed = row.isLive && row.version === check.expectedVersion;
@@ -2552,6 +2640,11 @@ export class KeystoneShardCore {
             nextVersion,
             expiresAtMs,
           );
+          this.commitBlobInTx(op.value);
+          this.retireBlobInTx(
+            rawPrevious,
+            now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS),
+          );
           this.cachedKvBytes = Math.max(0, this.cachedKvBytes + deltaBytes);
           this.cachedVersionClock = nextVersion;
           if (shouldOutbox) {
@@ -2602,6 +2695,10 @@ export class KeystoneShardCore {
           }
           const removedBytes = keyBytes.byteLength + rawPrevious.byteLength;
           this.sql.exec("DELETE FROM keystone_kv WHERE key = ?", keyBytes);
+          this.retireBlobInTx(
+            rawPrevious,
+            now + (options?.blobRetireGraceMs ?? DEFAULT_BLOB_RETIRE_GRACE_MS),
+          );
           this.cachedKvBytes = Math.max(0, this.cachedKvBytes - removedBytes);
           anyDeleted = true;
           rowCache.set(keyHex, {
@@ -3463,6 +3560,8 @@ export class KeystoneShardCore {
         this.sql.exec("DELETE FROM keystone_kv WHERE key < ?", splitMidBytes);
         this.sql.exec("DELETE FROM keystone_outbox WHERE key < ?", splitMidBytes);
         this.sql.exec("DELETE FROM keystone_watch_log");
+        // Drop cloned GC intents on R: L remains solely responsible for its own pending/retired blobs.
+        this.sql.exec("DELETE FROM keystone_blob_gc");
         this.sql.exec(
           `UPDATE keystone_meta
            SET status = 'active', lo = ?, split_mid = NULL, split_right_id = NULL,
@@ -3584,5 +3683,112 @@ export class KeystoneShardCore {
       });
     }
     return aborted;
+  }
+
+  private commitBlobInTx(value: EncodedValue): void {
+    const ref = value.asBlobRef();
+    if (ref === null) return;
+    this.sql.exec("DELETE FROM keystone_blob_gc WHERE r2_key = ?", ref.key);
+  }
+
+  private retireBlobInTx(oldValue: EncodedValue | null, retireAfterMs: number): void {
+    if (oldValue === null) return;
+    const ref = oldValue.asBlobRef();
+    if (ref === null) return;
+    this.sql.exec(
+      "INSERT OR REPLACE INTO keystone_blob_gc (r2_key, state, delete_after_ms) VALUES (?, 'retired', ?)",
+      ref.key,
+      retireAfterMs,
+    );
+  }
+
+  private retireBlobBytesInTx(rawBytes: Uint8Array, retireAfterMs: number): void {
+    if (!isBlobRefBytes(rawBytes)) return;
+    const ref = decodeBlobRef(rawBytes);
+    this.sql.exec(
+      "INSERT OR REPLACE INTO keystone_blob_gc (r2_key, state, delete_after_ms) VALUES (?, 'retired', ?)",
+      ref.key,
+      retireAfterMs,
+    );
+  }
+
+  // Record a pre-upload R2 blob intent BEFORE calling R2.put() so a DO crash mid-upload
+  // never leaves a permanent R2 orphan (proved in spec/keystone-blobs.spock).
+  recordPendingBlob(r2Key: string, deleteAfterMs: number): void {
+    this.runMutatingTx(() => {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO keystone_blob_gc (r2_key, state, delete_after_ms) VALUES (?, 'pending', ?)",
+        r2Key,
+        deleteAfterMs,
+      );
+    });
+  }
+
+  // Mark an uncommitted pre-uploaded blob (e.g. CAS failure, MOVED, tx conflict) due for immediate GC.
+  markPendingBlobDue(r2Keys: readonly string[], nowMs: number): void {
+    if (r2Keys.length === 0) return;
+    this.runMutatingTx(() => {
+      for (const r2Key of r2Keys) {
+        this.sql.exec(
+          "UPDATE keystone_blob_gc SET delete_after_ms = ? WHERE r2_key = ? AND state = 'pending'",
+          nowMs,
+          r2Key,
+        );
+      }
+    });
+  }
+
+  readDueBlobGc(nowMs: number, limit: number, includeRetired: boolean): readonly BlobGcEntry[] {
+    const rows = includeRetired
+      ? this.sql
+          .exec(
+            `SELECT r2_key, state, delete_after_ms FROM keystone_blob_gc
+             WHERE delete_after_ms <= ?
+             ORDER BY delete_after_ms ASC
+             LIMIT ?`,
+            nowMs,
+            limit,
+          )
+          .toArray()
+      : this.sql
+          .exec(
+            `SELECT r2_key, state, delete_after_ms FROM keystone_blob_gc
+             WHERE state = 'pending' AND delete_after_ms <= ?
+             ORDER BY delete_after_ms ASC
+             LIMIT ?`,
+            nowMs,
+            limit,
+          )
+          .toArray();
+    return rows.map((row) => ({
+      r2Key: String(row["r2_key"]),
+      state: row["state"] === "pending" ? "pending" : "retired",
+      deleteAfterMs: toNumber(row["delete_after_ms"]),
+    }));
+  }
+
+  ackBlobGc(r2Keys: readonly string[]): void {
+    if (r2Keys.length === 0) return;
+    this.runMutatingTx(() => {
+      for (const r2Key of r2Keys) {
+        this.sql.exec("DELETE FROM keystone_blob_gc WHERE r2_key = ?", r2Key);
+      }
+    });
+  }
+
+  nextBlobGcDeadlineMs(includeRetired = true): number | null {
+    const row = includeRetired
+      ? this.sql.exec("SELECT MIN(delete_after_ms) AS next_ms FROM keystone_blob_gc").one()
+      : this.sql
+          .exec(
+            "SELECT MIN(delete_after_ms) AS next_ms FROM keystone_blob_gc WHERE state = 'pending'",
+          )
+          .one();
+    return toNullableNumber(row["next_ms"]);
+  }
+
+  pendingBlobGcCount(): number {
+    const row = this.sql.exec("SELECT COUNT(*) AS cnt FROM keystone_blob_gc").one();
+    return toNumber(row["cnt"]);
   }
 }

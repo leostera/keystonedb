@@ -6,6 +6,7 @@
 // sorts object keys deterministically so byte-level CAS comparisons are
 // order-independent.
 
+import { decodeBlobRef, encodeBlobRef, isBlobRefBytes, type BlobRef } from "./blob-ref.js";
 import { bytesEqual } from "./tuple.js";
 
 export type JsonPrimitive = null | boolean | number | string;
@@ -206,6 +207,28 @@ export class EncodedValue {
     return new EncodedValue(encodeJsonValue(value));
   }
 
+  // Construct an EncodedValue holding a validated compact R2 BlobRef envelope (0x00 prefix).
+  static fromBlobRef(ref: BlobRef): EncodedValue {
+    return new EncodedValue(encodeBlobRef(ref));
+  }
+
+  // Parse raw SQLite storage bytes which may be either canonical JSON or a 0x00-tagged R2 BlobRef.
+  static parseStored(bytes: Uint8Array): EncodedValue {
+    if (isBlobRefBytes(bytes)) {
+      return new EncodedValue(encodeBlobRef(decodeBlobRef(bytes)));
+    }
+    const value = decodeJsonValue(bytes);
+    return new EncodedValue(encodeJsonValue(value));
+  }
+
+  isBlobRef(): boolean {
+    return isBlobRefBytes(this.#bytes);
+  }
+
+  asBlobRef(): BlobRef | null {
+    return isBlobRefBytes(this.#bytes) ? decodeBlobRef(this.#bytes) : null;
+  }
+
   get byteLength(): number {
     return this.#bytes.length;
   }
@@ -215,6 +238,9 @@ export class EncodedValue {
   }
 
   decode(): JsonValue {
+    if (isBlobRefBytes(this.#bytes)) {
+      throw new RangeError("Cannot decode an unhydrated R2 BlobRef as JSON");
+    }
     return decodeJsonValue(this.#bytes);
   }
 
