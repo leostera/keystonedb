@@ -382,6 +382,8 @@ export class KeystoneReadCache<
   private readonly generations = new Map<string, number>();
   private readonly inFlightRefs = new Map<string, number>();
   private readonly swrInFlight = new Set<string>();
+  private readonly l2TrackedKeys = new Map<string, OrderedTerm>();
+  private l2Epoch = 0;
 
   constructor(
     table: KeystoneTableHandle<TScanArgs, TScanResult>,
@@ -417,7 +419,9 @@ export class KeystoneReadCache<
   }
 
   private buildCacheKey(term: OrderedTerm): string {
-    return `${this.namespace}/${term.toHex()}`;
+    return this.l2Epoch === 0
+      ? `${this.namespace}/${term.toHex()}`
+      : `${this.namespace}:e${this.l2Epoch}/${term.toHex()}`;
   }
 
   private getGeneration(cacheKey: string): number {
@@ -481,12 +485,26 @@ export class KeystoneReadCache<
     return nowMs - entry.storedAtMs >= this.staleAfterMs;
   }
 
-  private async storeEntry(cacheKey: string, entry: ReadCacheEntry, ttlMs: number): Promise<void> {
+  private async storeEntry(
+    cacheKey: string,
+    entry: ReadCacheEntry,
+    ttlMs: number,
+    term?: OrderedTerm,
+  ): Promise<void> {
     const writes: Promise<void>[] = [];
     if (this.l1 !== undefined) {
       writes.push(Promise.resolve(this.l1.set(cacheKey, entry, ttlMs)));
     }
     if (this.l2 !== undefined) {
+      if (term !== undefined) {
+        if (this.l2TrackedKeys.has(cacheKey)) {
+          this.l2TrackedKeys.delete(cacheKey);
+        } else if (this.l2TrackedKeys.size >= 4_096) {
+          const oldest = this.l2TrackedKeys.keys().next();
+          if (!oldest.done) this.l2TrackedKeys.delete(oldest.value);
+        }
+        this.l2TrackedKeys.set(cacheKey, term);
+      }
       writes.push(Promise.resolve(this.l2.set(cacheKey, entry, ttlMs)));
     }
     if (writes.length > 0) {
@@ -495,6 +513,7 @@ export class KeystoneReadCache<
   }
 
   private async evictKey(cacheKey: string): Promise<void> {
+    this.l2TrackedKeys.delete(cacheKey);
     const deletes: Promise<void>[] = [];
     if (this.l1 !== undefined) {
       deletes.push(Promise.resolve(this.l1.delete(cacheKey)));
@@ -534,7 +553,7 @@ export class KeystoneReadCache<
           result.expiresAtMs,
         );
         if (built !== null) {
-          await this.storeEntry(cacheKey, built.entry, built.ttlMs);
+          await this.storeEntry(cacheKey, built.entry, built.ttlMs, term);
         } else {
           await this.evictKey(cacheKey);
         }
@@ -632,7 +651,7 @@ export class KeystoneReadCache<
           result.expiresAtMs,
         );
         if (built !== null) {
-          await this.storeEntry(cacheKey, built.entry, built.ttlMs);
+          await this.storeEntry(cacheKey, built.entry, built.ttlMs, term);
         }
       }
 
@@ -650,7 +669,15 @@ export class KeystoneReadCache<
     const { term, tuple } = normalizeKey(key);
     const cacheKey = this.buildCacheKey(term);
     this.bumpGeneration(cacheKey);
-    const result = await this.table.put(tuple, value, options);
+    let result: PutResult;
+    try {
+      result = await this.table.put(tuple, value, options);
+    } catch (err) {
+      // Evict on uncertain transport/runtime failure so a committed write never serves stale cache.
+      this.bumpGeneration(cacheKey);
+      await this.evictKey(cacheKey);
+      throw err;
+    }
     if (result.swapped) {
       this.bumpGeneration(cacheKey);
       await this.evictKey(cacheKey);
@@ -668,7 +695,15 @@ export class KeystoneReadCache<
     const { term, tuple } = normalizeKey(key);
     const cacheKey = this.buildCacheKey(term);
     this.bumpGeneration(cacheKey);
-    const result = await this.table.rm(tuple, options);
+    let result: RmResult;
+    try {
+      result = await this.table.rm(tuple, options);
+    } catch (err) {
+      // Evict on uncertain transport/runtime failure so a committed delete never serves stale cache.
+      this.bumpGeneration(cacheKey);
+      await this.evictKey(cacheKey);
+      throw err;
+    }
     this.bumpGeneration(cacheKey);
     await this.evictKey(cacheKey);
     if (result.deleted) {
@@ -797,7 +832,7 @@ export class KeystoneReadCache<
                 res.expiresAtMs,
               );
               if (built !== null) {
-                await this.storeEntry(item.cacheKey, built.entry, built.ttlMs);
+                await this.storeEntry(item.cacheKey, built.entry, built.ttlMs, item.term);
               }
             }
           }),
@@ -885,6 +920,20 @@ export class KeystoneReadCache<
     }
   }
 
+  private async invalidateL2All(): Promise<void> {
+    this.l2Epoch += 1;
+    const tracked = Array.from(this.l2TrackedKeys.keys());
+    this.l2TrackedKeys.clear();
+    if (this.l2 === undefined) return;
+    if (this.l2.clear !== undefined) {
+      await this.l2.clear();
+      return;
+    }
+    if (tracked.length > 0) {
+      await Promise.all(tracked.map((ck) => Promise.resolve(this.l2!.delete(ck))));
+    }
+  }
+
   async rmRange(prefix: TupleKey | OrderedTerm, options?: RmRangeOptions): Promise<RmRangeResult> {
     if (typeof this.table.rmRange !== "function") {
       throw new Error("Underlying table handle does not support rmRange()");
@@ -897,6 +946,7 @@ export class KeystoneReadCache<
       if (this.l1?.clear !== undefined) {
         await this.l1.clear();
       }
+      await this.invalidateL2All();
     };
     try {
       const res = await this.table.rmRange(tuple, options);
@@ -919,6 +969,7 @@ export class KeystoneReadCache<
       if (this.l1?.clear !== undefined) {
         await this.l1.clear();
       }
+      await this.invalidateL2All();
     };
     try {
       const res = await this.table.dropTable();

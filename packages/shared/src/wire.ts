@@ -166,6 +166,12 @@ export interface WireOutboxEntry {
   readonly value: Uint8Array | null;
 }
 
+export interface WireSplitBlobGcEntry {
+  readonly r2Key: string;
+  readonly state: "pending" | "retired";
+  readonly deleteAfterMs: number;
+}
+
 export interface WireSplitCopyPayload {
   readonly lo: Uint8Array;
   readonly hi: Uint8Array | null;
@@ -176,6 +182,7 @@ export interface WireSplitCopyPayload {
   readonly versionClock?: number;
   readonly outboxEnabled?: boolean;
   readonly outbox?: readonly WireOutboxEntry[];
+  readonly blobGc?: readonly WireSplitBlobGcEntry[];
 }
 
 export type WireOverloadedResult = {
@@ -386,6 +393,15 @@ export function toWireSplitCopyPayload(payload: SplitCopyPayload): WireSplitCopy
     ...(payload.versionClock !== undefined ? { versionClock: payload.versionClock } : {}),
     ...(payload.outboxEnabled !== undefined ? { outboxEnabled: payload.outboxEnabled } : {}),
     ...(payload.outbox !== undefined ? { outbox: payload.outbox.map(toWireOutboxEntry) } : {}),
+    ...(payload.blobGc !== undefined
+      ? {
+          blobGc: payload.blobGc.map((entry) => ({
+            r2Key: entry.r2Key,
+            state: entry.state,
+            deleteAfterMs: entry.deleteAfterMs,
+          })),
+        }
+      : {}),
   };
 }
 
@@ -406,6 +422,15 @@ export function fromWireSplitCopyPayload(payload: WireSplitCopyPayload): SplitCo
       : {}),
     ...(payload.outboxEnabled !== undefined ? { outboxEnabled: payload.outboxEnabled } : {}),
     ...(payload.outbox !== undefined ? { outbox: payload.outbox.map(fromWireOutboxEntry) } : {}),
+    ...(payload.blobGc !== undefined
+      ? {
+          blobGc: payload.blobGc.map((entry) => ({
+            r2Key: entry.r2Key,
+            state: entry.state === "pending" ? "pending" : "retired",
+            deleteAfterMs: entry.deleteAfterMs,
+          })),
+        }
+      : {}),
   };
 }
 

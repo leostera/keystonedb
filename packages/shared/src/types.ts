@@ -145,6 +145,12 @@ export interface KvEntry {
   readonly expiresAtMs?: number | null;
 }
 
+export interface SplitBlobGcEntry {
+  readonly r2Key: string;
+  readonly state: "pending" | "retired";
+  readonly deleteAfterMs: number;
+}
+
 export interface SplitCopyPayload {
   readonly lo: OrderedTerm;
   readonly hi: OrderedTerm | null;
@@ -155,6 +161,7 @@ export interface SplitCopyPayload {
   readonly versionClock?: LamportVersion;
   readonly outboxEnabled?: boolean;
   readonly outbox?: readonly OutboxEntry[];
+  readonly blobGc?: readonly SplitBlobGcEntry[];
 }
 
 export type ShardPutResult =

@@ -46,6 +46,7 @@ import {
   type ShardStatsReport,
   type ShardStatus,
   type ShardTxResult,
+  type SplitBlobGcEntry,
   type SplitCopyPayload,
   type SplitNotice,
   type WatchLogEntry,
@@ -3511,6 +3512,7 @@ export class KeystoneShardCore {
           "SELECT version_clock, outbox_enabled, jurisdiction, colocation_depth FROM keystone_meta WHERE id = 1",
         )
         .one();
+      const blobGc = this.retiredBlobGcForOutbox(outbox);
 
       return {
         lo: mid,
@@ -3524,6 +3526,7 @@ export class KeystoneShardCore {
         versionClock: LamportVersion.parse(toNumber(clockRow["version_clock"])),
         outboxEnabled: toNumber(clockRow["outbox_enabled"]) !== 0,
         outbox,
+        ...(blobGc.length > 0 ? { blobGc } : {}),
       };
     });
 
@@ -3588,6 +3591,17 @@ export class KeystoneShardCore {
             ev.op,
             ev.version,
             ev.value !== null ? ev.value.toBytes() : null,
+          );
+        }
+      }
+
+      if (payload.blobGc !== undefined) {
+        for (const entry of payload.blobGc) {
+          this.sql.exec(
+            "INSERT OR REPLACE INTO keystone_blob_gc (r2_key, state, delete_after_ms) VALUES (?, ?, ?)",
+            entry.r2Key,
+            entry.state,
+            entry.deleteAfterMs,
           );
         }
       }
@@ -3689,8 +3703,28 @@ export class KeystoneShardCore {
         this.sql.exec("DELETE FROM keystone_kv WHERE key < ?", splitMidBytes);
         this.sql.exec("DELETE FROM keystone_outbox WHERE key < ?", splitMidBytes);
         this.sql.exec("DELETE FROM keystone_watch_log");
-        // Drop cloned GC intents on R: L remains solely responsible for its own pending/retired blobs.
-        this.sql.exec("DELETE FROM keystone_blob_gc");
+        // Drop cloned GC intents on R EXCEPT retired blobs pinned by R's surviving outbox rows:
+        // R takes over GC ownership for blobs referenced by its own outbox so L never deletes
+        // R's outbox-pinned blobs after L's own outbox drains (spec/keystone-blobs.spock).
+        const survivingOutboxBlobKeys = new Set<string>();
+        const survivingOutbox = this.sql
+          .exec("SELECT value FROM keystone_outbox WHERE value IS NOT NULL")
+          .toArray();
+        for (const obRow of survivingOutbox) {
+          const valBytes = toBytes(obRow["value"]);
+          if (isBlobRefBytes(valBytes)) {
+            const ref = decodeBlobRef(valBytes);
+            if (ref !== null) survivingOutboxBlobKeys.add(ref.key);
+          }
+        }
+        const allGcRows = this.sql.exec("SELECT r2_key, state FROM keystone_blob_gc").toArray();
+        for (const gcRow of allGcRows) {
+          const r2Key = String(gcRow["r2_key"]);
+          const gcState = String(gcRow["state"]);
+          if (gcState !== "retired" || !survivingOutboxBlobKeys.has(r2Key)) {
+            this.sql.exec("DELETE FROM keystone_blob_gc WHERE r2_key = ?", r2Key);
+          }
+        }
         this.sql.exec(
           `UPDATE keystone_meta
            SET status = 'active', lo = ?, split_mid = NULL, split_right_id = NULL,
@@ -3757,6 +3791,23 @@ export class KeystoneShardCore {
       const { mid, rightShardId } = meta.split;
       const midBytes = mid.toBytes();
       this.hydrateHotMeta();
+      // Transfer GC ownership of retired blobs pinned by moved outbox rows to R so L never
+      // deletes an R2 blob still referenced by R's undrained outbox once L's own outbox empties.
+      const movedOutboxRows = this.sql
+        .exec("SELECT value FROM keystone_outbox WHERE key >= ? AND value IS NOT NULL", midBytes)
+        .toArray();
+      for (const obRow of movedOutboxRows) {
+        const valBytes = toBytes(obRow["value"]);
+        if (isBlobRefBytes(valBytes)) {
+          const ref = decodeBlobRef(valBytes);
+          if (ref !== null) {
+            this.sql.exec(
+              "DELETE FROM keystone_blob_gc WHERE r2_key = ? AND state = 'retired'",
+              ref.key,
+            );
+          }
+        }
+      }
       this.sql.exec("DELETE FROM keystone_kv WHERE key >= ?", midBytes);
       this.sql.exec("DELETE FROM keystone_outbox WHERE key >= ?", midBytes);
       this.flushHotMetaInTx();
@@ -3919,6 +3970,37 @@ export class KeystoneShardCore {
   pendingBlobGcCount(): number {
     const row = this.sql.exec("SELECT COUNT(*) AS cnt FROM keystone_blob_gc").one();
     return toNumber(row["cnt"]);
+  }
+
+  // Return retired blob GC entries whose r2_key is referenced by any entry in `outbox`.
+  // Used during shard splits to transfer GC ownership of outbox-pinned blobs from L to R.
+  retiredBlobGcForOutbox(outbox: readonly OutboxEntry[]): readonly SplitBlobGcEntry[] {
+    if (outbox.length === 0) return [];
+    const r2Keys = new Set<string>();
+    for (const ev of outbox) {
+      const ref = ev.value?.asBlobRef() ?? null;
+      if (ref !== null) {
+        r2Keys.add(ref.key);
+      }
+    }
+    if (r2Keys.size === 0) return [];
+    const out: SplitBlobGcEntry[] = [];
+    for (const r2Key of r2Keys) {
+      const rows = this.sql
+        .exec(
+          "SELECT r2_key, state, delete_after_ms FROM keystone_blob_gc WHERE r2_key = ? AND state = 'retired'",
+          r2Key,
+        )
+        .toArray();
+      for (const row of rows) {
+        out.push({
+          r2Key: String(row["r2_key"]),
+          state: "retired",
+          deleteAfterMs: toNumber(row["delete_after_ms"]),
+        });
+      }
+    }
+    return out;
   }
 
   // Zero-Copy Empty-Shard Reclamation (proved in spec/keystone-merge.spock):

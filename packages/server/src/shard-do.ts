@@ -528,6 +528,12 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
           } finally {
             this.recoverSplitInFlight = false;
           }
+          const afterStatus = this.core.meta().status;
+          if (afterStatus === "splitting" || afterStatus === "merging") {
+            throw new Error(
+              `KEYSTONE shard ${this.ctx.id.toString()} remains in ${afterStatus} after recovery attempt`,
+            );
+          }
         },
         wakeDrainer: async () => {
           this.scheduledDrainerWakeAtMs = null;
@@ -1489,6 +1495,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const result = this.core.get(term, nowMs);
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+      }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return await this.hydrateWireGet(result);
     } finally {
@@ -1517,6 +1526,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       }
       const resolvedTable = this.ensureRootIfUnused(table, jurisdiction, colocationDepth);
       const results = this.core.batchGet(terms, nowMs);
+      if (results.some((r) => !r.ok && r.code === "RETRY")) {
+        this.maybeRecoverStalledSplit(resolvedTable);
+      }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return await Promise.all(results.map((r) => this.hydrateWireGet(r)));
     } finally {
@@ -1755,6 +1767,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         traceScanId,
         nowMs,
       );
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+      }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return await this.hydrateWireScanPage(result);
     } finally {
@@ -1800,6 +1815,9 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         traceCountId,
         nowMs,
       );
+      if (!result.ok && result.code === "RETRY") {
+        this.maybeRecoverStalledSplit(resolvedTable);
+      }
       await this.maybeScheduleRpsSplit(nowMs, resolvedTable);
       return toWireCountRangeResult(result);
     } finally {
@@ -1847,6 +1865,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       if (importedTtl !== null) {
         await this.ensureTtlReapScheduled(importedTtl);
       }
+      this.scheduledBlobGcAtMs = null;
+      await this.scheduleBlobGcIfNeeded();
       return { ...outcome, claimedByRight: imported.claimedByRight };
     }
     return { ...outcome, claimedByRight: EMPTY_CLAIMED_BY_RIGHT };
@@ -1898,6 +1918,8 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       if (settledTtl !== null) {
         await this.ensureTtlReapScheduled(settledTtl);
       }
+      this.scheduledBlobGcAtMs = null;
+      await this.scheduleBlobGcIfNeeded();
       return {
         settled: true,
         versionClock: result.versionClock,
@@ -2448,6 +2470,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
       const rightOutbox = this.core
         .readOutbox(Number.MAX_SAFE_INTEGER)
         .filter((ev) => ev.key.gte(splitMid));
+      const rightBlobGc = this.core.retiredBlobGcForOutbox(rightOutbox);
       payload = {
         lo: splitMid,
         hi: current.hi,
@@ -2458,6 +2481,7 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
         versionClock: this.core.versionClock(),
         outboxEnabled: this.core.outboxEnabled(),
         outbox: rightOutbox,
+        ...(rightBlobGc.length > 0 ? { blobGc: rightBlobGc } : {}),
       };
     } else if (current.status === "active") {
       if (this.core.rowCount() < MIN_SPLIT_ROWS) {
@@ -2817,10 +2841,14 @@ export class KeystoneShardDO extends DurableObject<KeystoneShardEnv> {
 
   private async ensureBlobGcScheduled(deadlineMs: number): Promise<void> {
     if (this.env.KEYSTONE_BLOBS === undefined) return;
+    const nowMs = Date.now();
+    if (this.scheduledBlobGcAtMs !== null && this.scheduledBlobGcAtMs <= nowMs) {
+      this.scheduledBlobGcAtMs = null;
+    }
     if (this.scheduledBlobGcAtMs !== null && this.scheduledBlobGcAtMs <= deadlineMs) {
       return;
     }
-    const target = Math.max(Date.now(), deadlineMs);
+    const target = Math.max(nowMs, deadlineMs);
     try {
       await this.alarms.gcBlobs(target);
       this.scheduledBlobGcAtMs = target;
