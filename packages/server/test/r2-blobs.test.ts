@@ -14,7 +14,7 @@ import {
 } from "@keystonedb/shared";
 import { KeystoneShardCore } from "../src/core.js";
 
-function makeCore(shardId = "0".repeat(64)): KeystoneShardCore {
+function makeCore(shardId = "0".repeat(64), initRoot = true): KeystoneShardCore {
   const db = new Database(":memory:");
   const sql: KeystoneSqlStorage = {
     exec(query: string, ...bindings: unknown[]) {
@@ -59,7 +59,9 @@ function makeCore(shardId = "0".repeat(64)): KeystoneShardCore {
     },
   };
   const core = new KeystoneShardCore(ShardId.parse(shardId), sql, txHost);
-  core.initRoot(TableName.parse("blobs_test"));
+  if (initRoot) {
+    core.initRoot(TableName.parse("blobs_test"));
+  }
   return core;
 }
 
@@ -205,6 +207,62 @@ describe("R2 BlobRef encoding and KeystoneShardCore GC tracking", () => {
     expect(dropped.ok && dropped.deletedRows === 1).toBe(true);
     expect(core.readDueBlobGc(5_000, 10, true).map((e) => e.r2Key)).toEqual([
       "ks-blob/blobs_test/drop1",
+    ]);
+  });
+
+  test("shard split transfers retired blob GC ownership for moved outbox-pinned blobs to right shard", async () => {
+    const idL = ShardId.parse("a".repeat(64));
+    const idR = ShardId.parse("b".repeat(64));
+    const coreL = makeCore(idL, true);
+    const coreR = makeCore(idR, false);
+    coreL.enableOutbox();
+
+    const mkRef = async (id: string, body: string) => {
+      const raw = EncodedValue.encode({ body });
+      return EncodedValue.fromBlobRef({
+        key: `ks-blob/blobs_test/${id}`,
+        size: raw.byteLength,
+        sha256: await sha256Hex(raw.toBytes()),
+      });
+    };
+
+    const kLeft = OrderedTerm.encode(["a", 1]);
+    const kRight = OrderedTerm.encode(["z", 1]);
+    const refOld = await mkRef("old-right", "o".repeat(64));
+    const refNew = await mkRef("new-right", "n".repeat(64));
+
+    // Write left key + right blob key, then overwrite right blob key while outbox is undrained.
+    coreL.put(kLeft, EncodedValue.encode({ v: "left" }), undefined, { nowMs: 1_000 });
+    coreL.put(kRight, refOld, undefined, { nowMs: 1_000 });
+    coreL.put(kRight, refNew, undefined, { nowMs: 1_100, blobRetireGraceMs: 100 });
+
+    // Split between kLeft and kRight: right key + its undrained outbox move to R.
+    const split = coreL.beginSplit(idR, kRight);
+    expect(split).not.toBeNull();
+    if (split === null) return;
+
+    // Split payload must carry the retired blob GC row pinned by the moved outbox entry.
+    expect(split.blobGc?.map((e) => e.r2Key)).toEqual(["ks-blob/blobs_test/old-right"]);
+
+    coreR.applySplitCopy(split);
+    coreL.commitSplit();
+
+    // Drain L's remaining outbox: L MUST NOT have old-right in its due blob GC list!
+    const lOutbox = coreL.readOutbox(10);
+    coreL.ackOutbox(lOutbox.map((e) => e.seq));
+    expect(coreL.outboxCount()).toBe(0);
+    expect(coreL.readDueBlobGc(10_000, 10, coreL.outboxCount() === 0)).toEqual([]);
+
+    // On R, old-right is still pinned while R's outbox is undrained (gcBlobs passes allowRetired = outboxCount() === 0).
+    expect(coreR.outboxCount()).toBeGreaterThan(0);
+    expect(coreR.readDueBlobGc(10_000, 10, coreR.outboxCount() === 0)).toEqual([]);
+
+    // Once R's outbox drains, R cleanly reclaims old-right!
+    const rOutbox = coreR.readOutbox(10);
+    coreR.ackOutbox(rOutbox.map((e) => e.seq));
+    expect(coreR.outboxCount()).toBe(0);
+    expect(coreR.readDueBlobGc(10_000, 10, coreR.outboxCount() === 0).map((e) => e.r2Key)).toEqual([
+      "ks-blob/blobs_test/old-right",
     ]);
   });
 });

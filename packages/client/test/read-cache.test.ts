@@ -747,4 +747,144 @@ describe("KeystoneReadCache", () => {
       { numRuns: 75 },
     );
   });
+
+  test("rmRange and dropTable invalidate L2 stores without .clear() (WorkersCacheStore RYD)", async () => {
+    const table = new FakeKeystoneTable();
+    const tableWithBulk = Object.assign(table, {
+      async rmRange(prefix: TupleKey) {
+        const prefixHex = OrderedTerm.encode(prefix).toHex();
+        let deleted = 0;
+        for (const k of table.rows.keys()) {
+          if (k.startsWith(prefixHex)) {
+            table.rows.delete(k);
+            deleted += 1;
+          }
+        }
+        return { deleted, pages: 1, hasMore: false };
+      },
+      async dropTable() {
+        const deleted = table.rows.size;
+        table.rows.clear();
+        return { dropped: true, deletedRows: deleted, shardsDropped: 1 };
+      },
+    });
+    const backing = new Map<string, string>();
+    // Store deliberately omits .clear(), matching WorkersCacheStore / caches.default.
+    const l2NoClear = {
+      async get(cacheKey: string) {
+        const raw = backing.get(cacheKey);
+        return raw === undefined ? null : JSON.parse(raw);
+      },
+      async set(cacheKey: string, entry: unknown) {
+        backing.set(cacheKey, JSON.stringify(entry));
+      },
+      async delete(cacheKey: string) {
+        backing.delete(cacheKey);
+      },
+    };
+
+    const cached = new KeystoneReadCache(tableWithBulk, {
+      namespace: "workers-l2",
+      ttlMs: 30_000,
+      l1: new MemoryReadCacheStore(16),
+      l2: l2NoClear,
+      now: () => 10_000,
+    });
+
+    const k1: TupleKey = ["item", 1];
+    const k2: TupleKey = ["item", 2];
+    await table.put(k1, { v: 1 });
+    await table.put(k2, { v: 2 });
+
+    // Warm both L1 and L2.
+    expect(await cached.get(k1)).toMatchObject({ found: true, value: { v: 1 } });
+    expect(await cached.get(k2)).toMatchObject({ found: true, value: { v: 2 } });
+    expect(backing.size).toBe(2);
+
+    // rmRange must invalidate both L1 and L2 so same-colo RYD holds.
+    await cached.rmRange(["item"]);
+    expect(await cached.get(k1)).toEqual({ found: false, value: undefined });
+    expect(await cached.get(k2)).toEqual({ found: false, value: undefined });
+
+    // Re-populate and warm, then verify dropTable invalidates L2 as well.
+    await table.put(k1, { v: 10 });
+    expect(await cached.get(k1)).toMatchObject({ found: true, value: { v: 10 } });
+    await cached.dropTable();
+    expect(await cached.get(k1)).toEqual({ found: false, value: undefined });
+  });
+
+  test("put and rm evict stale L1 and L2 entries on uncertain transport errors", async () => {
+    const table = new FakeKeystoneTable();
+    const l1 = new MemoryReadCacheStore(16);
+    const l2 = new MemoryReadCacheStore(16);
+    let failNextPut = false;
+    let failNextRm = false;
+
+    const flakyTable = new Proxy(table, {
+      get(target, prop, receiver) {
+        if (prop === "put") {
+          return async (key: TupleKey, value: JsonValue, opts?: PutCondition) => {
+            // Simulate server committing mutation before the RPC response is dropped.
+            await target.put(key, value, opts);
+            if (failNextPut) {
+              failNextPut = false;
+              throw new Error("simulated dropped RPC response after put commit");
+            }
+            return { swapped: true, value, version: LamportVersion.parse(1) };
+          };
+        }
+        if (prop === "rm") {
+          return async (key: TupleKey) => {
+            await target.rm(key);
+            if (failNextRm) {
+              failNextRm = false;
+              throw new Error("simulated dropped RPC response after rm commit");
+            }
+            return { deleted: true, version: LamportVersion.parse(2) };
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const cached = new KeystoneReadCache(flakyTable, {
+      namespace: "flaky",
+      ttlMs: 30_000,
+      l1,
+      l2,
+      now: () => 1_000,
+    });
+
+    const key: TupleKey = ["doc", "alpha"];
+    await table.put(key, { rev: 1 });
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { rev: 1 } });
+    expect(l1.size).toBe(1);
+    expect(l2.size).toBe(1);
+
+    // Uncertain put failure must still evict local L1+L2 so next read fetches rev:2.
+    failNextPut = true;
+    let putErr: unknown;
+    try {
+      await cached.put(key, { rev: 2 });
+    } catch (err) {
+      putErr = err;
+    }
+    expect(putErr).toBeInstanceOf(Error);
+    expect(l1.size).toBe(0);
+    expect(l2.size).toBe(0);
+    expect(await cached.get(key)).toMatchObject({ found: true, value: { rev: 2 } });
+
+    // Uncertain rm failure must still evict local L1+L2 so next read sees absence.
+    failNextRm = true;
+    let rmErr: unknown;
+    try {
+      await cached.rm(key);
+    } catch (err) {
+      rmErr = err;
+    }
+    expect(rmErr).toBeInstanceOf(Error);
+    expect(l1.size).toBe(0);
+    expect(l2.size).toBe(0);
+    expect(await cached.get(key)).toEqual({ found: false, value: undefined });
+  });
 });
